@@ -42,9 +42,9 @@ record Tcp-Read-Req = {
     max-bytes :: Int,
 }
 
-std = mod do
+std = module do
     @pub { net }
-    net = mod do
+    net = module do
         @pub {
             Tcp-Open, Tcp-Write, Tcp-Try-Read, Tcp-Close,
             tcp-open, tcp-write, tcp-write-str, tcp-write-secret,

@@ -79,12 +79,12 @@ res_post = handle (Bump () + Bump ()) with k do
 end
 
 ; Scoped nominal `EffectId` isolation across modules AND functor instances
-m1 = mod do
+m1 = module do
     @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
-m2 = mod do
+m2 = module do
     @pub { Read, get }
     effect Read
     get = () -> Read ()
@@ -97,7 +97,7 @@ end with k do
     | m2.Read () -> k.resume 32
 end
 
-make_cell = () -> mod do
+make_cell = () -> module do
     @pub { Get, get }
     effect Get
     get = () -> Get ()
@@ -486,14 +486,14 @@ end
 
 #[test]
 fn conditions_builtin_vm_recovery_and_rust_host_restarts() {
-    // 1. Built-in recoverable VM conditions: :std/zero-div (/ and %), :std/missing-field, :std/match-fail
+    // 1. Built-in recoverable VM conditions: :std/zero-div (/, rem, mod), :std/missing-field, :std/match-fail
     let src_builtin = r#"
 record Host = { host :: String }
 div-rec = handle (10 / 0 + 5) with k do
     | raise :std/zero-div info if info.op == "/" -> k.resume info.dividend
 end
-rem-rec = handle (10 % 0) with k do
-    | raise :std/zero-div info if info.op == "%" -> k.resume 0
+rem-rec = handle (10 rem 0) with k do
+    | raise :std/zero-div info if info.op == "rem" -> k.resume 0
 end
 fdiv-rec = handle (10.0 / 0.0) with k do
     | raise :std/zero-div _ -> k.resume 1.5
@@ -657,7 +657,7 @@ from-match = match Some 5 do
 end
 
 ; 5. Shadowed top-level module bindings export their final value cleanly
-shadow-mod = mod do
+shadow-mod = module do
     @pub { val }
     val = 1
     val = val + 41
@@ -783,7 +783,7 @@ u-val  = unless false do 8 end
 
 ; Combinators & tail-recursive immutable list ops (Curried Data-Last)
 nums = range 1 6
-evens-doubled = nums |> filter (x -> x % 2 == 0) |> map (x -> x * 2)
+evens-doubled = nums |> filter (x -> x mod 2 == 0) |> map (x -> x * 2)
 sum = reduce (acc x -> acc + x) 0 nums
 right-diff = reduce-right (x acc -> x - acc) 0 [1, 2, 3]
 flat = flat-map (x -> [x, x * 10]) [1, 2]
@@ -912,7 +912,7 @@ end)
     // Multi-file package with prelude: both child modules and main get prelude.
     let util = Module::from_parts(
         Source::new(
-            "@pub { sum-evens }\nsum-evens = xs -> xs |> filter (x -> x % 2 == 0) |> reduce (a b -> a + b) 0\n",
+            "@pub { sum-evens }\nsum-evens = xs -> xs |> filter (x -> x mod 2 == 0) |> reduce (a b -> a + b) 0\n",
             &PathBuf::from("src/util.kk"),
         ),
         vec![],
@@ -1038,7 +1038,7 @@ fn incremental_session_persistence_macros_mut_and_wildcard_use() {
     session
         .eval_str(
             r#"
-m = mod do
+m = module do
     @pub { plus-one, double }
     macro plus-one = [e] -> Form [e, Op "+", Lit 1]
     double = x -> x * 2
@@ -2324,7 +2324,7 @@ end with do
     | :use-value n -> if is-int n do n else 0 end
     | :skip        -> 99
 end) with k do
-    | raise :need-fix n if n == 0 -> k.restart :use-value 0
+    | raise :need-fix n if is-int n and n == 0 -> k.restart :use-value 0
     | raise :need-fix _ -> do
         use k.{ restart as invoke, has-restart, restarts }
         if has-restart :skip and count restarts == 2 do
@@ -3058,7 +3058,7 @@ dense   = f64-from-list [1.0, 2.0, 3.0]
 helper  = a b -> a * table.scale + b
 
 x -> do
-    tag = if x % 2 == 0 do "lo" else "hi" end
+    tag = if x mod 2 == 0 do "lo" else "hi" end
     w   = weights |> map-get tag |> unwrap-or 1
     bonus = if set-has x special do 100 else 0 end
     sub = scope (s -> do
@@ -3113,7 +3113,7 @@ effect App-IO = (Net-IO, Clock-Now, raise :invalid-port)
 
 record Port-Raw = { raw :: String }
 
-net = mod do
+net = module do
     @pub { Port, make, raw }
     opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
     make :: Int -> Port can Condition = n -> Port { value = n }
@@ -3142,7 +3142,7 @@ fetch-port :: String -> Port can (Ask-Config, raise :invalid-port, Condition, ..
 end
 
 my-map :: (a -> b can e) -> List[a] -> List[b] can e = f xs -> do
-    go = (acc, rem) -> match rem do
+    go = (acc, remaining) -> match remaining do
         | []        -> acc
         | [x, ..ts] -> go ([..acc, f x], ts)
     end
@@ -3294,7 +3294,7 @@ net-only
     );
     assert!(
         typecheck(Source::source(
-            "boom = do m = mod do effect Secret\n fire = () -> Secret () end\n m.fire end\nboom"
+            "boom = do m = module do effect Secret\n fire = () -> Secret () end\n m.fire end\nboom"
         ))
         .is_err(),
         "local generative effect dropped from local module export must be rejected"

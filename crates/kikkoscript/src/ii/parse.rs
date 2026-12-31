@@ -501,7 +501,7 @@ impl<'a> IIParser<'a> {
         match b {
             b'(' => self.parse_unit_or_group(depth, discarded),
             b'[' => self.parse_list(depth + 1, discarded),
-            b'{' => self.parse_map(None, depth + 1, discarded),
+            b'{' => self.parse_map(depth + 1, discarded),
             b'#' => self.parse_hash_form(depth, discarded),
             b':' => self.parse_keyword(discarded),
             b'"' => {
@@ -739,7 +739,6 @@ impl<'a> IIParser<'a> {
         let next = self.bytes.get(start + 1).copied();
         match next {
             Some(b'{') => self.parse_set(depth + 1, discarded),
-            Some(b':') => self.parse_namespaced_map(depth + 1, discarded),
             Some(b'_') => {
                 // Should already have been consumed by `skip_ws_and_discards`,
                 // but handle defensively if invoked directly.
@@ -749,52 +748,6 @@ impl<'a> IIParser<'a> {
             Some(_) => self.parse_tagged_literal(depth, discarded),
             None => Err(self.syntax_at(start, "Unexpected `#` at end of ii input")),
         }
-    }
-
-    fn parse_namespaced_map(&mut self, depth: usize, discarded: bool) -> Result<IIValue, IIError> {
-        let start = self.pos;
-        let after_colon = start + 2;
-        let Some(first_ns) = self.src[after_colon..]
-            .chars()
-            .next()
-            .filter(|c| c.is_alphabetic() || *c == '_')
-        else {
-            return Err(self.syntax_at(
-                start,
-                "Expected a namespace name after `#:` (e.g. `#:db{ :host \"localhost\" }`)",
-            ));
-        };
-        let mut scan = scan_ident_tail(self.src, after_colon + first_ns.len_utf8());
-        while self.src[scan..].starts_with('.') {
-            if let Some(ch) = self.src[scan + 1..]
-                .chars()
-                .next()
-                .filter(|c| c.is_alphabetic() || *c == '_')
-            {
-                scan = scan_ident_tail(self.src, scan + 1 + ch.len_utf8());
-            } else {
-                break;
-            }
-        }
-        self.charge_steps(scan - start)?;
-        let ns = &self.src[after_colon..scan];
-        if ns == "_" {
-            return Err(self.syntax_at(
-                start,
-                "Map namespace after `#:` cannot be `_` (use `:_/key` inside a namespaced map to opt out)",
-            ));
-        }
-        if self.bytes.get(scan) != Some(&b'{') {
-            return Err(self.syntax_at(
-                scan,
-                format!(
-                    "Expected `{{` immediately after `#:{}` in namespaced map literal",
-                    ns
-                ),
-            ));
-        }
-        self.pos = scan;
-        self.parse_map(Some(ns), depth, discarded)
     }
 
     fn parse_tagged_literal(&mut self, depth: usize, discarded: bool) -> Result<IIValue, IIError> {
@@ -807,7 +760,7 @@ impl<'a> IIParser<'a> {
             return Err(self.syntax_at(
                 after_hash,
                 format!(
-                    "Invalid tag start `{}` after `#` (expected `{{`, `:`, `_`, or an alphabetic tag name)",
+                    "Invalid tag start `{}` after `#` (expected `{{`, `_`, or an alphabetic tag name)",
                     first_ch
                 ),
             ));
@@ -1105,12 +1058,7 @@ impl<'a> IIParser<'a> {
         }
     }
 
-    fn parse_map(
-        &mut self,
-        namespace: Option<&str>,
-        depth: usize,
-        discarded: bool,
-    ) -> Result<IIValue, IIError> {
+    fn parse_map(&mut self, depth: usize, discarded: bool) -> Result<IIValue, IIError> {
         if depth > self.max_depth {
             return Err(self.syntax_at(
                 self.pos,
@@ -1147,28 +1095,7 @@ impl<'a> IIParser<'a> {
                 return Err(self.syntax_at(open_pos, "Unterminated map `{ ... }`"));
             }
             let key_pos = self.pos;
-            let mut key = self.parse_value_no_discard(depth, discarded)?;
-            if !discarded {
-                if let (Some(ns), IIValue::Keyword(ref mut kw)) = (namespace, &mut key) {
-                    if let Some(opt_out) = kw.strip_prefix("_/") {
-                        *kw = opt_out.to_string();
-                    } else if !kw.contains('/') {
-                        if kw.contains('.') {
-                            return Err(self.syntax_at(
-                                key_pos,
-                                format!(
-                                    "Unqualified dotted keyword `:{}` cannot be auto-namespaced inside `#:{}{{ ... }}` (keywords cannot contain `.` after `/`; qualify the key explicitly)",
-                                    kw, ns
-                                ),
-                            ));
-                        }
-                        let extra = ns.len().saturating_add(1);
-                        self.charge_bytes(extra)?;
-                        self.charge_steps(extra)?;
-                        *kw = format!("{}/{}", ns, kw);
-                    }
-                }
-            }
+            let key = self.parse_value_no_discard(depth, discarded)?;
             self.skip_ws_and_discards(depth, false)?;
             if self.pos >= self.bytes.len() || matches!(self.bytes[self.pos], b'}' | b',') {
                 return Err(self.syntax_at(

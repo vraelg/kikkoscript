@@ -380,6 +380,7 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         let first_pat = self.ast_to_pattern(left)?;
         Self::reject_or_in_irrefutable_pattern(&first_pat, "`=` bindings")?;
+        Self::check_pattern_no_top_level_fn_intersection(&first_pat)?;
         let mut pats = vec![first_pat];
         let rhs_prec = Prec::Assign.left().unwrap_or(Prec::End);
         let rhs = loop {
@@ -412,6 +413,7 @@ impl Parser {
                 }
                 let next_pat = self.ast_to_pattern(next_lhs)?;
                 Self::reject_or_in_irrefutable_pattern(&next_pat, "`=` bindings")?;
+                Self::check_pattern_no_top_level_fn_intersection(&next_pat)?;
                 pats.push(next_pat);
                 continue;
             }
@@ -434,6 +436,7 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         let pattern = self.ast_to_pattern(left)?;
         Self::reject_or_in_irrefutable_pattern(&pattern, "`:=` mutations")?;
+        Self::check_pattern_no_top_level_fn_intersection(&pattern)?;
         self.binop(pattern, cur, false, ResOp::MutAssign, |l, r| {
             AST::Base(Base::mut_assign(l, r))
         })
@@ -457,6 +460,7 @@ impl Parser {
         let lhs = self.expr(cur, Prec::Assign.left().unwrap_or(Prec::End))?;
         let pattern = self.ast_to_pattern(lhs)?;
         Self::reject_or_in_irrefutable_pattern(&pattern, "`mut` declarations")?;
+        Self::check_pattern_no_top_level_fn_intersection(&pattern)?;
         if !pattern_binds_symbol(&pattern.item) {
             return Err(Syntax::error(
                 "`mut` declaration must bind at least one variable",

@@ -42,9 +42,9 @@ record Supervisor-Report[a] = {
     intensity-exceeded :: Bool,
 }
 
-std = mod do
+std = module do
     @pub { supervisor }
-    supervisor = mod do
+    supervisor = module do
         use concurrency.protocol.{
             Coop-Protocol, Coop-Yield, Coop-Fork, Coop-Wait, Coop-Cancel, Coop-Park, Coop-Wake,
             Coop-Check,
@@ -137,7 +137,7 @@ std = mod do
                 end
 
                 ;; Start all children in forward specification order (0 .. n-1).
-                start-initial = idx rem gen acc -> match rem do
+                start-initial = idx remaining gen acc -> match remaining do
                     | [] -> (list-reverse acc, gen)
                     | [sp, ..more] -> do
                         slot = spawn-one idx gen sp
@@ -148,13 +148,13 @@ std = mod do
                 ;; Cancel running slots at indices `>= from-idx` in reverse order (OTP style).
                 cancel-range = from-idx skip-idx slots -> do
                     indexed = do
-                        go = i rem acc -> match rem do
+                        go = i remaining acc -> match remaining do
                             | [] -> acc
                             | [sl, ..more] -> go (i + 1) more ([(i, sl)] ++ acc)
                         end
                         go 0 slots []
                     end
-                    walk = rem -> match rem do
+                    walk = remaining -> match remaining do
                         | [] -> ()
                         | [(i, sl), ..more] -> do
                             when (i >= from-idx and i != skip-idx) do

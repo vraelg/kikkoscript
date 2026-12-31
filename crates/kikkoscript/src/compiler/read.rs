@@ -25,8 +25,8 @@ pub(crate) enum StmtStartCheck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DelimKind {
     Paren,
+    FnParen,
     Curly,
-    NsCurly,
     Set,
     Square,
     DoEnd,
@@ -37,8 +37,8 @@ impl DelimKind {
     fn from_delim(d: &Delim) -> Self {
         match d {
             Delim::Paren => Self::Paren,
+            Delim::FnParen => Self::FnParen,
             Delim::Curly => Self::Curly,
-            Delim::NsCurly(_) => Self::NsCurly,
             Delim::Set => Self::Set,
             Delim::Square => Self::Square,
             Delim::DoEnd => Self::DoEnd,
@@ -316,8 +316,8 @@ impl<'a> SliceStmtChecker<'a> {
             return false;
         };
         opening == closing
-            || (matches!(opening, DelimKind::Set | DelimKind::NsCurly)
-                && closing == DelimKind::Curly)
+            || (opening == DelimKind::Set && closing == DelimKind::Curly)
+            || (opening == DelimKind::FnParen && closing == DelimKind::Paren)
     }
 
     fn enter_group(
@@ -332,8 +332,8 @@ impl<'a> SliceStmtChecker<'a> {
         self.opening.push((delim, is_nominal_curly, consumes_end));
         match delim {
             DelimKind::DoEnd => self.skip_block(false),
-            DelimKind::Curly | DelimKind::NsCurly => self.skip_block(true),
-            DelimKind::Paren => self.skip_form(),
+            DelimKind::Curly => self.skip_block(true),
+            DelimKind::Paren | DelimKind::FnParen => self.skip_form(),
             DelimKind::Square | DelimKind::Set => self.skip_list(),
         }
     }
@@ -757,7 +757,7 @@ impl Reader {
                         _ => PrevKind::Other,
                     };
                     after_sep = false;
-                    after_op = true;
+                    after_op = op != "<&>";
                     after_kw_cont = false;
                 }
                 other => {
@@ -765,7 +765,8 @@ impl Reader {
                     let ends_with_cont_kw = !prev_was_dot
                         && matches!(
                             other,
-                            Token::Iden(s) if matches!(s.as_str(), "if" | "and" | "or" | "with")
+                            Token::Iden(s)
+                                if matches!(s.as_str(), "if" | "and" | "or" | "mod" | "rem" | "with")
                         )
                         && !matches!(
                             checker.peek_token(),
@@ -824,6 +825,7 @@ impl Reader {
             Token::Label(label) => Some(TokenTree::Label(label)),
             Token::Op(op, spacing) => Some(TokenTree::Op(op, spacing)),
             Token::Lit(lit) => Some(TokenTree::Lit(lit)),
+            Token::Placeholder(p) => Some(TokenTree::Placeholder(p)),
             _ => None,
         }
     }
@@ -858,8 +860,8 @@ impl Reader {
     }
 
     /// Consumes and discards one balanced structural form following `#_`,
-    /// supporting stacked `#_#_` discards, balanced groups (`(...)`, `[...]`,
-    /// `{...}`, `#{...}`, `#:ns{...}`, `do ... end`), attached prefix unary
+    /// supporting stacked `#_#_` discards, balanced groups (`(...)`, `#(...)`,
+    /// `[...]`, `{...}`, `#{...}`, `do ... end`), attached prefix unary
     /// operators (`-5`, `+3`, `.a.b`, `-a.b`), `..spread`, chained tight field
     /// accesses (`user.name`), `@pub { ... }`, and same-line nominal records
     /// (`Name { ... }`). Returns `(saw_sep, discarded_bare_comma)`.
@@ -1180,9 +1182,10 @@ impl Reader {
                             comma_sp,
                         ));
                     }
+                    let is_umbrella = op == "<&>";
                     tokens.push(Spanned::new(TokenTree::Op(op, spacing), span));
                     after_sep = false;
-                    after_op = true;
+                    after_op = !is_umbrella;
                     after_kw_cont = false;
                     continue;
                 }
@@ -1202,7 +1205,7 @@ impl Reader {
 
                     let is_cont_head_kw = matches!(
                         &item.item,
-                        TokenTree::Iden(s) if matches!(s.as_str(), "and" | "or" | "with")
+                        TokenTree::Iden(s) if matches!(s.as_str(), "and" | "or" | "mod" | "rem" | "with")
                     );
                     if after_sep
                         && !after_op
@@ -1224,7 +1227,7 @@ impl Reader {
                         && matches!(
                             &item.item,
                             TokenTree::Iden(s)
-                                if matches!(s.as_str(), "if" | "and" | "or" | "with")
+                                if matches!(s.as_str(), "if" | "and" | "or" | "mod" | "rem" | "with")
                         );
                     after_sep = false;
                     after_op = false;
@@ -1361,12 +1364,15 @@ impl Reader {
                         line = vec![];
                     }
                     let is_comma = op == ",";
+                    let is_umbrella = op == "<&>";
                     let spanned = Spanned::new(TokenTree::Op(op, spacing), span);
                     line.push(spanned);
                     after_sep = false;
                     // Inside `{ ... }` braces, a trailing comma at end-of-line
                     // terminates the entry rather than joining the next line.
-                    after_op = !(is_brace && is_comma);
+                    // Similarly, `<&>` finishes a standalone umbrella signature
+                    // line rather than joining the first equation line onto it.
+                    after_op = !(is_brace && is_comma) && !is_umbrella;
                     after_kw_cont = false;
                     continue;
                 }
@@ -1386,7 +1392,7 @@ impl Reader {
 
             let is_cont_head_kw = matches!(
                 &item.item,
-                TokenTree::Iden(s) if matches!(s.as_str(), "and" | "or" | "with")
+                TokenTree::Iden(s) if matches!(s.as_str(), "and" | "or" | "mod" | "rem" | "with")
             ) && !matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "::" || op == "=");
 
             if after_sep && !after_op && !after_kw_cont && !is_cont_head_kw && !line.is_empty() {
@@ -1402,7 +1408,8 @@ impl Reader {
             let ends_with_cont_kw = !prev_was_dot
                 && matches!(
                     &item.item,
-                    TokenTree::Iden(s) if matches!(s.as_str(), "if" | "and" | "or" | "with")
+                    TokenTree::Iden(s)
+                        if matches!(s.as_str(), "if" | "and" | "or" | "mod" | "rem" | "with")
                 )
                 && !matches!(self.peek_token(), Some(Token::Op(op, _)) if op == "::" || op == "=");
 
@@ -1453,16 +1460,9 @@ impl Reader {
         let tree = match delim.item {
             Delim::DoEnd => self.block(false)?,
             Delim::Curly => self.block(true)?,
-            Delim::NsCurly(ns) => {
-                let inner = self.block(true)?;
-                let lines = match inner.item.into_parts() {
-                    crate::construct::token::TokenTreeParts::Brace(lines) => lines,
-                    _ => unreachable!(),
-                };
-                Spanned::new(TokenTree::NsBrace(ns, lines), inner.span)
-            }
             Delim::Set => self.list()?.map(TokenTree::Set),
             Delim::Paren => self.form()?.map(TokenTree::Form),
+            Delim::FnParen => self.form()?.map(TokenTree::FnForm),
             Delim::Square => self.list()?.map(TokenTree::List),
         };
 
@@ -1480,8 +1480,8 @@ impl Reader {
         self.consumes_end.pop();
 
         if opening_delim.item == closing_delim.item
-            || (matches!(opening_delim.item, Delim::Set | Delim::NsCurly(_))
-                && closing_delim.item == Delim::Curly)
+            || (opening_delim.item == Delim::Set && closing_delim.item == Delim::Curly)
+            || (opening_delim.item == Delim::FnParen && closing_delim.item == Delim::Paren)
         {
             return Ok(Span::combine(&opening_delim.span, &closing_delim.span));
         }
@@ -1524,6 +1524,7 @@ mod test {
                 Token::Label(_) => " X ",
                 Token::Op(_, _) => " + ",
                 Token::Lit(_) => " 2 ",
+                Token::Placeholder(_) => " % ",
             };
             buffer.write_str(new).unwrap();
         }

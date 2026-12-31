@@ -1,5 +1,5 @@
 @pub { inner as sub }
-inner = mod do
+inner = module do
     @pub { val }
     val = 99
 end

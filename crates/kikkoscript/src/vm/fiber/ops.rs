@@ -4,7 +4,9 @@ use crate::{
     vm::{math, slot::Slot, trace::Trace},
 };
 
-use super::{Fiber, Tick};
+use super::{
+    step_stop_err, step_stop_overflow, step_stop_zero_div, Fiber, StepStop, Tick,
+};
 
 /// Static numeric comparison kind eliminating indirect function-pointer calls
 /// in `compare_numbers` and `load_con_cmp_jump`.
@@ -176,65 +178,86 @@ impl Fiber {
         Ok(())
     }
 
-    #[inline]
-    pub(super) fn add_values(&mut self, left: Data, right: Data) -> Result<Data, Trace> {
-        match (left, right) {
-            (Data::Integer(l), Data::Integer(r)) => l
-                .checked_add(r)
-                .map(Data::Integer)
-                .ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in addition",
-                        vec![self.current_span()],
-                    )
-                }),
-            (Data::Float(l), Data::Float(r)) => Ok(Data::Float(l + r)),
-            (Data::Rat(l), Data::Rat(r)) => l
-                .checked_add(*r)
-                .map(Data::rat)
-                .ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
+    #[cold]
+    #[inline(never)]
+    pub(super) fn arithmetic_overflow_condition(op: &str, message: &str) -> Effect {
+        let mut fields = BTreeMap::new();
+        fields.insert("op".into(), Data::String(op.into()));
+        fields.insert("message".into(), Data::String(message.into()));
+        Effect::condition(Data::tuple(vec![
+            Data::keyword("std/arithmetic-overflow"),
+            Data::record(fields),
+        ]))
+    }
+
+    #[inline(never)]
+    fn add_slow(
+        &mut self,
+        left: Data,
+        right: Data,
+        ip_advance: usize,
+    ) -> Result<(), Box<StepStop>> {
+        let res = match (left, right) {
+            (Data::Integer(l), Data::Integer(r)) => match l.checked_add(r) {
+                Some(v) => Data::Integer(v),
+                None => {
+                    self.ip += ip_advance;
+                    return Err(step_stop_overflow("+", "Integer overflow in addition"));
+                }
+            },
+            (Data::Float(l), Data::Float(r)) => Data::Float(l + r),
+            (Data::Rat(l), Data::Rat(r)) => match l.checked_add(*r) {
+                Some(v) => Data::rat(v),
+                None => {
+                    self.ip += ip_advance;
+                    return Err(step_stop_overflow(
+                        "+",
                         "Rational overflow in addition (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
-                        vec![self.current_span()],
-                    )
-                }),
-            (l, r) => Err(Trace::error(
-                "Type",
-                &format!(
-                    "Cannot add '{}' and '{}' (expected Int, Float, or Rat)",
-                    l.format_preview(256),
-                    r.format_preview(256)
-                ),
-                vec![self.current_span()],
-            )),
-        }
+                    ));
+                }
+            },
+            (l, r) => {
+                return Err(step_stop_err(Trace::error(
+                    "Type",
+                    &format!(
+                        "Cannot add '{}' and '{}' (expected Int, Float, or Rat)",
+                        l.format_preview(256),
+                        r.format_preview(256)
+                    ),
+                    vec![self.current_span()],
+                )));
+            }
+        };
+        self.stack.push_data(res);
+        self.ip += ip_advance;
+        Ok(())
     }
 
     #[inline]
-    pub(super) fn add(&mut self) -> Result<(), Trace> {
+    pub(super) fn add(&mut self) -> Result<(), Box<StepStop>> {
         let len = self.stack.stack.len();
         if len >= 2 {
             if let (Slot::Data(Data::Integer(l)), Slot::Data(Data::Integer(r))) =
                 (&self.stack.stack[len - 2], &self.stack.stack[len - 1])
             {
-                let res = l
-                    .checked_add(*r)
-                    .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
-                self.stack.stack.pop();
-                if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
-                    *dst = res;
+                let (lv, rv) = (*l, *r);
+                if let Some(res) = lv.checked_add(rv) {
+                    self.stack.stack.pop();
+                    if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
+                        *dst = res;
+                    }
+                    self.ip += 1;
+                    return Ok(());
                 }
+                self.stack.stack.pop();
+                self.stack.stack.pop();
                 self.ip += 1;
-                return Ok(());
+                return Err(step_stop_overflow("+", "Integer overflow in addition"));
             }
         }
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
-        let result = self.add_values(left, right)?;
-        self.stack.push_data(result);
-        self.done()
+        self.add_slow(left, right, 1)
     }
 
     #[inline]
@@ -321,147 +344,174 @@ impl Fiber {
         self.done()
     }
 
-    #[inline]
-    pub(super) fn sub_values(&mut self, left: Data, right: Data) -> Result<Data, Trace> {
-        match (left, right) {
-            (Data::Integer(l), Data::Integer(r)) => l
-                .checked_sub(r)
-                .map(Data::Integer)
-                .ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in subtraction",
-                        vec![self.current_span()],
-                    )
-                }),
-            (Data::Float(l), Data::Float(r)) => Ok(Data::Float(l - r)),
-            (Data::Rat(l), Data::Rat(r)) => l
-                .checked_sub(*r)
-                .map(Data::rat)
-                .ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
+    #[inline(never)]
+    fn sub_slow(
+        &mut self,
+        left: Data,
+        right: Data,
+        ip_advance: usize,
+    ) -> Result<(), Box<StepStop>> {
+        let res = match (left, right) {
+            (Data::Integer(l), Data::Integer(r)) => match l.checked_sub(r) {
+                Some(v) => Data::Integer(v),
+                None => {
+                    self.ip += ip_advance;
+                    return Err(step_stop_overflow("-", "Integer overflow in subtraction"));
+                }
+            },
+            (Data::Float(l), Data::Float(r)) => Data::Float(l - r),
+            (Data::Rat(l), Data::Rat(r)) => match l.checked_sub(*r) {
+                Some(v) => Data::rat(v),
+                None => {
+                    self.ip += ip_advance;
+                    return Err(step_stop_overflow(
+                        "-",
                         "Rational overflow in subtraction (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
-                        vec![self.current_span()],
-                    )
-                }),
-            (l, r) => Err(Trace::error(
-                "Type",
-                &format!(
-                    "Cannot subtract '{}' from '{}'",
-                    r.format_preview(256),
-                    l.format_preview(256)
-                ),
-                vec![self.current_span()],
-            )),
-        }
+                    ));
+                }
+            },
+            (l, r) => {
+                return Err(step_stop_err(Trace::error(
+                    "Type",
+                    &format!(
+                        "Cannot subtract '{}' from '{}'",
+                        r.format_preview(256),
+                        l.format_preview(256)
+                    ),
+                    vec![self.current_span()],
+                )));
+            }
+        };
+        self.stack.push_data(res);
+        self.ip += ip_advance;
+        Ok(())
     }
 
     #[inline]
-    pub(super) fn sub(&mut self) -> Result<(), Trace> {
+    pub(super) fn sub(&mut self) -> Result<(), Box<StepStop>> {
         let len = self.stack.stack.len();
         if len >= 2 {
             if let (Slot::Data(Data::Integer(l)), Slot::Data(Data::Integer(r))) =
                 (&self.stack.stack[len - 2], &self.stack.stack[len - 1])
             {
-                let res = l
-                    .checked_sub(*r)
-                    .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
-                self.stack.stack.pop();
-                if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
-                    *dst = res;
+                let (lv, rv) = (*l, *r);
+                if let Some(res) = lv.checked_sub(rv) {
+                    self.stack.stack.pop();
+                    if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
+                        *dst = res;
+                    }
+                    self.ip += 1;
+                    return Ok(());
                 }
+                self.stack.stack.pop();
+                self.stack.stack.pop();
                 self.ip += 1;
-                return Ok(());
+                return Err(step_stop_overflow("-", "Integer overflow in subtraction"));
             }
         }
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
-        let result = self.sub_values(left, right)?;
-        self.stack.push_data(result);
-        self.done()
+        self.sub_slow(left, right, 1)
     }
 
-    pub(super) fn neg(&mut self) -> Result<(), Trace> {
+    #[inline(never)]
+    pub(super) fn neg(&mut self) -> Result<(), Box<StepStop>> {
         let value = self.stack.pop_data();
         let result = match value {
             Data::Float(n) => Data::Float(-n),
-            Data::Integer(n) => Data::Integer(n.checked_neg().ok_or_else(|| {
-                Trace::error(
-                    "Arithmetic",
-                    "Integer overflow in negation",
-                    vec![self.current_span()],
-                )
-            })?),
-            Data::Rat(r) => Data::rat(r.checked_neg().ok_or_else(|| {
-                Trace::error(
-                    "Arithmetic",
-                    "Rational overflow in negation (exact `Rat` value exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
-                    vec![self.current_span()],
-                )
-            })?),
+            Data::Integer(n) => match n.checked_neg() {
+                Some(v) => Data::Integer(v),
+                None => {
+                    self.next();
+                    return Err(step_stop_overflow("-", "Integer overflow in negation"));
+                }
+            },
+            Data::Rat(r) => match r.checked_neg() {
+                Some(v) => Data::rat(v),
+                None => {
+                    self.next();
+                    return Err(step_stop_overflow(
+                        "-",
+                        "Rational overflow in negation (exact `Rat` value exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
+                    ));
+                }
+            },
             other => {
-                return Err(Trace::error(
+                return Err(step_stop_err(Trace::error(
                     "Type",
                     &format!("Cannot negate '{}'", other.format_preview(256)),
                     vec![self.current_span()],
-                ))
+                )));
             }
         };
         self.stack.push_data(result);
-        self.done()
+        self.next();
+        Ok(())
     }
 
-    #[inline]
-    pub(super) fn mul(&mut self) -> Result<(), Trace> {
-        let len = self.stack.stack.len();
-        if len >= 2 {
-            if let (Slot::Data(Data::Integer(l)), Slot::Data(Data::Integer(r))) =
-                (&self.stack.stack[len - 2], &self.stack.stack[len - 1])
-            {
-                let res = l
-                    .checked_mul(*r)
-                    .ok_or_else(|| self.arith_err("Integer overflow in multiplication"))?;
-                self.stack.stack.pop();
-                if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
-                    *dst = res;
-                }
-                self.ip += 1;
-                return Ok(());
-            }
-        }
+    #[inline(never)]
+    fn mul_slow(&mut self) -> Result<(), Box<StepStop>> {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
             (Data::Float(l), Data::Float(r)) => Data::Float(l * r),
-            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_mul(r).ok_or_else(
-                || {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in multiplication",
-                        vec![self.current_span()],
-                    )
-                },
-            )?),
-            (Data::Rat(l), Data::Rat(r)) => {
-                Data::rat(l.checked_mul(*r).ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
+            (Data::Integer(l), Data::Integer(r)) => match l.checked_mul(r) {
+                Some(v) => Data::Integer(v),
+                None => {
+                    self.next();
+                    return Err(step_stop_overflow("*", "Integer overflow in multiplication"));
+                }
+            },
+            (Data::Rat(l), Data::Rat(r)) => match l.checked_mul(*r) {
+                Some(v) => Data::rat(v),
+                None => {
+                    self.next();
+                    return Err(step_stop_overflow(
+                        "*",
                         "Rational overflow in multiplication (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
-                        vec![self.current_span()],
-                    )
-                })?)
-            }
+                    ));
+                }
+            },
             (l, r) => {
-                return Err(Trace::error(
+                return Err(step_stop_err(Trace::error(
                     "Type",
-                    &format!("Cannot multiply '{}' and '{}'", l.format_preview(256), r.format_preview(256)),
+                    &format!(
+                        "Cannot multiply '{}' and '{}'",
+                        l.format_preview(256),
+                        r.format_preview(256)
+                    ),
                     vec![self.current_span()],
-                ))
+                )));
             }
         };
         self.stack.push_data(result);
-        self.done()
+        self.next();
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn mul(&mut self) -> Result<(), Box<StepStop>> {
+        let len = self.stack.stack.len();
+        if len >= 2 {
+            if let (Slot::Data(Data::Integer(l)), Slot::Data(Data::Integer(r))) =
+                (&self.stack.stack[len - 2], &self.stack.stack[len - 1])
+            {
+                let (lv, rv) = (*l, *r);
+                if let Some(res) = lv.checked_mul(rv) {
+                    self.stack.stack.pop();
+                    if let Slot::Data(Data::Integer(dst)) = &mut self.stack.stack[len - 2] {
+                        *dst = res;
+                    }
+                    self.ip += 1;
+                    return Ok(());
+                }
+                self.stack.stack.pop();
+                self.stack.stack.pop();
+                self.ip += 1;
+                return Err(step_stop_overflow("*", "Integer overflow in multiplication"));
+            }
+        }
+        self.mul_slow()
     }
 
     pub(super) fn zero_div_condition(dividend: Data, divisor: Data, op: &str) -> Effect {
@@ -471,11 +521,13 @@ impl Fiber {
         fields.insert("op".into(), Data::String(op.into()));
         fields.insert(
             "message".into(),
-            Data::String(if op == "%" {
-                "Division by zero in remainder".into()
-            } else {
-                "Division by zero".into()
-            }),
+            Data::String(
+                if matches!(op, "mod" | "rem" | "rem-euclid" | "u64-rem") {
+                    "Division by zero in remainder".into()
+                } else {
+                    "Division by zero".into()
+                },
+            ),
         );
         Effect::condition(Data::tuple(vec![
             Data::keyword("std/zero-div"),
@@ -483,200 +535,214 @@ impl Fiber {
         ]))
     }
 
-    pub(super) fn div(&mut self) -> Result<Tick, Trace> {
+    #[inline(never)]
+    pub(super) fn div(&mut self) -> Result<(), Box<StepStop>> {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
             (Data::Float(l), Data::Float(r)) if r == 0.0 => {
                 self.next();
-                return Ok(Tick::Yield(Fiber::zero_div_condition(
-                    Data::Float(l),
-                    Data::Float(r),
-                    "/",
-                )));
+                return Err(step_stop_zero_div(Data::Float(l), Data::Float(r), "/"));
             }
             (Data::Float(l), Data::Float(r)) => Data::Float(l / r),
             (Data::Integer(l), Data::Integer(0)) => {
                 self.next();
-                return Ok(Tick::Yield(Fiber::zero_div_condition(
-                    Data::Integer(l),
-                    Data::Integer(0),
-                    "/",
-                )));
+                return Err(step_stop_zero_div(Data::Integer(l), Data::Integer(0), "/"));
             }
-            (Data::Integer(l), Data::Integer(r)) => Data::Integer(l.checked_div(r).ok_or_else(
-                || {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in division",
-                        vec![self.current_span()],
-                    )
-                },
-            )?),
+            (Data::Integer(l), Data::Integer(r)) => match l.checked_div(r) {
+                Some(v) => Data::Integer(v),
+                None => {
+                    self.next();
+                    return Err(step_stop_overflow("/", "Integer overflow in division"));
+                }
+            },
             (Data::Rat(l), Data::Rat(r)) if r.num() == 0 => {
                 self.next();
-                return Ok(Tick::Yield(Fiber::zero_div_condition(
-                    Data::Rat(l),
-                    Data::Rat(r),
-                    "/",
-                )));
+                return Err(step_stop_zero_div(Data::Rat(l), Data::Rat(r), "/"));
             }
             (Data::Rat(l), Data::Rat(r)) => match l.checked_div(*r) {
                 Ok(Some(q)) => Data::rat(q),
                 Ok(None) => {
-                    return Err(Trace::error(
-                        "Arithmetic",
+                    self.next();
+                    return Err(step_stop_overflow(
+                        "/",
                         "Rational overflow in division (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
-                        vec![self.current_span()],
-                    ))
+                    ));
                 }
                 Err(_) => unreachable!("zero checked above"),
             },
             (l, r) => {
-                return Err(Trace::error(
+                return Err(step_stop_err(Trace::error(
                     "Type",
-                    &format!("Cannot divide '{}' by '{}'", l.format_preview(256), r.format_preview(256)),
+                    &format!(
+                        "Cannot divide '{}' by '{}'",
+                        l.format_preview(256),
+                        r.format_preview(256)
+                    ),
                     vec![self.current_span()],
-                ))
+                )));
             }
         };
         self.stack.push_data(result);
-        self.done()?;
-        Ok(Tick::Continue)
+        self.next();
+        Ok(())
     }
 
-    pub(super) fn rem(&mut self) -> Result<Tick, Trace> {
+    #[inline(never)]
+    pub(super) fn rem(&mut self) -> Result<(), Box<StepStop>> {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
             (Data::Float(l), Data::Float(r)) if r == 0.0 => {
                 self.next();
-                return Ok(Tick::Yield(Fiber::zero_div_condition(
-                    Data::Float(l),
-                    Data::Float(r),
-                    "%",
-                )));
+                return Err(step_stop_zero_div(Data::Float(l), Data::Float(r), "rem"));
             }
             (Data::Float(l), Data::Float(r)) => Data::Float(l % r),
             (Data::Integer(l), Data::Integer(0)) => {
                 self.next();
-                return Ok(Tick::Yield(Fiber::zero_div_condition(
+                return Err(step_stop_zero_div(
                     Data::Integer(l),
                     Data::Integer(0),
-                    "%",
-                )));
+                    "rem",
+                ));
             }
-            (Data::Integer(l), Data::Integer(r)) => {
-                Data::Integer(l.checked_rem(r).ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in remainder",
-                        vec![self.current_span()],
-                    )
-                })?)
-            }
+            (Data::Integer(l), Data::Integer(r)) => match l.checked_rem(r) {
+                Some(v) => Data::Integer(v),
+                None => {
+                    self.next();
+                    return Err(step_stop_overflow("rem", "Integer overflow in remainder"));
+                }
+            },
             (Data::Rat(l), Data::Rat(r)) if r.num() == 0 => {
                 self.next();
-                return Ok(Tick::Yield(Fiber::zero_div_condition(
-                    Data::Rat(l),
-                    Data::Rat(r),
-                    "%",
-                )));
+                return Err(step_stop_zero_div(Data::Rat(l), Data::Rat(r), "rem"));
             }
             (Data::Rat(l), Data::Rat(r)) => match l.checked_rem(*r) {
                 Ok(Some(rem)) => Data::rat(rem),
                 Ok(None) => {
-                    return Err(Trace::error(
-                        "Arithmetic",
+                    self.next();
+                    return Err(step_stop_overflow(
+                        "rem",
                         "Rational overflow in remainder (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
-                        vec![self.current_span()],
-                    ))
+                    ));
                 }
                 Err(_) => unreachable!("zero checked above"),
             },
             (l, r) => {
-                return Err(Trace::error(
+                return Err(step_stop_err(Trace::error(
                     "Type",
-                    &format!("Cannot take remainder of '{}' by '{}'", l.format_preview(256), r.format_preview(256)),
+                    &format!(
+                        "Cannot take remainder of '{}' by '{}'",
+                        l.format_preview(256),
+                        r.format_preview(256)
+                    ),
                     vec![self.current_span()],
-                ))
+                )));
             }
         };
         self.stack.push_data(result);
-        self.done()?;
-        Ok(Tick::Continue)
+        self.next();
+        Ok(())
     }
 
-    pub(super) fn pow(&mut self) -> Result<Tick, Trace> {
+    #[inline(never)]
+    pub(super) fn pow(&mut self) -> Result<(), Box<StepStop>> {
         let right = self.stack.pop_data();
         let left = self.stack.pop_data();
         let result = match (left, right) {
             (Data::Float(l), Data::Float(r)) => Data::Float(math::powf(l, r)),
             (Data::Integer(l), Data::Integer(r)) => {
-                let exp = u32::try_from(r).map_err(|_| {
-                    Trace::error(
+                if r < 0 {
+                    return Err(step_stop_err(Trace::error(
                         "Arithmetic",
                         &format!("Invalid integer exponent '{}'", r),
                         vec![self.current_span()],
-                    )
-                })?;
-                Data::Integer(l.checked_pow(exp).ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in exponentiation",
-                        vec![self.current_span()],
-                    )
-                })?)
+                    )));
+                }
+                match u32::try_from(r) {
+                    Ok(exp) => match l.checked_pow(exp) {
+                        Some(v) => Data::Integer(v),
+                        None => {
+                            self.next();
+                            return Err(step_stop_overflow(
+                                "**",
+                                "Integer overflow in exponentiation",
+                            ));
+                        }
+                    },
+                    Err(_) => match l {
+                        0 => Data::Integer(0),
+                        1 => Data::Integer(1),
+                        -1 => Data::Integer(if (r & 1) == 0 { 1 } else { -1 }),
+                        _ => {
+                            self.next();
+                            return Err(step_stop_overflow(
+                                "**",
+                                "Integer overflow in exponentiation",
+                            ));
+                        }
+                    },
+                }
             }
             (Data::Rat(l), Data::Rat(r)) => {
                 if r.den() != 1 {
-                    return Err(Trace::error(
+                    return Err(step_stop_err(Trace::error(
                         "Arithmetic",
                         &format!(
                             "Rational exponent '{}' must be an exact integer (denominator 1)",
                             r
                         ),
                         vec![self.current_span()],
-                    ));
-                }
-                let exp = i64::try_from(r.num()).map_err(|_| {
-                    Trace::error(
-                        "Arithmetic",
-                        &format!("Rational exponent '{}' out of i64 range", r),
-                        vec![self.current_span()],
-                    )
-                })?;
-                if l.num() == 0 && exp < 0 {
-                    self.next();
-                    return Ok(Tick::Yield(Fiber::zero_div_condition(
-                        Data::Rat(l),
-                        Data::Rat(r),
-                        "**",
                     )));
                 }
-                match l.checked_pow_i64(exp) {
-                    Ok(Some(res)) => Data::rat(res),
-                    Ok(None) => {
-                        return Err(Trace::error(
-                            "Arithmetic",
-                            "Rational overflow in exponentiation (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
-                            vec![self.current_span()],
-                        ))
+                if l.num() == 0 && r.num() < 0 {
+                    self.next();
+                    return Err(step_stop_zero_div(Data::Rat(l), Data::Rat(r), "**"));
+                }
+                match i64::try_from(r.num()) {
+                    Ok(exp) => match l.checked_pow_i64(exp) {
+                        Ok(Some(res)) => Data::rat(res),
+                        Ok(None) => {
+                            self.next();
+                            return Err(step_stop_overflow(
+                                "**",
+                                "Rational overflow in exponentiation (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
+                            ));
+                        }
+                        Err(_) => unreachable!("zero checked above"),
+                    },
+                    Err(_) => {
+                        if l.num() == 0 {
+                            Data::rat(Rat::from_int(0))
+                        } else if *l == Rat::from_int(1) {
+                            Data::rat(Rat::from_int(1))
+                        } else if *l == Rat::from_int(-1) {
+                            Data::rat(Rat::from_int(if (r.num() & 1) == 0 { 1 } else { -1 }))
+                        } else {
+                            self.next();
+                            return Err(step_stop_overflow(
+                                "**",
+                                "Rational overflow in exponentiation (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
+                            ));
+                        }
                     }
-                    Err(_) => unreachable!("zero checked above"),
                 }
             }
             (l, r) => {
-                return Err(Trace::error(
+                return Err(step_stop_err(Trace::error(
                     "Type",
-                    &format!("Cannot raise '{}' to the power of '{}'", l.format_preview(256), r.format_preview(256)),
+                    &format!(
+                        "Cannot raise '{}' to the power of '{}'",
+                        l.format_preview(256),
+                        r.format_preview(256)
+                    ),
                     vec![self.current_span()],
-                ))
+                )));
             }
         };
         self.stack.push_data(result);
-        self.done()?;
-        Ok(Tick::Continue)
+        self.next();
+        Ok(())
     }
 
     pub(super) fn equal(&mut self) -> Result<(), Trace> {
@@ -1010,15 +1076,26 @@ impl Fiber {
                 }
             };
             let needed = if Arc::strong_count(&map) == 1 {
-                1
+                if map.contains_key(key.as_str()) {
+                    0
+                } else if map.len() == crate::common::SMALL_RECORD_LIMIT {
+                    map.len().saturating_add(1)
+                } else {
+                    1
+                }
             } else {
                 map.len().saturating_add(1)
             };
-            self.charge_bytes(needed.saturating_mul(core::mem::size_of::<Data>() + 32))?;
+            if needed > 0 {
+                self.charge_bytes(needed.saturating_mul(core::mem::size_of::<Data>() + 32))?;
+            }
             Arc::make_mut(&mut map).insert_str(key.as_str(), val);
             self.stack.push_data(Data::Record(map));
             self.ip += 3;
             return Ok(());
+        }
+        if count <= 4 {
+            return self.record_update_small(map, count);
         }
         let mut pairs = Vec::with_capacity(count);
         for _ in 0..count {
@@ -1037,14 +1114,85 @@ impl Fiber {
         }
         pairs.reverse();
         let needed = if Arc::strong_count(&map) == 1 {
-            count
+            let new_keys = pairs
+                .iter()
+                .filter(|(k, _)| !map.contains_key(k.as_str()))
+                .count();
+            if new_keys == 0 {
+                0
+            } else if map.len() <= crate::common::SMALL_RECORD_LIMIT
+                && map.len().saturating_add(new_keys) > crate::common::SMALL_RECORD_LIMIT
+            {
+                map.len().saturating_add(new_keys)
+            } else {
+                new_keys
+            }
         } else {
             map.len().saturating_add(count)
         };
-        self.charge_bytes(needed.saturating_mul(core::mem::size_of::<Data>() + 32))?;
+        if needed > 0 {
+            self.charge_bytes(needed.saturating_mul(core::mem::size_of::<Data>() + 32))?;
+        }
         let target = Arc::make_mut(&mut map);
         for (k, v) in pairs {
             target.insert_str(k.as_str(), v);
+        }
+        self.stack.push_data(Data::Record(map));
+        self.ip += 3;
+        Ok(())
+    }
+
+    fn record_update_small(
+        &mut self,
+        mut map: Arc<crate::common::RecordData>,
+        count: usize,
+    ) -> Result<(), Trace> {
+        let mut stack_pairs: [Option<(crate::common::SharedString, Data)>; 4] =
+            [None, None, None, None];
+        for idx in (0..count).rev() {
+            let val = self.stack.pop_data();
+            let key = match self.stack.pop_data() {
+                Data::String(s) => s,
+                other => {
+                    return Err(Trace::error(
+                        "Bytecode",
+                        &format!(
+                            "Expected String record key, found '{}'",
+                            other.format_preview(128)
+                        ),
+                        vec![self.current_span()],
+                    ))
+                }
+            };
+            stack_pairs[idx] = Some((key, val));
+        }
+        let needed = if Arc::strong_count(&map) == 1 {
+            let mut new_keys = 0usize;
+            for (k, _) in stack_pairs[..count].iter().flatten() {
+                if !map.contains_key(k.as_str()) {
+                    new_keys += 1;
+                }
+            }
+            if new_keys == 0 {
+                0
+            } else if map.len() <= crate::common::SMALL_RECORD_LIMIT
+                && map.len().saturating_add(new_keys) > crate::common::SMALL_RECORD_LIMIT
+            {
+                map.len().saturating_add(new_keys)
+            } else {
+                new_keys
+            }
+        } else {
+            map.len().saturating_add(count)
+        };
+        if needed > 0 {
+            self.charge_bytes(needed.saturating_mul(core::mem::size_of::<Data>() + 32))?;
+        }
+        let target = Arc::make_mut(&mut map);
+        for slot in &mut stack_pairs[..count] {
+            if let Some((k, v)) = slot.take() {
+                target.insert_str(k.as_str(), v);
+            }
         }
         self.stack.push_data(Data::Record(map));
         self.ip += 3;
@@ -1339,59 +1487,59 @@ impl Fiber {
 
     /// Superinstruction: `Load a; Load b; Add` (`<a: u16> <b: u16>`).
     #[inline]
-    pub(super) fn load_add(&mut self) -> Result<(), Trace> {
-        let a = self.read_u16(self.ip + 1)? as usize;
-        let b = self.read_u16(self.ip + 3)? as usize;
+    pub(super) fn load_add(&mut self) -> Result<(), Box<StepStop>> {
+        let a = self.read_u16(self.ip + 1).map_err(step_stop_err)? as usize;
+        let b = self.read_u16(self.ip + 3).map_err(step_stop_err)? as usize;
         if let (
             Some(Slot::Data(Data::Integer(l))),
             Some(Slot::Data(Data::Integer(r))),
         ) = (self.stack.get_local_slot(a), self.stack.get_local_slot(b))
         {
-            let res = l
-                .checked_add(*r)
-                .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
-            self.stack.push_data(Data::Integer(res));
+            let (lv, rv) = (*l, *r);
             self.ip += 5;
-            return Ok(());
+            return match lv.checked_add(rv) {
+                Some(res) => {
+                    self.stack.push_data(Data::Integer(res));
+                    Ok(())
+                }
+                None => Err(step_stop_overflow("+", "Integer overflow in addition")),
+            };
         }
-        let left = self.load_local_val(a)?;
-        let right = self.load_local_val(b)?;
-        let res = self.add_values(left, right)?;
-        self.stack.push_data(res);
-        self.ip += 5;
-        Ok(())
+        let left = self.load_local_val(a).map_err(step_stop_err)?;
+        let right = self.load_local_val(b).map_err(step_stop_err)?;
+        self.add_slow(left, right, 5)
     }
 
     /// Superinstruction: `Load a; Load b; Sub` (`<a: u16> <b: u16>`).
     #[inline]
-    pub(super) fn load_sub(&mut self) -> Result<(), Trace> {
-        let a = self.read_u16(self.ip + 1)? as usize;
-        let b = self.read_u16(self.ip + 3)? as usize;
+    pub(super) fn load_sub(&mut self) -> Result<(), Box<StepStop>> {
+        let a = self.read_u16(self.ip + 1).map_err(step_stop_err)? as usize;
+        let b = self.read_u16(self.ip + 3).map_err(step_stop_err)? as usize;
         if let (
             Some(Slot::Data(Data::Integer(l))),
             Some(Slot::Data(Data::Integer(r))),
         ) = (self.stack.get_local_slot(a), self.stack.get_local_slot(b))
         {
-            let res = l
-                .checked_sub(*r)
-                .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
-            self.stack.push_data(Data::Integer(res));
+            let (lv, rv) = (*l, *r);
             self.ip += 5;
-            return Ok(());
+            return match lv.checked_sub(rv) {
+                Some(res) => {
+                    self.stack.push_data(Data::Integer(res));
+                    Ok(())
+                }
+                None => Err(step_stop_overflow("-", "Integer overflow in subtraction")),
+            };
         }
-        let left = self.load_local_val(a)?;
-        let right = self.load_local_val(b)?;
-        let res = self.sub_values(left, right)?;
-        self.stack.push_data(res);
-        self.ip += 5;
-        Ok(())
+        let left = self.load_local_val(a).map_err(step_stop_err)?;
+        let right = self.load_local_val(b).map_err(step_stop_err)?;
+        self.sub_slow(left, right, 5)
     }
 
     /// Superinstruction: `Move a; Move b; Add` (`<a: u16> <b: u16>`).
     #[inline]
-    pub(super) fn move_add(&mut self) -> Result<(), Trace> {
-        let a = self.read_u16(self.ip + 1)? as usize;
-        let b = self.read_u16(self.ip + 3)? as usize;
+    pub(super) fn move_add(&mut self) -> Result<(), Box<StepStop>> {
+        let a = self.read_u16(self.ip + 1).map_err(step_stop_err)? as usize;
+        let b = self.read_u16(self.ip + 3).map_err(step_stop_err)? as usize;
         if a != b {
             if let (
                 Some(Slot::Data(Data::Integer(l))),
@@ -1405,27 +1553,26 @@ impl Fiber {
                 if let Some(sb) = self.stack.get_local_slot_mut(b) {
                     *sb = Slot::NotInit;
                 }
-                let res = lv
-                    .checked_add(rv)
-                    .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
-                self.stack.push_data(Data::Integer(res));
                 self.ip += 5;
-                return Ok(());
+                return match lv.checked_add(rv) {
+                    Some(res) => {
+                        self.stack.push_data(Data::Integer(res));
+                        Ok(())
+                    }
+                    None => Err(step_stop_overflow("+", "Integer overflow in addition")),
+                };
             }
         }
-        let left = self.move_local_val(a)?;
-        let right = self.move_local_val(b)?;
-        let res = self.add_values(left, right)?;
-        self.stack.push_data(res);
-        self.ip += 5;
-        Ok(())
+        let left = self.move_local_val(a).map_err(step_stop_err)?;
+        let right = self.move_local_val(b).map_err(step_stop_err)?;
+        self.add_slow(left, right, 5)
     }
 
     /// Superinstruction: `Move a; Move b; Sub` (`<a: u16> <b: u16>`).
     #[inline]
-    pub(super) fn move_sub(&mut self) -> Result<(), Trace> {
-        let a = self.read_u16(self.ip + 1)? as usize;
-        let b = self.read_u16(self.ip + 3)? as usize;
+    pub(super) fn move_sub(&mut self) -> Result<(), Box<StepStop>> {
+        let a = self.read_u16(self.ip + 1).map_err(step_stop_err)? as usize;
+        let b = self.read_u16(self.ip + 3).map_err(step_stop_err)? as usize;
         if a != b {
             if let (
                 Some(Slot::Data(Data::Integer(l))),
@@ -1439,75 +1586,76 @@ impl Fiber {
                 if let Some(sb) = self.stack.get_local_slot_mut(b) {
                     *sb = Slot::NotInit;
                 }
-                let res = lv
-                    .checked_sub(rv)
-                    .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
-                self.stack.push_data(Data::Integer(res));
                 self.ip += 5;
-                return Ok(());
+                return match lv.checked_sub(rv) {
+                    Some(res) => {
+                        self.stack.push_data(Data::Integer(res));
+                        Ok(())
+                    }
+                    None => Err(step_stop_overflow("-", "Integer overflow in subtraction")),
+                };
             }
         }
-        let left = self.move_local_val(a)?;
-        let right = self.move_local_val(b)?;
-        let res = self.sub_values(left, right)?;
-        self.stack.push_data(res);
-        self.ip += 5;
-        Ok(())
+        let left = self.move_local_val(a).map_err(step_stop_err)?;
+        let right = self.move_local_val(b).map_err(step_stop_err)?;
+        self.sub_slow(left, right, 5)
     }
 
     /// Superinstruction: `Load local; Con con; Add` (`<local: u16> <con: u16>`).
     #[inline]
-    pub(super) fn load_add_con(&mut self) -> Result<(), Trace> {
-        let local = self.read_u16(self.ip + 1)? as usize;
-        let con = self.read_u16(self.ip + 3)? as usize;
-        if let (Some(Slot::Data(Data::Integer(l))), Data::Integer(r)) =
-            (self.stack.get_local_slot(local), self.const_at(con)?)
-        {
-            let res = l
-                .checked_add(*r)
-                .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
-            self.stack.push_data(Data::Integer(res));
+    pub(super) fn load_add_con(&mut self) -> Result<(), Box<StepStop>> {
+        let local = self.read_u16(self.ip + 1).map_err(step_stop_err)? as usize;
+        let con = self.read_u16(self.ip + 3).map_err(step_stop_err)? as usize;
+        if let (Some(Slot::Data(Data::Integer(l))), Data::Integer(r)) = (
+            self.stack.get_local_slot(local),
+            self.const_at(con).map_err(step_stop_err)?,
+        ) {
+            let (lv, rv) = (*l, *r);
             self.ip += 5;
-            return Ok(());
+            return match lv.checked_add(rv) {
+                Some(res) => {
+                    self.stack.push_data(Data::Integer(res));
+                    Ok(())
+                }
+                None => Err(step_stop_overflow("+", "Integer overflow in addition")),
+            };
         }
-        let left = self.load_local_val(local)?;
-        let right = self.const_at(con)?.clone();
-        let res = self.add_values(left, right)?;
-        self.stack.push_data(res);
-        self.ip += 5;
-        Ok(())
+        let left = self.load_local_val(local).map_err(step_stop_err)?;
+        let right = self.const_at(con).map_err(step_stop_err)?.clone();
+        self.add_slow(left, right, 5)
     }
 
     /// Superinstruction: `Load local; Con con; Sub` (`<local: u16> <con: u16>`).
     #[inline]
-    pub(super) fn load_sub_con(&mut self) -> Result<(), Trace> {
-        let local = self.read_u16(self.ip + 1)? as usize;
-        let con = self.read_u16(self.ip + 3)? as usize;
-        if let (Some(Slot::Data(Data::Integer(l))), Data::Integer(r)) =
-            (self.stack.get_local_slot(local), self.const_at(con)?)
-        {
-            let res = l
-                .checked_sub(*r)
-                .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
-            self.stack.push_data(Data::Integer(res));
+    pub(super) fn load_sub_con(&mut self) -> Result<(), Box<StepStop>> {
+        let local = self.read_u16(self.ip + 1).map_err(step_stop_err)? as usize;
+        let con = self.read_u16(self.ip + 3).map_err(step_stop_err)? as usize;
+        if let (Some(Slot::Data(Data::Integer(l))), Data::Integer(r)) = (
+            self.stack.get_local_slot(local),
+            self.const_at(con).map_err(step_stop_err)?,
+        ) {
+            let (lv, rv) = (*l, *r);
             self.ip += 5;
-            return Ok(());
+            return match lv.checked_sub(rv) {
+                Some(res) => {
+                    self.stack.push_data(Data::Integer(res));
+                    Ok(())
+                }
+                None => Err(step_stop_overflow("-", "Integer overflow in subtraction")),
+            };
         }
-        let left = self.load_local_val(local)?;
-        let right = self.const_at(con)?.clone();
-        let res = self.sub_values(left, right)?;
-        self.stack.push_data(res);
-        self.ip += 5;
-        Ok(())
+        let left = self.load_local_val(local).map_err(step_stop_err)?;
+        let right = self.const_at(con).map_err(step_stop_err)?.clone();
+        self.sub_slow(left, right, 5)
     }
 
     /// Superinstruction: `Move local; Con con; Add` (`<local: u16> <con: u16>`).
     /// Preserves Vaporization unique ownership for FBIP CoW `String`/`Bytes`/`List` appends.
     #[inline]
-    pub(super) fn move_add_con(&mut self) -> Result<(), Trace> {
-        let local = self.read_u16(self.ip + 1)? as usize;
-        let con = self.read_u16(self.ip + 3)? as usize;
-        if let Data::Integer(r) = *self.const_at(con)? {
+    pub(super) fn move_add_con(&mut self) -> Result<(), Box<StepStop>> {
+        let local = self.read_u16(self.ip + 1).map_err(step_stop_err)? as usize;
+        let con = self.read_u16(self.ip + 3).map_err(step_stop_err)? as usize;
+        if let Data::Integer(r) = *self.const_at(con).map_err(step_stop_err)? {
             if let Some(slot @ Slot::Data(Data::Integer(_))) = self.stack.get_local_slot_mut(local)
             {
                 let l = match slot {
@@ -1515,28 +1663,27 @@ impl Fiber {
                     _ => unreachable!(),
                 };
                 *slot = Slot::NotInit;
-                let res = l
-                    .checked_add(r)
-                    .ok_or_else(|| self.arith_err("Integer overflow in addition"))?;
-                self.stack.push_data(Data::Integer(res));
                 self.ip += 5;
-                return Ok(());
+                return match l.checked_add(r) {
+                    Some(res) => {
+                        self.stack.push_data(Data::Integer(res));
+                        Ok(())
+                    }
+                    None => Err(step_stop_overflow("+", "Integer overflow in addition")),
+                };
             }
         }
-        let left = self.move_local_val(local)?;
-        let right = self.const_at(con)?.clone();
-        let res = self.add_values(left, right)?;
-        self.stack.push_data(res);
-        self.ip += 5;
-        Ok(())
+        let left = self.move_local_val(local).map_err(step_stop_err)?;
+        let right = self.const_at(con).map_err(step_stop_err)?.clone();
+        self.add_slow(left, right, 5)
     }
 
     /// Superinstruction: `Move local; Con con; Sub` (`<local: u16> <con: u16>`).
     #[inline]
-    pub(super) fn move_sub_con(&mut self) -> Result<(), Trace> {
-        let local = self.read_u16(self.ip + 1)? as usize;
-        let con = self.read_u16(self.ip + 3)? as usize;
-        if let Data::Integer(r) = *self.const_at(con)? {
+    pub(super) fn move_sub_con(&mut self) -> Result<(), Box<StepStop>> {
+        let local = self.read_u16(self.ip + 1).map_err(step_stop_err)? as usize;
+        let con = self.read_u16(self.ip + 3).map_err(step_stop_err)? as usize;
+        if let Data::Integer(r) = *self.const_at(con).map_err(step_stop_err)? {
             if let Some(slot @ Slot::Data(Data::Integer(_))) = self.stack.get_local_slot_mut(local)
             {
                 let l = match slot {
@@ -1544,20 +1691,19 @@ impl Fiber {
                     _ => unreachable!(),
                 };
                 *slot = Slot::NotInit;
-                let res = l
-                    .checked_sub(r)
-                    .ok_or_else(|| self.arith_err("Integer overflow in subtraction"))?;
-                self.stack.push_data(Data::Integer(res));
                 self.ip += 5;
-                return Ok(());
+                return match l.checked_sub(r) {
+                    Some(res) => {
+                        self.stack.push_data(Data::Integer(res));
+                        Ok(())
+                    }
+                    None => Err(step_stop_overflow("-", "Integer overflow in subtraction")),
+                };
             }
         }
-        let left = self.move_local_val(local)?;
-        let right = self.const_at(con)?.clone();
-        let res = self.sub_values(left, right)?;
-        self.stack.push_data(res);
-        self.ip += 5;
-        Ok(())
+        let left = self.move_local_val(local).map_err(step_stop_err)?;
+        let right = self.const_at(con).map_err(step_stop_err)?.clone();
+        self.sub_slow(left, right, 5)
     }
 
     /// Superinstruction: `Load local; JumpIfFalse target` (`<local: u16> <target: u32>`).

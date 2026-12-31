@@ -126,7 +126,7 @@ assert-eq (str-concat ["hi-", "42"]) "hi-42"
 ; Smartmatch `~~` across Regex, Predicate (pure & effectful), Set, Map, and equality
 assert-eq ("hello-123" ~~ /<ident> '-' <digit>+/) true
 assert-eq ("hello" ~~ /^ <digit>+ $/) false
-assert-eq (42 ~~ (n -> n > 10 and n % 2 == 0)) true
+assert-eq (42 ~~ (n -> n > 10 and n mod 2 == 0)) true
 assert-eq (7 ~~ (n -> n > 10)) false
 
 allowed = #{:dev, :staging, :prod}
@@ -185,7 +185,7 @@ fn wave5_nested_where_contracts_inline_where_guards_and_eq_match_narrowing() {
     let out = eval(
         r#"
 ; Nested `where` contracts (`Pos-Even` refines `Even` which refines `Int`)
-type Even = Int where (n -> n % 2 == 0)
+type Even = Int where (n -> n mod 2 == 0)
 type Pos-Even = Even where (n -> n > 0)
 
 ok-val :: Pos-Even = 8

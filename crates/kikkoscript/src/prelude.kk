@@ -17,6 +17,12 @@ type Result[a, e] =
     | Ok a
     | Err e
 
+;;; Three-way total ordering result (`LT`, `EQ`, `GT`).
+type Ordering =
+    | LT
+    | EQ
+    | GT
+
 ;;; Condition payload carrying a human-readable message.
 record Cond-Msg = {
     message :: String,
@@ -65,16 +71,17 @@ record Contract-Fail[a] = {
 type Token-Tree =
     | Block List[List[Token-Node]]
     | Brace List[List[Token-Node]]
-    | Ns-Brace (String, List[List[Token-Node]])
     | List List[Token-Node]
     | Set List[Token-Node]
     | Form List[Token-Node]
+    | Fn-Form List[Token-Node]
     | Iden String
     | Label String
     | Op String
     | Op-Prefix String
     | Op-Tight String
     | Op-Postfix String
+    | Placeholder Int
     | Lit (Int | Float | Rat | String | Keyword | Bool | () | Regex)
 
 ;;; Spanned token node passed to compile-time `macro` functions,
@@ -384,7 +391,7 @@ macro when-pipe = [..args] -> do
             split-arrow more [..acc, t]
         end
     end
-    build-steps = acc rem -> match rem do
+    build-steps = acc rest-clauses -> match rest-clauses do
         | [] -> Ok acc
         | [clause, ..more] -> match split-arrow clause [] do
             | Err msg -> Err msg
@@ -473,7 +480,7 @@ macro some-pipe = [..args] -> do
             | Ok parts -> collect-items more (acc ++ parts)
         end
     end
-    build-steps = acc rem -> match rem do
+    build-steps = acc rest-steps -> match rest-steps do
         | [] -> Ok acc
         | [step, ..more] -> build-steps (Form [acc, Op "|?>", Form step]) more
     end
@@ -512,6 +519,124 @@ complement = pred value -> not (pred value)
 
 ;;; Function composition (`compose outer inner value == outer (inner value)`).
 compose = outer inner value -> outer (inner value)
+
+;;; Open static equality trait (`eq :: a -> a -> Bool`) gating the `==` and `!=`
+;;; operators. Built-in primitive and container types have canonical impls; non-opaque
+;;; records, ADTs, and arbitrary-arity tuples participate structurally, while closures,
+;;; `Secret-Bytes`, `UserData`, effect handles, and sealed `opaque` types without an
+;;; exported `impl Eq` are statically rejected.
+trait Eq[a] = do
+    eq :: a -> a -> Bool
+end
+
+impl Eq for () do
+    eq = __prim-eq
+end
+
+impl Eq for Bool do
+    eq = __prim-eq
+end
+
+impl Eq for Int do
+    eq = __prim-eq
+end
+
+impl Eq for Float do
+    eq = __prim-eq
+end
+
+impl Eq for Rat do
+    eq = __prim-eq
+end
+
+impl Eq for String do
+    eq = __prim-eq
+end
+
+impl Eq for Keyword do
+    eq = __prim-eq
+end
+
+impl Eq for Bytes do
+    eq = __prim-eq
+end
+
+impl Eq for Ordering do
+    eq = __prim-eq
+end
+
+impl Eq for Option[a] where Eq[a] do
+    eq = a b -> match (a, b) do
+        | (None, None) -> true
+        | (Some x, Some y) -> eq x y
+        | _ -> false
+    end
+end
+
+impl Eq for Result[a, e] where (Eq[a], Eq[e]) do
+    eq = a b -> match (a, b) do
+        | (Ok x, Ok y) -> eq x y
+        | (Err x, Err y) -> eq x y
+        | _ -> false
+    end
+end
+
+impl Eq for List[a] where Eq[a] do
+    eq = xs ys -> do
+        go = a b -> match (a, b) do
+            | ([], []) -> true
+            | ([hx, ..tx], [hy, ..ty]) -> if eq hx hy do go tx ty else false end
+            | _ -> false
+        end
+        if list-len xs != list-len ys do false else go xs ys end
+    end
+end
+
+impl Eq for Set[a] where Eq[a] do
+    eq = a b -> if set-count a != set-count b do
+        false
+    else
+        as-list = set-to-list a
+        bs-list = set-to-list b
+        contains-eq = item target-list -> do
+            scan = remaining -> match remaining do
+                | [] -> false
+                | [y, ..tail] -> if eq item y do true else scan tail end
+            end
+            scan target-list
+        end
+        all-in = items target-list -> match items do
+            | [] -> true
+            | [x, ..rest] -> if contains-eq x target-list do all-in rest target-list else false end
+        end
+        all-in as-list bs-list and all-in bs-list as-list
+    end
+end
+
+impl Eq for Map[k, v] where (Eq[k], Eq[v]) do
+    eq = a b -> if map-count a != map-count b do
+        false
+    else
+        a-entries = map-entries a
+        b-entries = map-entries b
+        has-entry = k v target-entries -> do
+            scan = remaining -> match remaining do
+                | [] -> false
+                | [(tk, tv), ..tail] -> if eq k tk and eq v tv do true else scan tail end
+            end
+            scan target-entries
+        end
+        all-entries = entries target-entries -> match entries do
+            | [] -> true
+            | [(k, v), ..rest] -> if has-entry k v target-entries do
+                all-entries rest target-entries
+            else
+                false
+            end
+        end
+        all-entries a-entries b-entries and all-entries b-entries a-entries
+    end
+end
 
 ;;; Open static arithmetic trait (`zero`, `one`, `add`, `sub`, `mul`) covering
 ;;; `Int`, `Rat`, and `Float`, and backing polymorphic `inc`, `dec`, `sum`,
@@ -556,10 +681,10 @@ inc = n -> add n one
 dec = n -> sub n one
 
 ;;; Returns `true` when `n` is divisible by `2`.
-is-even = n -> n % 2 == 0
+is-even = n -> n mod 2 == 0
 
 ;;; Returns `true` when `n` is not divisible by `2`.
-is-odd = n -> n % 2 != 0
+is-odd = n -> n mod 2 != 0
 
 ;; --- Immutable Sequence Operations (Vaporized & Tail-Recursive) --------------
 
@@ -707,12 +832,12 @@ end
 
 ;;; Returns the first `limit` elements of `coll`.
 take = limit coll -> do
-    go = rem acc remaining -> if rem <= 0 do
+    go = left acc remaining -> if left <= 0 do
         acc
     else
         match remaining do
             | [] -> acc
-            | [item, ..tail-items] -> go (rem - 1) [..acc, item] tail-items
+            | [item, ..tail-items] -> go (left - 1) [..acc, item] tail-items
         end
     end
     go limit [] coll
@@ -729,12 +854,12 @@ end
 
 ;;; Drops the first `limit` elements of `coll`.
 drop = limit coll -> do
-    go = rem remaining -> if rem <= 0 do
+    go = left remaining -> if left <= 0 do
         remaining
     else
         match remaining do
             | [] -> []
-            | [_, ..tail-items] -> go (rem - 1) tail-items
+            | [_, ..tail-items] -> go (left - 1) tail-items
         end
     end
     go limit coll
@@ -816,7 +941,7 @@ end
 transpose = rows -> match rows do
     | [] -> []
     | _ -> do
-        peel = heads tails rem -> match rem do
+        peel = heads tails rest-rows -> match rest-rows do
             | [] -> Some (heads, tails)
             | [[], .._] -> None
             | [[head, ..tail-items], ..more] ->
@@ -1020,14 +1145,16 @@ ok-unwrap = res -> match res do
 end
 
 ;;; Intersection-typed unwrap with fallback across both `Option[a]` and `Result[a, e]`.
-unwrap-or :: a -> ([&] (Option[a] -> a) (Result[a, e] -> a))
+unwrap-or :: a -> Option[a] -> a
+unwrap-or :: a -> Result[a, e] -> a
 unwrap-or = fallback value -> match value do
     | Some inner | Ok inner -> inner
     | None | Err _ -> fallback
 end
 
 ;;; Intersection-typed unwrap across `Option[a]` and `Result[a, e]`.
-unwrap :: ([&] (Option[a] -> a can raise :std/unwrap-none) (Result[a, e] -> a can raise :std/unwrap-err))
+unwrap :: Option[a] -> a can raise :std/unwrap-none
+unwrap :: Result[a, e] -> a can raise :std/unwrap-err
 unwrap = value -> match value do
     | Some inner | Ok inner -> inner
     | None -> raise :std/unwrap-none (Cond-Msg {
@@ -1109,65 +1236,113 @@ list-sort-by = lte coll -> do
     sort coll
 end
 
-;;; Open static total-ordering trait (`compare :: a -> a -> Int`, returning a
-;;; negative integer when `a < b`, `0` when `a == b`, and a positive integer
-;;; when `a > b`; standard impls return `-1`, `0`, or `1`).
+;;; Open static total-ordering trait (`compare :: a -> a -> Ordering`, returning
+;;; `LT`, `EQ`, or `GT`).
 ;;; Backs polymorphic `list-sort`; custom types can participate via
 ;;; `impl Ord for My-Type do compare = ... end`.
 trait Ord[a] = do
-    compare :: a -> a -> Int
+    compare :: a -> a -> Ordering
 end
 
 impl Ord for () do
-    compare = _ _ -> 0
+    compare = _ _ -> EQ
 end
 
 impl Ord for Bool do
     compare = a b -> match (a, b) do
-        | (false, true) -> -1
-        | (true, false) -> 1
-        | _ -> 0
+        | (false, true) -> LT
+        | (true, false) -> GT
+        | _ -> EQ
     end
 end
 
 impl Ord for Int do
-    compare = a b -> if a < b do -1 else if a > b do 1 else 0 end
+    compare = a b -> if a < b do LT else if a > b do GT else EQ end
 end
 
 impl Ord for Float do
-    compare = a b -> if a < b do -1 else if a > b do 1 else 0 end
+    compare = a b -> if a < b do LT else if a > b do GT else EQ end
 end
 
 impl Ord for Rat do
-    compare = a b -> if a < b do -1 else if a > b do 1 else 0 end
+    compare = a b -> if a < b do LT else if a > b do GT else EQ end
 end
 
 impl Ord for String do
-    compare = a b -> str-compare a b
+    compare = a b -> do
+        c = str-compare a b
+        if c < 0 do LT else if c > 0 do GT else EQ end
+    end
 end
 
 impl Ord for Keyword do
-    compare = a b -> str-compare (__prim-to-string a) (__prim-to-string b)
+    compare = a b -> do
+        c = str-compare (__prim-to-string a) (__prim-to-string b)
+        if c < 0 do LT else if c > 0 do GT else EQ end
+    end
+end
+
+impl Ord for Ordering do
+    compare = a b -> match (a, b) do
+        | (LT, LT) | (EQ, EQ) | (GT, GT) -> EQ
+        | (LT, _) | (EQ, GT) -> LT
+        | _ -> GT
+    end
+end
+
+impl Ord for Bytes do
+    compare = a b -> do
+        la = bytes-len a
+        lb = bytes-len b
+        n = if la < lb do la else lb end
+        go = idx -> if idx >= n do
+            if la < lb do LT else if la > lb do GT else EQ end
+        else
+            match (bytes-get idx a, bytes-get idx b) do
+                | (Some ba, Some bb) -> if ba < bb do
+                    LT
+                else if ba > bb do
+                    GT
+                else
+                    go (idx + 1)
+                end
+                | _ -> EQ
+            end
+        end
+        go 0
+    end
 end
 
 impl Ord for Option[a] where Ord[a] do
     compare = a b -> match (a, b) do
-        | (None, None) -> 0
-        | (None, Some _) -> -1
-        | (Some _, None) -> 1
+        | (None, None) -> EQ
+        | (None, Some _) -> LT
+        | (Some _, None) -> GT
         | (Some x, Some y) -> compare x y
     end
 end
 
+impl Ord for List[a] where Ord[a] do
+    compare = xs ys -> match (xs, ys) do
+        | ([], []) -> EQ
+        | ([], _) -> LT
+        | (_, []) -> GT
+        | ([hx, ..tx], [hy, ..ty]) -> match compare hx hy do
+            | EQ -> compare tx ty
+            | ord -> ord
+        end
+    end
+end
+
 impl Ord for (a, b) where (Ord[a], Ord[b]) do
-    compare = (a1, a2) (b1, b2) -> do
-        c = compare a1 b1
-        if c == 0 do compare a2 b2 else c end
+    compare = (a1, a2) (b1, b2) -> match compare a1 b1 do
+        | EQ -> compare a2 b2
+        | ord -> ord
     end
 end
 
 ;;; Stable ascending sort over any `Ord[a]` list (`Ord[a] => List[a] -> List[a]`).
-list-sort = coll -> list-sort-by (a b -> compare a b <= 0) coll
+list-sort = coll -> list-sort-by (a b -> match compare a b do | GT -> false | _ -> true end) coll
 
 ;; --- Condition & Warning Combinators -----------------------------------------
 
@@ -1437,12 +1612,12 @@ str-scrub-ansi = text -> regex-replace /\e '[' <[\x30..\x3F]>* <[\x20..\x2F]>* <
 int-to-hex = n -> do
     hex-digit = d -> option-or "" (str-byte-slice-opt d (d + 1) "0123456789abcdef")
     go = v acc ->
-        if v == 0 do str-concat acc else go (v / 16) [hex-digit (v % 16), ..acc] end
+        if v == 0 do str-concat acc else go (v / 16) [hex-digit (v mod 16), ..acc] end
     if n == 0 do
         "0"
     else if n < 0 do
         u = 0 - (n + 1)
-        lo = (u % 16) + 1
+        lo = (u mod 16) + 1
         if lo == 16 do
             "-" ~ go (u / 16 + 1) ["0"]
         else
@@ -1463,7 +1638,7 @@ regex-replace-with = rx transform text -> match regex-find-all rx text do
     | [] -> text
     | matches -> do
         len = str-byte-len text
-        go = cursor acc rem -> match rem do
+        go = cursor acc rest-matches -> match rest-matches do
             | [] -> str-concat [..acc, option-or "" (str-byte-slice-opt cursor len text)]
             | [m, ..more] -> do
                 seg-start = max cursor m.start
@@ -1520,6 +1695,14 @@ end
 
 impl To-String for Secret-Bytes do
     to-string = s -> __prim-to-string s
+end
+
+impl To-String for Ordering do
+    to-string = ord -> match ord do
+        | LT -> "LT"
+        | EQ -> "EQ"
+        | GT -> "GT"
+    end
 end
 
 impl To-String for List[a] where To-String[a] do
@@ -1609,5 +1792,5 @@ end
 ;; Domain-specific effects and helpers live in lazy `std.*` modules:
 ;; `std.net`, `std.os`, `std.io`, `std.cli`, `std.term`, `std.path`,
 ;; `std.grammar`, `std.map`, `std.pred`, `std.spec`, `std.fmt`, `std.stream`,
-;; `std.ord`, `std.ii`, `std.json`, `std.concurrency`, `std.supervisor`,
+;; `std.ord`, `std.ii`, `std.json`, `std.queue`, `std.concurrency`, `std.supervisor`,
 ;; `std.par`, and `std.crypto`.

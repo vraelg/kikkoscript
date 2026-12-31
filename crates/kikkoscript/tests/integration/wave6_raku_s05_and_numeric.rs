@@ -366,7 +366,7 @@ fn wave6_r1_typecheck_false_plain_record_arith_and_sum_fields() {
     let src = "\
 record Tally = { sum :: Int, product :: Int, add :: Int, sub :: Int, mul :: Int, zero :: Int, one :: Int, inc :: Int, dec :: Int }
 r = Tally { sum = 11, product = 22, add = 1, sub = 2, mul = 3, zero = 0, one = 1, inc = 5, dec = 4 }
-m = mod do
+m = module do
   @pub { sum, product, add }
   sum = 33
   product = 44
@@ -442,12 +442,8 @@ assert-eq numbered "a1 b2 c3"
 assert-eq final-count 3
 
 ; 5. Zero-width matches (boundary / empty-string insertion) match `regex-replace` semantics.
-assert-eq
-    (regex-replace-with /^/ (_ -> "> ") "hello")
-    (regex-replace /^/ "> " "hello")
-assert-eq
-    (regex-replace-with /<?before <upper>>/ (_ -> "-") "fooBarBaz")
-    "foo-Bar-Baz"
+assert-eq (regex-replace-with /^/ (_ -> "> ") "hello") (regex-replace /^/ "> " "hello")
+assert-eq (regex-replace-with /<?before <upper>>/ (_ -> "-") "fooBarBaz") "foo-Bar-Baz"
 
 (out1, out2, out3, numbered)
 "#;

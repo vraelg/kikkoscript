@@ -123,6 +123,10 @@ struct OpenDelim {
     /// `true` when this delimiter was opened inside a type context so its
     /// contents format `Label[` tightly.
     is_type_delim: bool,
+    /// `true` when this `{ ... }` is the field body of a `record Name = { ... }`
+    /// declaration, where `::` enters `TypeMode::FullTypeSig` and `=` / `,`
+    /// returns to `TypeMode::Value` for constant field defaults.
+    is_record_decl_body: bool,
     /// `TypeMode` restored when this delimiter closes.
     outer_type_mode: TypeMode,
     /// Kind of `do ... end` block (`Normal`, `Trait`, `TypeAdt`, or `Match`).
@@ -216,7 +220,7 @@ pub fn format_source(input: &str) -> Result<String, Syntax> {
             let mut close_end = end;
             while j < lexed_items.len() && depth > 0 {
                 match lexed_items[j].item {
-                    Token::Open(Delim::Paren) => depth += 1,
+                    Token::Open(Delim::Paren | Delim::FnParen) => depth += 1,
                     Token::Close(Delim::Paren) => {
                         depth -= 1;
                         if depth == 0 {
@@ -534,7 +538,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
             Token::Open(ref delim) => {
                 let is_record_body = type_mode == TypeMode::RecordDeclHeader
                     && matches!(delim, Delim::Curly);
-                let is_type_delim = in_type_context || is_record_body;
+                let is_type_delim = in_type_context && !is_record_body;
                 let outer_type_mode = if is_record_body {
                     TypeMode::Value
                 } else {
@@ -545,6 +549,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                     close_indent: current_line_indent,
                     inner_indent: current_line_indent + 1,
                     is_type_delim,
+                    is_record_decl_body: is_record_body,
                     outer_type_mode,
                     block_kind: BlockKind::Normal,
                     else_tracker: DoEndElseTracker::default(),
@@ -584,7 +589,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         TypeMode::ImplHeader => (false, BlockKind::Normal),
                         _ => {
                             let enclosing_in_curly = delim_stack.last().is_some_and(|d| {
-                                matches!(d.delim, Delim::Curly | Delim::NsCurly(_))
+                                matches!(d.delim, Delim::Curly)
                             });
                             let owners =
                                 active_do_owners(&mut root_do_owners, &mut delim_stack);
@@ -604,6 +609,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>]) -> String {
                         close_indent: current_line_indent,
                         inner_indent: current_line_indent + 1,
                         is_type_delim,
+                        is_record_decl_body: false,
                         outer_type_mode: TypeMode::Value,
                         block_kind,
                         else_tracker: DoEndElseTracker::default(),
@@ -769,7 +775,7 @@ fn is_do_open_with_curly(tokens: &[RawToken<'_>], idx: usize, in_curly: bool) ->
 fn is_do_open_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDelim]) -> bool {
     let in_curly = delim_stack
         .last()
-        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+        .is_some_and(|d| matches!(d.delim, Delim::Curly));
     is_do_open_with_curly(tokens, idx, in_curly)
 }
 
@@ -807,7 +813,7 @@ fn is_end_close_with_curly(tokens: &[RawToken<'_>], idx: usize, in_curly: bool) 
 fn is_end_close_token(tokens: &[RawToken<'_>], idx: usize, delim_stack: &[OpenDelim]) -> bool {
     let in_curly = delim_stack
         .last()
-        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+        .is_some_and(|d| matches!(d.delim, Delim::Curly));
     is_end_close_with_curly(tokens, idx, in_curly)
 }
 
@@ -850,7 +856,9 @@ fn update_do_owners_for_token(
     is_else_chain_head: bool,
 ) {
     match tok {
-        Token::Label(_) | Token::Lit(_) => do_owners_on_nested_group_complete(stack),
+        Token::Label(_) | Token::Lit(_) | Token::Placeholder(_) => {
+            do_owners_on_nested_group_complete(stack)
+        }
         Token::Op(op, _) => {
             if op == "=" && matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq)) {
                 *stack.owners.last_mut().unwrap() = FmtDoOwner::ExpectNormalDo {
@@ -926,14 +934,15 @@ fn update_do_owners_for_token(
                         prev_is_op: true,
                     });
                 }
-                "mod" => {
+                "module" => {
                     stack.owners.push(FmtDoOwner::ExpectNormalDo {
                         needs_expr: false,
                         has_expr: false,
                         prev_is_op: false,
                     });
                 }
-                "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where" => {
+                "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise" | "warn"
+                | "where" => {
                     if let Some(
                         FmtDoOwner::Match {
                             ref mut prev_is_op, ..
@@ -967,7 +976,7 @@ fn build_open_to_close_map(src: &str, tokens: &[RawToken<'_>]) -> HashMap<usize,
         }
         let in_curly = stack
             .last()
-            .is_some_and(|(d, _, _)| matches!(d, Delim::Curly | Delim::NsCurly(_)));
+            .is_some_and(|(d, _, _)| matches!(d, Delim::Curly));
         let prev_tok_is_dot =
             i > 0 && matches!(&tokens[i - 1].token, Token::Op(op, _) if op == ".");
         let next_is_field_op = tokens
@@ -1301,15 +1310,15 @@ fn do_block_has_following_match_do(
                                 prev_is_op: true,
                             });
                         }
-                        "mod" => {
+                        "module" => {
                             inner.push(ScanMatchInnerOwner::ExpectNormalDo {
                                 needs_expr: false,
                                 has_expr: false,
                                 prev_is_op: false,
                             });
                         }
-                        "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn"
-                        | "where" => {
+                        "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise"
+                        | "warn" | "where" => {
                             scan_match_mark_prefix(&mut inner, &mut outer_prev_is_prefix);
                         }
                         _ => {
@@ -1318,7 +1327,7 @@ fn do_block_has_following_match_do(
                     }
                 }
             }
-            Token::Label(_) | Token::Lit(_) => {
+            Token::Label(_) | Token::Lit(_) | Token::Placeholder(_) => {
                 scan_match_complete_expr(&mut inner, &mut outer_prev_is_prefix);
             }
             Token::Sep | Token::Discard => {}
@@ -1540,7 +1549,6 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                     | "++"
                     | "*"
                     | "/"
-                    | "%"
                     | "**"
                     | "=="
                     | "!="
@@ -1550,15 +1558,16 @@ fn is_continuation_tail_op(tok: &RawToken<'_>) -> bool {
                     | ">="
                     | "~~"
             )
-    ) || matches!(&tok.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "with"))
+    ) || matches!(
+        &tok.token,
+        Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "mod" | "rem" | "with")
+    )
 }
 
 fn is_continuation_lead_op(tok: &RawToken<'_>) -> bool {
     match &tok.token {
         Token::Op(op, spacing) => match op.as_str() {
-            "~" | "++" | "*" | "/" | "%" | "**" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "~~" => {
-                true
-            }
+            "~" | "++" | "*" | "/" | "**" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "~~" => true,
             "+" | "-" => !spacing.is_prefix(),
             _ => false,
         },
@@ -1592,14 +1601,16 @@ fn should_continuation_indent(
     if matches!(&curr.token, Token::Op(op, _) if op == "|>" || op == "|?>") {
         return true;
     }
-    // Multi-line leading `and` / `or` / `with` continuations (excluding record keys).
-    if matches!(&curr.token, Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "with"))
-        && !next.is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"))
+    // Multi-line leading `and` / `or` / `mod` / `rem` / `with` continuations (excluding record keys).
+    if matches!(
+        &curr.token,
+        Token::Iden(kw) if matches!(kw.as_str(), "and" | "or" | "mod" | "rem" | "with")
+    ) && !next.is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"))
     {
         return true;
     }
     // Multi-line ADT variants (`type Tree[a] =\n    | Leaf a\n    | Branch ...`),
-    // both at top-level and inside `mod do ... end` or function `do ... end` blocks,
+    // both at top-level and inside `module do ... end` or function `do ... end` blocks,
     // without affecting `match`/`handle`/`restart` arms or stacked `|` or-patterns.
     if type_mode == TypeMode::TypeDeclBody
         && !delim_stack
@@ -1694,7 +1705,7 @@ fn is_match_arm_bar_line(
     }
     let enclosing_in_curly = delim_stack
         .last()
-        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+        .is_some_and(|d| matches!(d.delim, Delim::Curly));
     let open_to_close = caches
         .open_to_close
         .get_or_insert_with(|| build_open_to_close_map(src, tokens));
@@ -1858,7 +1869,7 @@ fn has_assign_ahead_on_line(
     }
     let enclosing_in_curly = delim_stack
         .last()
-        .is_some_and(|d| matches!(d.delim, Delim::Curly | Delim::NsCurly(_)));
+        .is_some_and(|d| matches!(d.delim, Delim::Curly));
     let open_to_close = caches
         .open_to_close
         .get_or_insert_with(|| build_open_to_close_map(src, tokens));
@@ -1908,6 +1919,7 @@ fn update_type_mode_for_token(
                 let enclosing_block = delim_stack.last();
                 let in_trait = enclosing_block
                     .is_some_and(|d| d.delim == Delim::DoEnd && d.block_kind == BlockKind::Trait);
+                let in_record_decl = enclosing_block.is_some_and(|d| d.is_record_decl_body);
                 let in_match = enclosing_block
                     .is_some_and(|d| d.delim == Delim::DoEnd && d.block_kind == BlockKind::Match);
                 let in_block_or_top = enclosing_block
@@ -1916,7 +1928,7 @@ fn update_type_mode_for_token(
                     && !in_match
                     && line_tok_count == 1
                     && prev_on_line.is_some_and(|p| matches!(p.token, Token::Iden(_)));
-                if in_trait {
+                if in_trait || in_record_decl {
                     *type_mode = TypeMode::FullTypeSig;
                 } else if in_match {
                     *type_mode = TypeMode::InlineTypeAnn;
@@ -1978,7 +1990,7 @@ fn update_type_mode_for_token(
                 if !prev_is_dot
                     && matches!(
                         kw.as_str(),
-                        "if" | "else" | "and" | "or" | "with" | "as" | "where"
+                        "if" | "else" | "and" | "or" | "mod" | "rem" | "with" | "as" | "where"
                     ) =>
             {
                 *type_mode = TypeMode::Value;
@@ -2048,7 +2060,7 @@ fn needs_space_between(
 
     // Tight unary `-` / `+` (`-1`, `+3`, `-x`, `(-42)`, `-#{1}`), except before
     // `:keyword` or `/regex/` where `-:` or `-/` would re-lex as a merged
-    // operator (`#` is not in `OP_CHARS`, so `-#{` / `-#:ns{` / `-#_` stay split).
+    // operator (`#` is not in `OP_CHARS`, so `-#{` / `-#(` / `-#_` stay split).
     if prev_was_unary_sign
         && !matches!(
             &curr.token,
@@ -2065,12 +2077,9 @@ fn needs_space_between(
         return false;
     }
 
-    // Empty braces `{}`, empty namespaced maps `#:ns{}`, and empty set literals
-    // `#{}` have no interior space.
-    if matches!(
-        prev.token,
-        Token::Open(Delim::Curly | Delim::NsCurly(_) | Delim::Set)
-    ) && matches!(curr.token, Token::Close(Delim::Curly))
+    // Empty braces `{}` and empty set literals `#{}` have no interior space.
+    if matches!(prev.token, Token::Open(Delim::Curly | Delim::Set))
+        && matches!(curr.token, Token::Close(Delim::Curly))
     {
         return false;
     }
@@ -2088,8 +2097,11 @@ fn needs_space_between(
         return true;
     }
 
-    // No interior padding for `(...)`, `[...]`, and `#{...}`.
-    if matches!(prev.token, Token::Open(Delim::Paren | Delim::Square | Delim::Set)) {
+    // No interior padding for `(...)`, `#(...)`, `[...]`, and `#{...}`.
+    if matches!(
+        prev.token,
+        Token::Open(Delim::Paren | Delim::FnParen | Delim::Square | Delim::Set)
+    ) {
         return false;
     }
     if matches!(curr.token, Token::Close(Delim::Paren | Delim::Square)) {
@@ -2141,13 +2153,14 @@ fn needs_space_between(
         }
     }
 
-    // Spread/rest `..` attaches tightly to following identifier, label, standard
-    // group (`(`, `[`, `{`), or `$`, never to `#{`, `#:ns{`, `/regex/`, or `:kw`.
+    // Spread/rest `..` attaches tightly to following identifier, label, placeholder,
+    // standard group (`(`, `[`, `{`), or `$`, never to `#{`, `/regex/`, or `:kw`.
     if matches!(&prev.token, Token::Op(op, _) if op == "..") {
         let attaches = matches!(
             &curr.token,
             Token::Iden(_)
                 | Token::Label(_)
+                | Token::Placeholder(_)
                 | Token::Open(Delim::Paren | Delim::Square | Delim::Curly)
         ) || matches!(&curr.token, Token::Op(op, _) if op == "$");
         return !attaches;
@@ -2335,8 +2348,12 @@ is-allowed = match do
     | _ -> false
 end
 
-cfg = #:db{ :host \"localhost\", :_/debug true }
-empty-ns = #:db{}
+cfg = { :db/host \"localhost\", :debug true }
+empty-map = {}
+inc = #(% + 1)
+swap = #(%2 ~ %1)
+spread-fn = #([..%, 1])
+rem-val = (-7) mod 3 + (-7) rem 3
 sum = add -5 +3
 joined = \"a\" ~ \"b\"
 merged = [1, 2] ++ #_[99] [3]
@@ -2844,9 +2861,9 @@ type Top-Tree[a] =
 | Top-Leaf a
 | Top-Node List[Top-Tree[a]]
 
-outer = mod do
+outer = module do
     @pub { inner, run }
-    inner = mod do
+    inner = module do
         opaque type Coop-Sig =
             | Coop-Continue
         | Coop-Abort
@@ -2896,9 +2913,9 @@ type Top-Tree[a] =
     | Top-Leaf a
     | Top-Node List[Top-Tree[a]]
 
-outer = mod do
+outer = module do
     @pub { inner, run }
-    inner = mod do
+    inner = module do
         opaque type Coop-Sig =
             | Coop-Continue
             | Coop-Abort

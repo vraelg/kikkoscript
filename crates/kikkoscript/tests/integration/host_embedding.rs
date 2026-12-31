@@ -773,7 +773,7 @@ type Deploy-Action =
     | Scale (String, Int)
     | Configure Configure-Payload
 
-mod do
+module do
     @pub { make-config, plan-action, quick-restart }
     make-config = name -> Service-Config {
         host-name = metrics.prefix ~ "-" ~ slugify name,

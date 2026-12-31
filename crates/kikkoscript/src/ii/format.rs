@@ -3,8 +3,8 @@
 //! Validates input with the strict `.ii` parser first (ensuring syntax errors,
 //! duplicate keys/elements/fields, invalid built-in tags, and depth limits are
 //! never silently mangled), then formats the token stream with 4-space
-//! indentation while preserving `;` comments, `#_` discards, `#:ns{...}`
-//! prefixes, and literal spellings (`'raw'`, `"""..."""`, `'''...'''`, exact
+//! indentation while preserving `;` comments, `#_` discards,
+//! and literal spellings (`'raw'`, `"""..."""`, `'''...'''`, exact
 //! decimals). Enforces strict byte and step budgets across every phase.
 
 use crate::{
@@ -22,7 +22,6 @@ const INDENT_WIDTH: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TokKind {
     OpenCurly,
-    OpenNsMap,
     OpenSet,
     OpenSquare,
     OpenParen,
@@ -61,7 +60,6 @@ struct ParsedGap<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContainerKind {
     Curly,
-    NsMap,
     Set,
     Square,
     Paren,
@@ -145,16 +143,6 @@ fn tokenize_ii<'a>(src: &'a str, budget: &mut IIBudget) -> Result<Vec<RawTok<'a>
                 } else if pos + 1 < len && bytes[pos + 1] == b'_' {
                     pos += 2;
                     TokKind::Discard
-                } else if pos + 1 < len && bytes[pos + 1] == b':' {
-                    let mut scan = pos + 2;
-                    while scan < len && bytes[scan] != b'{' {
-                        scan += src[scan..].chars().next().unwrap().len_utf8();
-                    }
-                    if scan < len && bytes[scan] == b'{' {
-                        scan += 1;
-                    }
-                    pos = scan;
-                    TokKind::OpenNsMap
                 } else {
                     let mut scan = pos + 1;
                     if let Some(ch) = src[scan..].chars().next() {
@@ -439,7 +427,6 @@ fn push_multiquote_reindented(
 fn is_open(kind: TokKind) -> Option<ContainerKind> {
     match kind {
         TokKind::OpenCurly => Some(ContainerKind::Curly),
-        TokKind::OpenNsMap => Some(ContainerKind::NsMap),
         TokKind::OpenSet => Some(ContainerKind::Set),
         TokKind::OpenSquare => Some(ContainerKind::Square),
         TokKind::OpenParen => Some(ContainerKind::Paren),
@@ -465,11 +452,11 @@ fn needs_space_between(prev: TokKind, next: TokKind) -> bool {
         return true;
     }
     match (prev, next) {
-        (TokKind::OpenCurly | TokKind::OpenNsMap, TokKind::CloseCurly) => false,
+        (TokKind::OpenCurly, TokKind::CloseCurly) => false,
         (TokKind::OpenSet, TokKind::CloseCurly) => false,
         (TokKind::OpenSquare, TokKind::CloseSquare) => false,
         (TokKind::OpenParen, TokKind::CloseParen) => false,
-        (TokKind::OpenCurly | TokKind::OpenNsMap, _) => true,
+        (TokKind::OpenCurly, _) => true,
         (_, TokKind::CloseCurly) => true,
         (TokKind::OpenSet | TokKind::OpenSquare | TokKind::OpenParen, _) => false,
         (_, TokKind::CloseSquare | TokKind::CloseParen) => false,
@@ -503,7 +490,7 @@ fn push_spaces_budgeted(
 }
 
 /// Formats an inert `.ii` document in canonical 4-space style while preserving
-/// `;` comments, `#_` discards, `#:ns{...}` prefixes, and literal spellings.
+/// `;` comments, `#_` discards, and literal spellings.
 ///
 /// Validates the document before formatting and guarantees idempotency
 /// (`format(&format(s)?)? == format(s)?`) and semantic preservation
@@ -591,7 +578,7 @@ pub(crate) fn format_ii_bounded(
                 }
             } else if needs_space_between(prev.kind, tok.kind) {
                 // Keep empty or single-line sets `#{:a}` without inner space
-                // while giving `{ :a 1 }` and `#:ns{ :a 1 }` single inner space.
+                // while giving `{ :a 1 }` single inner space.
                 let suppress_set_close = tok.kind == TokKind::CloseCurly
                     && stack.last().is_some_and(|c| c.kind == ContainerKind::Set);
                 if !suppress_set_close {

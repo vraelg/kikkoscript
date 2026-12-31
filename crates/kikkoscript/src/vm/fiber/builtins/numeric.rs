@@ -26,16 +26,21 @@ impl Fiber {
                 let (a, b) = expect_tuple2(span, arg, "rat")?;
                 let num = expect_int(span, a, "rat")?;
                 let den = expect_int(span, b, "rat")?;
+                if den == 0 {
+                    return Ok(BuiltinOutcome::Condition(Fiber::zero_div_condition(
+                        Data::Integer(num),
+                        Data::Integer(0),
+                        "rat",
+                    )));
+                }
                 match Rat::new(num as i128, den as i128) {
                     Ok(r) => {
                         self.charge_bytes(core::mem::size_of::<Rat>())?;
                         Ok(BuiltinOutcome::Value(Data::rat(r)))
                     }
-                    Err(msg) => Ok(BuiltinOutcome::Condition(simple_condition(
-                        "std/zero-div",
-                        "rat",
-                        msg.to_string(),
-                    ))),
+                    Err(msg) => Ok(BuiltinOutcome::Condition(
+                        Fiber::arithmetic_overflow_condition("rat", msg),
+                    )),
                 }
             }
             Builtin::RatFromInt => {
@@ -106,14 +111,15 @@ impl Fiber {
                         "div-euclid",
                     )));
                 }
-                let q = a.checked_div_euclid(b).ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in Euclidean division",
-                        vec![span.clone()],
-                    )
-                })?;
-                Ok(BuiltinOutcome::Value(Data::Integer(q)))
+                match a.checked_div_euclid(b) {
+                    Some(q) => Ok(BuiltinOutcome::Value(Data::Integer(q))),
+                    None => Ok(BuiltinOutcome::Condition(
+                        Fiber::arithmetic_overflow_condition(
+                            "div-euclid",
+                            "Integer overflow in Euclidean division",
+                        ),
+                    )),
+                }
             }
             Builtin::RemEuclid => {
                 let (a_data, b_data) = expect_tuple2(span, arg, "rem-euclid")?;
@@ -126,15 +132,91 @@ impl Fiber {
                         "rem-euclid",
                     )));
                 }
-                let r = a.checked_rem_euclid(b).ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in Euclidean remainder",
-                        vec![span.clone()],
-                    )
-                })?;
-                Ok(BuiltinOutcome::Value(Data::Integer(r)))
+                match a.checked_rem_euclid(b) {
+                    Some(r) => Ok(BuiltinOutcome::Value(Data::Integer(r))),
+                    None => Ok(BuiltinOutcome::Condition(
+                        Fiber::arithmetic_overflow_condition(
+                            "rem-euclid",
+                            "Integer overflow in Euclidean remainder",
+                        ),
+                    )),
+                }
             }
+            Builtin::ModEuclid => {
+                let (left, right) = expect_tuple2(span, arg, "mod")?;
+                match (left, right) {
+                    (Data::Integer(l), Data::Integer(0)) => Ok(BuiltinOutcome::Condition(
+                        Fiber::zero_div_condition(Data::Integer(l), Data::Integer(0), "mod"),
+                    )),
+                    (Data::Integer(l), Data::Integer(r)) => match l.checked_rem_euclid(r) {
+                        Some(v) => Ok(BuiltinOutcome::Value(Data::Integer(v))),
+                        None => Ok(BuiltinOutcome::Condition(
+                            Fiber::arithmetic_overflow_condition(
+                                "mod",
+                                "Integer overflow in Euclidean remainder",
+                            ),
+                        )),
+                    },
+                    (Data::Float(l), Data::Float(r)) if r == 0.0 => Ok(BuiltinOutcome::Condition(
+                        Fiber::zero_div_condition(Data::Float(l), Data::Float(r), "mod"),
+                    )),
+                    (Data::Float(l), Data::Float(r)) => {
+                        Ok(BuiltinOutcome::Value(Data::Float(math::rem_euclid(l, r))))
+                    }
+                    (Data::Rat(l), Data::Rat(r)) if r.num() == 0 => Ok(BuiltinOutcome::Condition(
+                        Fiber::zero_div_condition(Data::Rat(l), Data::Rat(r), "mod"),
+                    )),
+                    (Data::Rat(l), Data::Rat(r)) => match l.checked_rem_euclid(*r) {
+                        Ok(Some(v)) => {
+                            self.charge_bytes(core::mem::size_of::<Rat>())?;
+                            Ok(BuiltinOutcome::Value(Data::rat(v)))
+                        }
+                        Ok(None) => Ok(BuiltinOutcome::Condition(
+                            Fiber::arithmetic_overflow_condition(
+                                "mod",
+                                "Rational overflow in Euclidean remainder (exact `Rat` denominator exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
+                            ),
+                        )),
+                        Err(_) => unreachable!("zero checked above"),
+                    },
+                    (l, r) => Err(type_err(
+                        span,
+                        &format!(
+                            "Cannot take Euclidean remainder of '{}' by '{}'",
+                            l.format_preview(256),
+                            r.format_preview(256)
+                        ),
+                    )),
+                }
+            }
+            Builtin::Abs => match arg {
+                Data::Integer(n) => match n.checked_abs() {
+                    Some(v) => Ok(BuiltinOutcome::Value(Data::Integer(v))),
+                    None => Ok(BuiltinOutcome::Condition(
+                        Fiber::arithmetic_overflow_condition("abs", "Integer overflow in `abs`"),
+                    )),
+                },
+                Data::Float(f) => Ok(BuiltinOutcome::Value(Data::Float(f.abs()))),
+                Data::Rat(r) => match r.checked_abs() {
+                    Some(v) => {
+                        self.charge_bytes(core::mem::size_of::<Rat>())?;
+                        Ok(BuiltinOutcome::Value(Data::rat(v)))
+                    }
+                    None => Ok(BuiltinOutcome::Condition(
+                        Fiber::arithmetic_overflow_condition(
+                            "abs",
+                            "Rational overflow in `abs` (exact `Rat` value exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
+                        ),
+                    )),
+                },
+                other => Err(type_err(
+                    span,
+                    &format!(
+                        "`abs` expects an Int, Float, or Rat, found '{}'",
+                        other.format_preview(256)
+                    ),
+                )),
+            },
             Builtin::Floor | Builtin::Ceil | Builtin::Round | Builtin::FloatToInt => {
                 let op = builtin.name();
                 let f = expect_float(span, arg, op)?;
@@ -170,27 +252,6 @@ impl Fiber {
         span: &Span,
     ) -> Result<Data, Trace> {
         match builtin {
-            Builtin::Abs => match arg {
-                Data::Integer(n) => n.checked_abs().map(Data::Integer).ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
-                        "Integer overflow in `abs`",
-                        vec![span.clone()],
-                    )
-                }),
-                Data::Float(f) => Ok(Data::Float(f.abs())),
-                Data::Rat(r) => r.checked_abs().map(Data::rat).ok_or_else(|| {
-                    Trace::error(
-                        "Arithmetic",
-                        "Rational overflow in `abs` (exact `Rat` value exceeded 128-bit precision; annotate values as `:: Float` or use scientific notation like `0.0e0` for floating-point arithmetic)",
-                        vec![span.clone()],
-                    )
-                }),
-                other => Err(type_err(span, &format!(
-                    "`abs` expects an Int, Float, or Rat, found '{}'",
-                    other.format_preview(256)
-                ))),
-            },
             Builtin::Min => {
                 let (a, b) = expect_tuple2(span, arg, "min")?;
                 match (a, b) {

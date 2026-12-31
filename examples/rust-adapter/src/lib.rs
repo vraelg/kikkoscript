@@ -465,7 +465,7 @@ Bridge-Outcome {
             .eval_str(
                 r#"
 use std.os.{ clock-monotonic }
-mod do
+module do
     @pub { double, greet, stamp, poly-sum }
     double = (n :: Int) -> n * 2
     greet = (name :: String) -> "hi " ~ name

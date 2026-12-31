@@ -148,7 +148,7 @@ record Byte-Span = {
 }
 
 ;;; Sealed token module.
-vault = mod do
+vault = module do
     @pub { Secret, make-secret }
     ;;; Opaque token wrapper.
     opaque record Secret = { raw :: String }
@@ -682,7 +682,7 @@ macro double-it = [x] -> quote (secret-double $x)
 use mhelpers.{ double-it, visible-val }
 
 ;;; Inline module with a private helper called by an exported macro.
-inline-m = mod do
+inline-m = module do
     @pub { triple-it, pub-const }
     private-triple = x -> x * 3
     pub-const = 7
@@ -1176,10 +1176,10 @@ a + b
         sib_analysis.warnings
     );
 
-    // 3. Inline `mod do ... end` exporting a macro: unused private binding
+    // 3. Inline `module do ... end` exporting a macro: unused private binding
     //    `dead-inline = 999` MUST warn while `inner-helper` referenced by the
     //    exported macro must NOT warn across both `kk check` and `kk lsp`.
-    let inline_src = r#"m = mod do
+    let inline_src = r#"m = module do
     @pub { wrap }
     inner-helper = v -> v + 10
     dead-inline = 999
@@ -1376,7 +1376,7 @@ res
     );
 
     // 2. Module-valued document `document_type` must sanitize `#mh` fields.
-    let mod_val_src = r#"mod do
+    let mod_val_src = r#"module do
     @pub { pub-add, double-mac }
     secret-double = n -> n * 2
     pub-add = a b -> a + b
@@ -1576,7 +1576,7 @@ span-sample = Span-Rec { start = 0, end = ascribed }
 
 #[test]
 fn wave8b_sibling_nested_submod_isolation_and_std_top_level_effects() {
-    // 1. Nested inline submodules (including private `secret-sub = mod do ... end`)
+    // 1. Nested inline submodules (including private `secret-sub = module do ... end`)
     //    inside a sibling `.kk` module must NOT leak into consumer top-level LSP
     //    completions or signature help, while qualified `sib.pub-sub.open-fn`
     //    still typechecks and resolves cleanly.
@@ -1584,12 +1584,12 @@ fn wave8b_sibling_nested_submod_isolation_and_std_top_level_effects() {
     let main_uri = "file:///mem/nested_sub_pkg/main.kk";
     let sib_src = r#"@pub { pub-fn, pub-sub }
 
-secret-sub = mod do
+secret-sub = module do
     @pub { hidden-fn }
     hidden-fn = x -> x + 1
 end
 
-pub-sub = mod do
+pub-sub = module do
     @pub { open-fn }
     open-fn = x -> x * 2
 end

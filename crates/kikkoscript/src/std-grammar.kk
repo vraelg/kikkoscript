@@ -175,7 +175,7 @@ __grammar-typed-child-matches = rule-name alias-opt Parse-Node { alias, rule, ..
     end
 
 __grammar-typed-one = red rule-name alias-opt kids -> do
-    go = rem -> match rem do
+    go = remaining -> match remaining do
         | [] -> Err ("Missing expected child `" ~ rule-name ~ "` in CST")
         | [k, ..rest] ->
             if __grammar-typed-child-matches rule-name alias-opt k do red k else go rest end
@@ -184,7 +184,7 @@ __grammar-typed-one = red rule-name alias-opt kids -> do
 end
 
 __grammar-typed-opt = red rule-name alias-opt kids -> do
-    go = rem -> match rem do
+    go = remaining -> match remaining do
         | [] -> Ok None
         | [k, ..rest] ->
             if __grammar-typed-child-matches rule-name alias-opt k do
@@ -197,7 +197,7 @@ __grammar-typed-opt = red rule-name alias-opt kids -> do
 end
 
 __grammar-typed-many = red rule-name alias-opt kids -> do
-    go = acc rem -> match rem do
+    go = acc remaining -> match remaining do
         | [] -> Ok acc
         | [k, ..rest] ->
             if __grammar-typed-child-matches rule-name alias-opt k do
@@ -288,15 +288,15 @@ __grammar-typed-format-found = input offset -> do
                 or is-bidi cp
             hex-digit = d -> option-or "0" (str-byte-slice-opt d (d + 1) "0123456789ABCDEF")
             hex4 = n ->
-                hex-digit ((n / 4096) % 16)
-                ~ hex-digit ((n / 256) % 16)
-                ~ hex-digit ((n / 16) % 16)
-                ~ hex-digit (n % 16)
-            take-visible = acc n rem ->
+                hex-digit ((n / 4096) mod 16)
+                ~ hex-digit ((n / 256) mod 16)
+                ~ hex-digit ((n / 16) mod 16)
+                ~ hex-digit (n mod 16)
+            take-visible = acc n remaining ->
                 if n >= 16 do
                     acc
                 else
-                    match rem do
+                    match remaining do
                         | [] -> acc
                         | [cp, ..rest] ->
                             if is-invisible-or-bidi cp do
@@ -361,9 +361,9 @@ __grammar-typed-parse = g rule-name red input ->
 __grammar-typed-parse-opts = opts g rule-name red input ->
     __grammar-typed-finish-parse input (grammar-parse-opts opts g rule-name input) red
 
-std = mod do
+std = module do
     @pub { grammar }
-    grammar = mod do
+    grammar = module do
         @pub {
             default-opts, span-text, span-capture,
             make-line-index, offset-to-loc, span-to-loc,
@@ -570,7 +570,7 @@ std = mod do
         collect-top-spans = input res -> match res do
             | Err err -> Err err
             | Ok spans -> do
-                go = rem acc -> match rem do
+                go = remaining acc -> match remaining do
                     | [] -> Ok acc
                     | [sp, ..more] ->
                         if sp.depth == 0 do

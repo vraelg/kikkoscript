@@ -18,9 +18,9 @@ record Sink[i, s, c] = {
     complete :: c,
 }
 
-std = mod do
+std = module do
     @pub { stream }
-    stream = mod do
+    stream = module do
         @pub {
             reduced, is-reduced, unreduced, then-flow,
             mapping, filtering, keeping, flat-mapping,
@@ -112,14 +112,14 @@ std = mod do
         taking :: Int -> { init :: () -> acc can ei, step :: acc -> a -> Stream-Step[acc] can es, complete :: acc -> out can ec, .. } -> Sink[() -> (Int, acc) can ei, (Int, acc) -> a -> Stream-Step[(Int, acc)] can es, (Int, acc) -> out can ec] can ex
         taking = limit downstream -> Sink {
             init = -> (limit, downstream.init ()),
-            step = (rem, acc) item -> if rem <= 0 do
+            step = (remaining, acc) item -> if remaining <= 0 do
                 Reduced (0, acc)
             else
                 match downstream.step acc item do
-                    | Continue next -> if rem - 1 <= 0 do
+                    | Continue next -> if remaining - 1 <= 0 do
                         Reduced (0, next)
                     else
-                        Continue (rem - 1, next)
+                        Continue (remaining - 1, next)
                     end
                     | Reduced done -> Reduced (0, done)
                 end
@@ -131,8 +131,8 @@ std = mod do
         dropping :: Int -> { init :: () -> acc can ei, step :: acc -> a -> Stream-Step[acc] can es, complete :: acc -> out can ec, .. } -> Sink[() -> (Int, acc) can ei, (Int, acc) -> a -> Stream-Step[(Int, acc)] can es, (Int, acc) -> out can ec] can ex
         dropping = limit downstream -> Sink {
             init = -> (limit, downstream.init ()),
-            step = (rem, acc) item -> if rem > 0 do
-                Continue (rem - 1, acc)
+            step = (remaining, acc) item -> if remaining > 0 do
+                Continue (remaining - 1, acc)
             else
                 match downstream.step acc item do
                     | Continue next -> Continue (0, next)
@@ -170,7 +170,7 @@ std = mod do
         }
 
         ;;; Removes consecutive duplicate items in a single pass.
-        deduping :: { init :: () -> acc can ei, step :: acc -> a -> Stream-Step[acc] can es, complete :: acc -> out can ec, .. } -> Sink[() -> (Option[a], acc) can ei, (Option[a], acc) -> a -> Stream-Step[(Option[a], acc)] can es, (Option[a], acc) -> out can ec] can ex
+        deduping :: Eq[a] => { init :: () -> acc can ei, step :: acc -> a -> Stream-Step[acc] can es, complete :: acc -> out can ec, .. } -> Sink[() -> (Option[a], acc) can ei, (Option[a], acc) -> a -> Stream-Step[(Option[a], acc)] can es, (Option[a], acc) -> out can ec] can ex
         deduping = downstream -> Sink {
             init = -> (None, downstream.init ()),
             step = (prev, acc) item -> match prev do

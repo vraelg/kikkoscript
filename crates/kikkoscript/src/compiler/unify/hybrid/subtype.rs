@@ -52,7 +52,7 @@ impl RepWalkCtx {
     }
 
     #[inline]
-    pub(super) fn str_eq(&mut self, a: &str, b: &str) -> bool {
+    pub(in crate::compiler::unify) fn str_eq(&mut self, a: &str, b: &str) -> bool {
         if a.len() != b.len() {
             return false;
         }
@@ -66,7 +66,7 @@ impl RepWalkCtx {
     }
 
     #[inline]
-    pub(super) fn consumed_steps(&self, initial_budget: usize) -> usize {
+    pub(in crate::compiler::unify) fn consumed_steps(&self, initial_budget: usize) -> usize {
         initial_budget
             .saturating_sub(self.budget)
             .saturating_add(self.str_steps)
@@ -1842,7 +1842,7 @@ impl Unifier {
                     let base_name = crate::common::nominal_display_name(n);
                     if matches!(
                         base_name,
-                        "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                        "UserData" | "Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read"
                     ) {
                         (false, true)
                     } else {
@@ -2015,7 +2015,7 @@ impl Unifier {
                 "Set" => exact(pred == TypePred::Set),
                 "Map" => exact(pred == TypePred::Map),
                 "Never" => (false, false),
-                "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read" => (false, true),
+                "UserData" | "Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read" => (false, true),
                 _ => match self.lookup_canonical_type_def(name) {
                     Some(TypeDef::Record(_)) => exact(pred == TypePred::Record),
                     Some(TypeDef::Adt(_)) => (false, true),
@@ -2147,7 +2147,7 @@ impl Unifier {
                     let base_name = crate::common::nominal_display_name(n);
                     if matches!(
                         base_name,
-                        "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                        "UserData" | "Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read"
                     ) {
                         (false, true)
                     } else {
@@ -2313,6 +2313,7 @@ impl Unifier {
                 | "UserData"
                 | "Option"
                 | "Result"
+                | "Ordering"
                 | "Json"
                 | "II"
                 | "Tcp-Read" => (false, true),
@@ -3179,7 +3180,7 @@ impl Unifier {
                         Some(TypeDef::Alias { .. } | TypeDef::Contract { .. }) => Concrete::Any,
                         None => match crate::common::nominal_display_name(n) {
                             "UserData" => Concrete::UserData,
-                            b @ ("Option" | "Result" | "Json" | "II" | "Tcp-Read") => {
+                            b @ ("Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read") => {
                                 Concrete::BuiltinAdt(b)
                             }
                             _ => Concrete::Any,
@@ -3234,7 +3235,7 @@ impl Unifier {
                         "Set" => Concrete::Set,
                         "Map" => Concrete::Map,
                         "UserData" => Concrete::UserData,
-                        b @ ("Option" | "Result" | "Json" | "II" | "Tcp-Read") => {
+                        b @ ("Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read") => {
                             Concrete::BuiltinAdt(b)
                         }
                         _ => match u.lookup_canonical_type_def(name) {
@@ -3443,6 +3444,11 @@ impl Unifier {
                             "Result" => {
                                 a.constructors.contains_key("Ok")
                                     || a.constructors.contains_key("Err")
+                            }
+                            "Ordering" => {
+                                a.constructors.contains_key("LT")
+                                    || a.constructors.contains_key("EQ")
+                                    || a.constructors.contains_key("GT")
                             }
                             _ => true,
                         }
@@ -5180,6 +5186,28 @@ impl Unifier {
         Ok(arc)
     }
 
+    /// Borrows parameter variances directly from an already-populated cache
+    /// without cloning `Vec<Variance>` (used by read-only overlap and polarity
+    /// walkers after `ensure_variance_table`).
+    pub(in crate::compiler::unify) fn adt_param_variances_cached_ref(
+        &self,
+        adt_name: &str,
+    ) -> Option<&[Variance]> {
+        let (epoch, ref cached) = self.scopes.variance_cache.as_ref()?;
+        if *epoch != self.scopes.variance_epoch {
+            return None;
+        }
+        if let Some(v) = cached.get(adt_name) {
+            return Some(v.as_slice());
+        }
+        if let Some(def) = self.lookup_canonical_type_def(adt_name) {
+            if let Some(v) = cached.get(def.qualified_name()) {
+                return Some(v.as_slice());
+            }
+        }
+        None
+    }
+
     /// Reads parameter variances from an already-populated cache without
     /// mutating `self` (used by read-only polarity walkers after
     /// `ensure_variance_table`).
@@ -5187,21 +5215,9 @@ impl Unifier {
         &self,
         adt_name: &str,
     ) -> Vec<Variance> {
-        let Some((epoch, ref cached)) = self.scopes.variance_cache else {
-            return Vec::new();
-        };
-        if epoch != self.scopes.variance_epoch {
-            return Vec::new();
-        }
-        if let Some(v) = cached.get(adt_name) {
-            return v.clone();
-        }
-        if let Some(def) = self.lookup_canonical_type_def(adt_name) {
-            if let Some(v) = cached.get(def.qualified_name()) {
-                return v.clone();
-            }
-        }
-        Vec::new()
+        self.adt_param_variances_cached_ref(adt_name)
+            .map(<[Variance]>::to_vec)
+            .unwrap_or_default()
     }
 
     /// Computes exact parameter variance (`Covariant`, `Contravariant`, or

@@ -113,13 +113,12 @@
           "match": "#_"
         },
         {
-          "name": "meta.map.namespaced.begin.kikkoscript",
-          "match": "(#:)([a-zA-Z_][a-zA-Z0-9_-]*(?:\\.[a-zA-Z_][a-zA-Z0-9_-]*)*)(\\{)",
-          "captures": {
-            "1": { "name": "punctuation.definition.map.namespace.kikkoscript" },
-            "2": { "name": "entity.name.namespace.kikkoscript" },
-            "3": { "name": "punctuation.section.braces.begin.kikkoscript" }
-          }
+          "name": "punctuation.section.lambda.begin.kikkoscript",
+          "match": "#\\("
+        },
+        {
+          "name": "variable.parameter.placeholder.kikkoscript",
+          "match": "%(?:1[0-6]|[1-9])?(?![A-Za-z0-9_])"
         },
         {
           "name": "punctuation.section.set.begin.kikkoscript",
@@ -170,7 +169,7 @@
       "patterns": [
         {
           "name": "string.regexp.kikkoscript",
-          "begin": "(?<![A-Za-z0-9_\\)\\]\\}\"'])/(?![\\s=;/])",
+          "begin": "(?<![A-Za-z0-9_\\)\\]\\}\"']|%)/(?![\\s=;/])",
           "end": "/",
           "patterns": [
             { "name": "constant.character.escape.kikkoscript", "match": "\\\\." },
@@ -280,11 +279,15 @@
         },
         {
           "name": "keyword.declaration.kikkoscript",
-          "match": "(?<![A-Za-z0-9_-])(?:mod|use|as|type|record|opaque|trait|impl|where|effect|can|grammar|actions|proto|multi|token|rule|regex|macro|quote|mut)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_-])(?:module|use|as|type|record|opaque|trait|impl|where|effect|can|grammar|actions|proto|multi|token|rule|regex|macro|quote|mut)(?![A-Za-z0-9_-])"
         },
         {
           "name": "keyword.operator.type.kikkoscript",
           "match": "(?<![A-Za-z0-9_-])has(?=\\s*\\{)"
+        },
+        {
+          "name": "keyword.operator.arithmetic.kikkoscript",
+          "match": "(?<![A-Za-z0-9_-])(?:mod|rem)(?![A-Za-z0-9_-])"
         },
         {
           "name": "keyword.operator.logical.kikkoscript",
@@ -314,13 +317,13 @@
     },
     "operators": {
       "name": "keyword.operator.kikkoscript",
-      "match": "(?:\\|\\?>|\\|>|->|=>|:=|==|!=|<=|>=|\\+\\+|\\*\\*|~~|\\.\\.\\$|\\$\\$|\\.\\.|::|[+\\-*/%&|^~<>:=$])"
+      "match": "(?:\\|\\?>|<&>|\\|>|->|=>|:=|==|!=|<=|>=|\\+\\+|\\*\\*|~~|\\.\\.\\$|\\$\\$|\\.\\.|::|[+\\-*/&|^~<>:=$])"
     },
     "builtins": {
       "patterns": [
         {
           "name": "support.function.builtin.kikkoscript",
-          "match": "(?<![A-Za-z0-9_.-])(?:json-stringify-pretty-strict|str-byte-last-index-of-from|blake3-derive-key-secret|bytes-last-index-of-from|grammar-parse-spans-opts|grammar-scan-spans-opts|ii-try-stringify-pretty|json-parse-exact-strict|str-byte-index-of-from|str-byte-last-index-of|str-last-index-of-from|json-stringify-pretty|json-stringify-strict|blake2b-keyed-secret|grammar-parse-result|bytes-index-of-from|bytes-last-index-of|grammar-parse-spans|ii-stringify-pretty|str-from-codepoints|blake3-keyed-secret|bytes-write-f32-be|bytes-write-f32-le|bytes-write-f64-be|bytes-write-f64-le|bytes-write-u16-be|bytes-write-u16-le|bytes-write-u32-be|bytes-write-u32-le|bytes-write-u64-be|bytes-write-u64-le|grammar-parse-opts|grammar-parse-tree|grammar-scan-spans|grammar-trace-opts|hmac-sha256-secret|hmac-sha512-secret|regex-replace-with|str-byte-slice-opt|blake3-derive-key|bytes-read-f32-be|bytes-read-f32-le|bytes-read-f64-be|bytes-read-f64-le|bytes-read-u16-be|bytes-read-u16-le|bytes-read-u32-be|bytes-read-u32-le|bytes-read-u64-be|bytes-read-u64-le|json-parse-strict|secret-from-bytes|str-byte-index-of|str-display-width|str-index-of-from|str-last-index-of|collect-warnings|ii-try-stringify|json-parse-exact|regex-match-from|str-scalar-slice|str-strip-prefix|str-strip-suffix|bytes-from-list|ignore-warnings|is-secret-bytes|keyword-qualify|option-and-then|parse-int-radix|result-and-then|secret-from-str|str-grapheme-at|str-rsplit-once|str-starts-with|strict-warnings|bytes-from-hex|bytes-from-str|bytes-index-of|ed25519-verify|enumerate-from|json-stringify|regex-find-all|regex-match-at|str-byte-slice|str-codepoints|str-scalar-len|str-scrub-ansi|str-split-once|str-trim-start|assert-raises|base64-decode|base64-encode|blake2b-bytes|blake2b-keyed|bytes-to-list|f64-from-list|grammar-parse|grammar-trace|option-unwrap|partition-all|record-to-map|regex-compile|regex-replace|secret-expose|set-intersect|set-is-subset|str-canon-cmp|str-ends-with|str-fold-case|str-graphemes|try-condition|u64-to-string|blake3-bytes|blake3-keyed|bytes-to-hex|bytes-to-str|float-to-int|ii-stringify|int-to-float|is-f64-array|keyword-from|keyword-name|list-reverse|list-sort-by|modify-state|rat-from-int|rat-to-float|record-merge|reduce-right|secret-ct-eq|sha256-bytes|sha512-bytes|str-byte-len|str-canon-eq|str-contains|str-index-of|str-is-empty|str-to-bytes|str-trim-end|with-default|blake2b-hex|bytes-ct-eq|bytes-empty|bytes-slice|dissoc-keys|f64-to-list|frequencies|hmac-sha256|hmac-sha512|list-get-or|list-update|map-entries|parse-float|record-keys|regex-match|rename-keys|select-keys|set-to-list|str-compare|str-replace|str-reverse|str-scalars|then-handle|update-keys|update-vals|blake3-hex|bytes-push|complement|constantly|deep-merge|div-euclid|drop-while|find-index|int-to-hex|is-keyword|json-parse|keyword-ns|list-slice|map-dissoc|map-filter|map-get-or|map-option|map-update|merge-with|record-has|rem-euclid|secret-len|sha256-hex|sha512-hex|str-concat|str-is-nfc|str-repeat|take-while|try-reduce|assert-eq|bytes-get|bytes-len|bytes-set|bytes-xor|enumerate|f64-scale|f64-slice|f64-zeros|get-state|ii-format|interpose|is-finite|is-record|is-string|list-last|list-sort|map-assoc|map-count|map-empty|map-merge|ok-unwrap|option-or|parse-int|parse-rat|partition|put-state|result-or|run-state|set-count|set-empty|set-union|str-bytes|str-lines|str-lower|str-slice|str-split|str-upper|str-words|to-string|transpose|unwrap-or|update-in|assoc-in|distinct|f64-push|flat-map|for-each|group-by|identity|ii-parse|index-by|is-bytes|is-empty|is-float|is-regex|list-get|list-len|list-set|map-from|map-keys|map-vals|set-conj|set-diff|set-disj|set-from|split-by|str-join|str-nfkc|str-nfkd|str-trim|u64-rotl|u64-rotr|zip-with|bit-and|bit-not|bit-shl|bit-shr|bit-xor|compare|compose|f64-add|f64-dot|f64-get|f64-len|f64-set|f64-sum|inspect|is-bool|is-even|is-list|is-none|is-some|is-unit|map-err|map-get|map-has|map-zip|product|rat-den|rat-num|set-has|str-len|str-nfc|str-nfd|u64-add|u64-div|u64-mul|u64-rem|u64-shr|u64-sub|assert|bit-or|concat|dedupe|filter|get-in|is-err|is-inf|is-int|is-map|is-nan|is-odd|is-rat|is-set|map-ok|reduce|remove|str-at|u64-le|u64-lt|unwrap|clamp|count|first|floor|is-ok|ok-or|range|round|ceil|drop|find|flip|into|keep|rest|some|sqrt|take|zero|abs|add|all|any|cos|dec|exp|inc|map|max|min|mul|nth|one|rat|sin|sub|sum|tan|tap|zip|ln)(?![A-Za-z0-9_-])"
+          "match": "(?<![A-Za-z0-9_.-])(?:json-stringify-pretty-strict|str-byte-last-index-of-from|blake3-derive-key-secret|bytes-last-index-of-byte|bytes-last-index-of-from|grammar-parse-spans-opts|grammar-scan-spans-opts|ii-try-stringify-pretty|json-parse-exact-strict|str-byte-index-of-from|str-byte-last-index-of|str-last-index-of-from|json-stringify-pretty|json-stringify-strict|blake2b-keyed-secret|grammar-parse-result|bytes-index-of-byte|bytes-index-of-from|bytes-last-index-of|grammar-parse-spans|ii-stringify-pretty|str-from-codepoints|blake3-keyed-secret|bytes-write-f32-be|bytes-write-f32-le|bytes-write-f64-be|bytes-write-f64-le|bytes-write-u16-be|bytes-write-u16-le|bytes-write-u32-be|bytes-write-u32-le|bytes-write-u64-be|bytes-write-u64-le|grammar-parse-opts|grammar-parse-tree|grammar-scan-spans|grammar-trace-opts|hmac-sha256-secret|hmac-sha512-secret|regex-replace-with|str-byte-slice-opt|blake3-derive-key|bytes-read-f32-be|bytes-read-f32-le|bytes-read-f64-be|bytes-read-f64-le|bytes-read-u16-be|bytes-read-u16-le|bytes-read-u32-be|bytes-read-u32-le|bytes-read-u64-be|bytes-read-u64-le|json-parse-strict|secret-from-bytes|str-byte-index-of|str-display-width|str-index-of-from|str-last-index-of|collect-warnings|ii-try-stringify|json-parse-exact|regex-match-from|str-scalar-slice|str-strip-prefix|str-strip-suffix|bytes-from-list|ignore-warnings|is-secret-bytes|keyword-qualify|option-and-then|parse-int-radix|result-and-then|secret-from-str|str-grapheme-at|str-rsplit-once|str-starts-with|strict-warnings|bytes-from-hex|bytes-from-str|bytes-index-of|ed25519-verify|enumerate-from|json-stringify|regex-find-all|regex-match-at|str-byte-slice|str-codepoints|str-scalar-len|str-scrub-ansi|str-split-once|str-trim-start|assert-raises|base64-decode|base64-encode|blake2b-bytes|blake2b-keyed|bytes-to-list|f64-from-list|grammar-parse|grammar-trace|option-unwrap|partition-all|record-to-map|regex-compile|regex-replace|secret-expose|set-intersect|set-is-subset|str-canon-cmp|str-ends-with|str-fold-case|str-graphemes|try-condition|u64-to-string|blake3-bytes|blake3-keyed|bytes-to-hex|bytes-to-str|float-to-int|ii-stringify|int-to-float|is-f64-array|keyword-from|keyword-name|list-reverse|list-sort-by|modify-state|rat-from-int|rat-to-float|record-merge|reduce-right|secret-ct-eq|sha256-bytes|sha512-bytes|str-byte-len|str-canon-eq|str-contains|str-index-of|str-is-empty|str-to-bytes|str-trim-end|with-default|blake2b-hex|bytes-ct-eq|bytes-empty|bytes-slice|dissoc-keys|f64-to-list|frequencies|hmac-sha256|hmac-sha512|list-get-or|list-update|map-entries|parse-float|record-keys|regex-match|rename-keys|select-keys|set-to-list|str-compare|str-replace|str-reverse|str-scalars|then-handle|update-keys|update-vals|blake3-hex|bytes-push|complement|constantly|deep-merge|div-euclid|drop-while|find-index|int-to-hex|is-keyword|json-parse|keyword-ns|list-slice|map-dissoc|map-filter|map-get-or|map-option|map-update|merge-with|record-has|rem-euclid|secret-len|sha256-hex|sha512-hex|str-concat|str-is-nfc|str-repeat|take-while|try-reduce|assert-eq|bytes-get|bytes-len|bytes-set|bytes-xor|enumerate|f64-scale|f64-slice|f64-zeros|get-state|ii-format|interpose|is-finite|is-record|is-string|list-last|list-sort|map-assoc|map-count|map-empty|map-merge|ok-unwrap|option-or|parse-int|parse-rat|partition|put-state|result-or|run-state|set-count|set-empty|set-union|str-bytes|str-lines|str-lower|str-slice|str-split|str-upper|str-words|to-string|transpose|unwrap-or|update-in|assoc-in|distinct|f64-push|flat-map|for-each|group-by|identity|ii-parse|index-by|is-bytes|is-empty|is-float|is-regex|list-get|list-len|list-set|map-from|map-keys|map-vals|set-conj|set-diff|set-disj|set-from|split-by|str-join|str-nfkc|str-nfkd|str-trim|u64-rotl|u64-rotr|zip-with|bit-and|bit-not|bit-shl|bit-shr|bit-xor|compare|compose|f64-add|f64-dot|f64-get|f64-len|f64-set|f64-sum|inspect|is-bool|is-even|is-list|is-none|is-some|is-unit|map-err|map-get|map-has|map-zip|product|rat-den|rat-num|set-has|str-len|str-nfc|str-nfd|u64-add|u64-div|u64-mul|u64-rem|u64-shr|u64-sub|assert|bit-or|concat|dedupe|filter|get-in|is-err|is-inf|is-int|is-map|is-nan|is-odd|is-rat|is-set|map-ok|reduce|remove|str-at|u64-le|u64-lt|unwrap|clamp|count|first|floor|is-ok|ok-or|range|round|ceil|drop|find|flip|into|keep|rest|some|sqrt|take|zero|abs|add|all|any|cos|dec|exp|inc|map|max|min|mul|nth|one|rat|sin|sub|sum|tan|tap|zip|eq|ln)(?![A-Za-z0-9_-])"
         }
       ]
     },

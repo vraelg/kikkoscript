@@ -17,7 +17,10 @@ use crate::{
         Span, Spanned,
     },
     compat::*,
-    compiler::unify::{ContractKind, DictAccess, DictExpr, TraitPlan},
+    compiler::{
+        interface::PortableConst,
+        unify::{ContractKind, DictAccess, DictExpr, TraitPlan},
+    },
     construct::{
         scope::Scope,
         symbol::UniqueSymbol,
@@ -146,7 +149,9 @@ fn wrap_forward_exported_contracts(
                     wrap_forward_exported_contracts(x, contract_defs, later_contracts, next_sym);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     wrap_forward_exported_contracts(v, contract_defs, later_contracts, next_sym);
                 }
@@ -434,20 +439,236 @@ fn build_access_sst(access: &DictAccess, span: &Span) -> Spanned<SST> {
     }
 }
 
-fn build_dict_sst(expr: &DictExpr, plan: &TraitPlan, span: &Span) -> Spanned<SST> {
+fn build_eq_fn_sst(
+    resolved: &DictExpr,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: &Span,
+) -> Spanned<SST> {
+    let a_sym = alloc_sym(next_sym);
+    let b_sym = alloc_sym(next_sym);
+    let cmp = build_inline_eq_sst(
+        resolved,
+        Spanned::new(SST::Base(Base::Symbol(a_sym)), span.clone()),
+        Spanned::new(SST::Base(Base::Symbol(b_sym)), span.clone()),
+        plan,
+        next_sym,
+        span,
+    );
+    let inner_lam = Spanned::new(
+        SST::ScopedLambda(Box::new(ScopedLambda::new(
+            Spanned::new(Pattern::Symbol(b_sym), span.clone()),
+            cmp,
+            Scope::new(),
+        ))),
+        span.clone(),
+    );
+    Spanned::new(
+        SST::ScopedLambda(Box::new(ScopedLambda::new(
+            Spanned::new(Pattern::Symbol(a_sym), span.clone()),
+            inner_lam,
+            Scope::new(),
+        ))),
+        span.clone(),
+    )
+}
+
+fn build_inline_eq_sst(
+    expr: &DictExpr,
+    l: Spanned<SST>,
+    r: Spanned<SST>,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: &Span,
+) -> Spanned<SST> {
+    let resolved = plan.resolve_dict(expr);
+    match resolved {
+        DictExpr::CanonicalEq => Spanned::new(
+            SST::Base(Base::binop(crate::construct::tree::BinOp::Equal, l, r)),
+            span.clone(),
+        ),
+        DictExpr::SelfImplMethod(local_sym) => {
+            let eq_fn = Spanned::new(SST::Base(Base::Symbol(local_sym)), span.clone());
+            let partial = Spanned::new(SST::Base(Base::call(eq_fn, l)), span.clone());
+            Spanned::new(SST::Base(Base::call(partial, r)), span.clone())
+        }
+        DictExpr::TupleEq(elem_dicts) => {
+            if elem_dicts.is_empty() {
+                let l_sym = alloc_sym(next_sym);
+                let r_sym = alloc_sym(next_sym);
+                return Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        Spanned::new(
+                            SST::Base(Base::assign(
+                                Spanned::new(Pattern::Symbol(l_sym), span.clone()),
+                                l,
+                            )),
+                            span.clone(),
+                        ),
+                        Spanned::new(
+                            SST::Base(Base::assign(
+                                Spanned::new(Pattern::Symbol(r_sym), span.clone()),
+                                r,
+                            )),
+                            span.clone(),
+                        ),
+                        Spanned::new(SST::Base(Base::Lit(Lit::Boolean(true))), span.clone()),
+                    ])),
+                    span.clone(),
+                );
+            }
+            let mut l_syms = Vec::with_capacity(elem_dicts.len());
+            let mut r_syms = Vec::with_capacity(elem_dicts.len());
+            for _ in 0..elem_dicts.len() {
+                l_syms.push(alloc_sym(next_sym));
+                r_syms.push(alloc_sym(next_sym));
+            }
+            let l_pat = Spanned::new(
+                Pattern::Tuple(
+                    l_syms
+                        .iter()
+                        .map(|&s| Spanned::new(Pattern::Symbol(s), span.clone()))
+                        .collect(),
+                ),
+                span.clone(),
+            );
+            let r_pat = Spanned::new(
+                Pattern::Tuple(
+                    r_syms
+                        .iter()
+                        .map(|&s| Spanned::new(Pattern::Symbol(s), span.clone()))
+                        .collect(),
+                ),
+                span.clone(),
+            );
+            let mut acc: Option<Spanned<SST>> = None;
+            for i in (0..elem_dicts.len()).rev() {
+                let cmp = build_inline_eq_sst(
+                    &elem_dicts[i],
+                    Spanned::new(SST::Base(Base::Symbol(l_syms[i])), span.clone()),
+                    Spanned::new(SST::Base(Base::Symbol(r_syms[i])), span.clone()),
+                    plan,
+                    next_sym,
+                    span,
+                );
+                acc = Some(match acc {
+                    None => cmp,
+                    Some(rest) => Spanned::new(
+                        SST::Base(Base::if_expr(
+                            cmp,
+                            rest,
+                            Spanned::new(SST::Base(Base::Lit(Lit::Boolean(false))), span.clone()),
+                        )),
+                        span.clone(),
+                    ),
+                });
+            }
+            Spanned::new(
+                SST::Base(Base::Block(vec![
+                    Spanned::new(SST::Base(Base::assign(l_pat, l)), span.clone()),
+                    Spanned::new(SST::Base(Base::assign(r_pat, r)), span.clone()),
+                    acc.unwrap(),
+                ])),
+                span.clone(),
+            )
+        }
+        DictExpr::RecordEq(field_dicts) => {
+            let l_sym = alloc_sym(next_sym);
+            let r_sym = alloc_sym(next_sym);
+            let stmt_l = Spanned::new(
+                SST::Base(Base::assign(
+                    Spanned::new(Pattern::Symbol(l_sym), span.clone()),
+                    l,
+                )),
+                span.clone(),
+            );
+            let stmt_r = Spanned::new(
+                SST::Base(Base::assign(
+                    Spanned::new(Pattern::Symbol(r_sym), span.clone()),
+                    r,
+                )),
+                span.clone(),
+            );
+            if field_dicts.is_empty() {
+                return Spanned::new(
+                    SST::Base(Base::Block(vec![
+                        stmt_l,
+                        stmt_r,
+                        Spanned::new(SST::Base(Base::Lit(Lit::Boolean(true))), span.clone()),
+                    ])),
+                    span.clone(),
+                );
+            }
+            let mut acc: Option<Spanned<SST>> = None;
+            for (fname, fdict) in field_dicts.iter().rev() {
+                let lf = Spanned::new(
+                    SST::Base(Base::field(
+                        Spanned::new(SST::Base(Base::Symbol(l_sym)), span.clone()),
+                        fname.clone(),
+                    )),
+                    span.clone(),
+                );
+                let rf = Spanned::new(
+                    SST::Base(Base::field(
+                        Spanned::new(SST::Base(Base::Symbol(r_sym)), span.clone()),
+                        fname.clone(),
+                    )),
+                    span.clone(),
+                );
+                let cmp = build_inline_eq_sst(fdict, lf, rf, plan, next_sym, span);
+                acc = Some(match acc {
+                    None => cmp,
+                    Some(rest) => Spanned::new(
+                        SST::Base(Base::if_expr(
+                            cmp,
+                            rest,
+                            Spanned::new(SST::Base(Base::Lit(Lit::Boolean(false))), span.clone()),
+                        )),
+                        span.clone(),
+                    ),
+                });
+            }
+            Spanned::new(
+                SST::Base(Base::Block(vec![stmt_l, stmt_r, acc.unwrap()])),
+                span.clone(),
+            )
+        }
+        other => {
+            let dict_sst = build_dict_sst(&other, plan, next_sym, span);
+            let eq_fn =
+                Spanned::new(SST::Base(Base::field(dict_sst, "eq".to_string())), span.clone());
+            let partial = Spanned::new(SST::Base(Base::call(eq_fn, l)), span.clone());
+            Spanned::new(SST::Base(Base::call(partial, r)), span.clone())
+        }
+    }
+}
+
+fn build_dict_sst(
+    expr: &DictExpr,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: &Span,
+) -> Spanned<SST> {
     let resolved = plan.resolve_dict(expr);
     match resolved {
         DictExpr::ImplRef(access) => build_access_sst(&access, span),
         DictExpr::ImplApp(access, sub_args) => {
             let mut acc = build_access_sst(&access, span);
             for arg in &sub_args {
-                let arg_sst = build_dict_sst(arg, plan, span);
+                let arg_sst = build_dict_sst(arg, plan, next_sym, span);
                 acc = Spanned::new(SST::Base(Base::call(acc, arg_sst)), span.clone());
             }
             acc
         }
         DictExpr::LocalParam(sym) | DictExpr::SelfImplMethod(sym) => {
             Spanned::new(SST::Base(Base::Symbol(sym)), span.clone())
+        }
+        DictExpr::CanonicalEq | DictExpr::TupleEq(_) | DictExpr::RecordEq(_) => {
+            let eq_fn = build_eq_fn_sst(&resolved, plan, next_sym, span);
+            Spanned::new(
+                SST::Base(Base::Record(vec![("eq".to_string(), eq_fn)])),
+                span.clone(),
+            )
         }
         DictExpr::Deferred(_) => Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
     }
@@ -960,6 +1181,7 @@ fn rewrite_type_decl(
         }
         TypeDeclBody::Record {
             fields,
+            defaults: _,
             contract: Some(c),
         } => {
             let pred_rewritten = rewrite_sst(*c.predicate, plan, next_sym);
@@ -977,6 +1199,7 @@ fn rewrite_type_decl(
                     is_opaque: td.is_opaque,
                     body: TypeDeclBody::Record {
                         fields,
+                        defaults: Vec::new(),
                         contract: None,
                     },
                 }))),
@@ -1381,27 +1604,19 @@ fn rewrite_label(
     }
 }
 
-#[inline(never)]
-fn rewrite_lambda(
-    sl: ScopedLambda<Spanned<SST>>,
+/// Rewrites pattern-bound symbols that carry runtime `where`-contract checks
+/// into fresh raw temporary symbols and builds the sequence of validation +
+/// alias-rebinding statements to prepend before executing the arm/lambda body
+/// (or match arm guard).
+fn lower_pattern_contract_checks(
+    patterns: &mut [&mut Spanned<Pattern<UniqueSymbol>>],
     plan: &TraitPlan,
     next_sym: &mut usize,
-    span: Span,
-) -> Spanned<SST> {
-    let mut body_rewritten = rewrite_sst(*sl.body, plan, next_sym);
-    if let Some(checks) = plan.contract_return_sites.get(&span.key()) {
-        body_rewritten = wrap_contract_checks(body_rewritten, checks, next_sym, &span);
-    }
-    let mut arg = rewrite_pattern(sl.arg, plan);
-    let mut extra_args: Vec<Spanned<Pattern<UniqueSymbol>>> = sl
-        .extra_args
-        .into_iter()
-        .map(|p| rewrite_pattern(p, plan))
-        .collect();
+    span: &Span,
+) -> Vec<Spanned<SST>> {
     let mut groups = Vec::new();
-    collect_pattern_alias_groups(&arg.item, &mut groups);
-    for extra in &extra_args {
-        collect_pattern_alias_groups(&extra.item, &mut groups);
+    for pat in patterns.iter() {
+        collect_pattern_alias_groups(&pat.item, &mut groups);
     }
     let mut sym_to_raw: HashMap<UniqueSymbol, UniqueSymbol> = HashMap::new();
     let mut pre_checks = Vec::new();
@@ -1427,7 +1642,7 @@ fn rewrite_lambda(
                         idx,
                         &merged,
                         next_sym,
-                        &span,
+                        span,
                     ));
                 }
                 for &peer in group {
@@ -1443,11 +1658,37 @@ fn rewrite_lambda(
         }
     }
     if !sym_to_raw.is_empty() {
-        replace_pattern_syms(&mut arg.item, &sym_to_raw);
-        for extra in &mut extra_args {
-            replace_pattern_syms(&mut extra.item, &sym_to_raw);
+        for pat in patterns.iter_mut() {
+            replace_pattern_syms(&mut pat.item, &sym_to_raw);
         }
     }
+    pre_checks
+}
+
+#[inline(never)]
+fn rewrite_lambda(
+    sl: ScopedLambda<Spanned<SST>>,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: Span,
+) -> Spanned<SST> {
+    let mut body_rewritten = rewrite_sst(*sl.body, plan, next_sym);
+    if let Some(checks) = plan.contract_return_sites.get(&span.key()) {
+        body_rewritten = wrap_contract_checks(body_rewritten, checks, next_sym, &span);
+    }
+    let mut arg = rewrite_pattern(sl.arg, plan);
+    let mut extra_args: Vec<Spanned<Pattern<UniqueSymbol>>> = sl
+        .extra_args
+        .into_iter()
+        .map(|p| rewrite_pattern(p, plan))
+        .collect();
+    let mut pat_refs: Vec<&mut Spanned<Pattern<UniqueSymbol>>> =
+        Vec::with_capacity(1 + extra_args.len());
+    pat_refs.push(&mut arg);
+    for extra in &mut extra_args {
+        pat_refs.push(extra);
+    }
+    let pre_checks = lower_pattern_contract_checks(&mut pat_refs, plan, next_sym, &span);
     let final_body = if pre_checks.is_empty() {
         body_rewritten
     } else {
@@ -1468,14 +1709,27 @@ fn rewrite_lambda(
 }
 
 #[inline(never)]
-fn rewrite_symbol(sym: UniqueSymbol, plan: &TraitPlan, span: Span) -> Spanned<SST> {
+fn rewrite_symbol(
+    sym: UniqueSymbol,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: Span,
+) -> Spanned<SST> {
     let site_key = (span.key(), sym);
     if let Some((method_name, dict_expr)) = plan.method_sites.get(&site_key) {
         let resolved = plan.resolve_dict(dict_expr);
         if let DictExpr::SelfImplMethod(local_sym) = resolved {
             return Spanned::new(SST::Base(Base::Symbol(local_sym)), span);
         }
-        let dict_sst = build_dict_sst(&resolved, plan, &span);
+        if method_name == "eq"
+            && matches!(
+                resolved,
+                DictExpr::CanonicalEq | DictExpr::TupleEq(_) | DictExpr::RecordEq(_)
+            )
+        {
+            return build_eq_fn_sst(&resolved, plan, next_sym, &span);
+        }
+        let dict_sst = build_dict_sst(&resolved, plan, next_sym, &span);
         return Spanned::new(
             SST::Base(Base::field(dict_sst, method_name.clone())),
             span,
@@ -1484,7 +1738,7 @@ fn rewrite_symbol(sym: UniqueSymbol, plan: &TraitPlan, span: Span) -> Spanned<SS
     if let Some(dict_args) = plan.call_sites.get(&site_key) {
         let mut acc = Spanned::new(SST::Base(Base::Symbol(sym)), span.clone());
         for d in dict_args {
-            let d_sst = build_dict_sst(d, plan, &span);
+            let d_sst = build_dict_sst(d, plan, next_sym, &span);
             acc = Spanned::new(SST::Base(Base::call(acc, d_sst)), span.clone());
         }
         return acc;
@@ -1506,7 +1760,15 @@ fn rewrite_field(
         if let DictExpr::SelfImplMethod(local_sym) = resolved {
             return Spanned::new(SST::Base(Base::Symbol(local_sym)), span);
         }
-        let dict_sst = build_dict_sst(&resolved, plan, &span);
+        if method_name == "eq"
+            && matches!(
+                resolved,
+                DictExpr::CanonicalEq | DictExpr::TupleEq(_) | DictExpr::RecordEq(_)
+            )
+        {
+            return build_eq_fn_sst(&resolved, plan, next_sym, &span);
+        }
+        let dict_sst = build_dict_sst(&resolved, plan, next_sym, &span);
         return Spanned::new(
             SST::Base(Base::field(dict_sst, method_name.clone())),
             span,
@@ -1516,7 +1778,7 @@ fn rewrite_field(
     let mut acc = Spanned::new(SST::Base(Base::field(rec_rewritten, field)), span.clone());
     if let Some(dict_args) = plan.field_call_sites.get(&field_key) {
         for d in dict_args {
-            let d_sst = build_dict_sst(d, plan, &span);
+            let d_sst = build_dict_sst(d, plan, next_sym, &span);
             acc = Spanned::new(SST::Base(Base::call(acc, d_sst)), span.clone());
         }
     }
@@ -1547,6 +1809,139 @@ fn rewrite_field_pairs(
         out.push((k, rewrite_sst(v, plan, next_sym)));
     }
     out
+}
+
+fn lower_portable_const_to_sst(val: &PortableConst, span: &Span) -> Spanned<SST> {
+    let item = match val {
+        PortableConst::Unit => SST::Base(Base::Lit(Lit::Unit)),
+        PortableConst::Bool(b) => SST::Base(Base::Lit(Lit::Boolean(*b))),
+        PortableConst::Int(n) => SST::Base(Base::Lit(Lit::Integer(*n))),
+        PortableConst::FloatBits(bits) => SST::Base(Base::Lit(Lit::Float(f64::from_bits(*bits)))),
+        PortableConst::Rat(r) => SST::Base(Base::Lit(Lit::rat(*r))),
+        PortableConst::String(s) => SST::Base(Base::Lit(Lit::String(s.clone()))),
+        PortableConst::Keyword(k) => SST::Base(Base::Lit(Lit::Keyword(k.clone()))),
+        PortableConst::BytesEmpty => SST::Base(Base::call(
+            Spanned::new(SST::Base(Base::Builtin(Builtin::BytesEmpty)), span.clone()),
+            Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+        )),
+        PortableConst::Tuple(xs) => SST::Base(Base::Tuple(
+            xs.iter()
+                .map(|x| lower_portable_const_to_sst(x, span))
+                .collect(),
+        )),
+        PortableConst::List(xs) => SST::Base(Base::List(
+            xs.iter()
+                .map(|x| lower_portable_const_to_sst(x, span))
+                .collect(),
+        )),
+        PortableConst::Map(kvs) => {
+            if kvs.is_empty() {
+                SST::Base(Base::call(
+                    Spanned::new(SST::Base(Base::Builtin(Builtin::MapEmpty)), span.clone()),
+                    Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                ))
+            } else {
+                let pairs = kvs
+                    .iter()
+                    .map(|(k, v)| {
+                        Spanned::new(
+                            SST::Base(Base::Tuple(vec![
+                                lower_portable_const_to_sst(k, span),
+                                lower_portable_const_to_sst(v, span),
+                            ])),
+                            span.clone(),
+                        )
+                    })
+                    .collect();
+                SST::Base(Base::call(
+                    Spanned::new(SST::Base(Base::Builtin(Builtin::MapFrom)), span.clone()),
+                    Spanned::new(SST::Base(Base::List(pairs)), span.clone()),
+                ))
+            }
+        }
+        PortableConst::Set(xs) => {
+            if xs.is_empty() {
+                SST::Base(Base::call(
+                    Spanned::new(SST::Base(Base::Builtin(Builtin::SetEmpty)), span.clone()),
+                    Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                ))
+            } else {
+                let elems = xs
+                    .iter()
+                    .map(|x| lower_portable_const_to_sst(x, span))
+                    .collect();
+                SST::Base(Base::call(
+                    Spanned::new(SST::Base(Base::Builtin(Builtin::SetFrom)), span.clone()),
+                    Spanned::new(SST::Base(Base::List(elems)), span.clone()),
+                ))
+            }
+        }
+        PortableConst::Label(tag) => SST::Base(Base::Label(
+            crate::compiler::compile::PORTABLE_CONST_LABEL_SYM,
+            tag.clone(),
+        )),
+        PortableConst::CtorApp(tag, arg) => SST::Base(Base::call(
+            Spanned::new(
+                SST::Base(Base::Label(
+                    crate::compiler::compile::PORTABLE_CONST_LABEL_SYM,
+                    tag.clone(),
+                )),
+                span.clone(),
+            ),
+            lower_portable_const_to_sst(arg, span),
+        )),
+        PortableConst::StructVariant(tag, fs) => {
+            let lowered_fs = fs
+                .iter()
+                .map(|(k, v)| (k.clone(), lower_portable_const_to_sst(v, span)))
+                .collect();
+            SST::Base(Base::call(
+                Spanned::new(
+                    SST::Base(Base::Label(
+                        crate::compiler::compile::PORTABLE_CONST_LABEL_SYM,
+                        tag.clone(),
+                    )),
+                    span.clone(),
+                ),
+                Spanned::new(SST::Base(Base::Record(lowered_fs)), span.clone()),
+            ))
+        }
+        PortableConst::NominalRecord(_, fs) => {
+            let lowered_fs = fs
+                .iter()
+                .map(|(k, v)| (k.clone(), lower_portable_const_to_sst(v, span)))
+                .collect();
+            SST::Base(Base::Record(lowered_fs))
+        }
+    };
+    Spanned::new(item, span.clone())
+}
+
+#[inline(never)]
+fn rewrite_nominal_record_defaults(
+    name: String,
+    fs: Vec<(String, Spanned<SST>)>,
+    plan: &TraitPlan,
+    next_sym: &mut usize,
+    span: Span,
+) -> Spanned<SST> {
+    let mut fs_rewritten = rewrite_field_pairs(fs, plan, next_sym);
+    let Some(defaults) = plan.record_default_sites.get(&span.key()) else {
+        return Spanned::new(
+            SST::Base(Base::NominalRecordDefaults(name, fs_rewritten)),
+            span,
+        );
+    };
+    fs_rewritten.reserve(defaults.len());
+    for (fname, val) in defaults {
+        fs_rewritten.push((fname.clone(), lower_portable_const_to_sst(val, &span)));
+    }
+    let node = Spanned::new(SST::Base(Base::NominalRecord(name, fs_rewritten)), span.clone());
+    if let Some(checks) = plan.contract_ascribe_sites.get(&span.key()) {
+        wrap_contract_checks(node, checks, next_sym, &span)
+    } else {
+        node
+    }
 }
 
 #[inline(never)]
@@ -1632,11 +2027,40 @@ fn rewrite_binop(
             let accepts_fn = if let DictExpr::SelfImplMethod(local_sym) = resolved {
                 Spanned::new(SST::Base(Base::Symbol(local_sym)), span.clone())
             } else {
-                let dict_sst = build_dict_sst(&resolved, plan, &span);
+                let dict_sst = build_dict_sst(&resolved, plan, next_sym, &span);
                 Spanned::new(SST::Base(Base::field(dict_sst, "accepts".to_string())), span.clone())
             };
             let partial = Spanned::new(SST::Base(Base::call(accepts_fn, rr)), span.clone());
             return Spanned::new(SST::Base(Base::call(partial, lr)), span);
+        }
+        if let Some(dict_expr) = plan.eq_sites.get(&span.key()) {
+            let resolved = plan.resolve_dict(dict_expr);
+            if !matches!(resolved, DictExpr::CanonicalEq) {
+                return build_inline_eq_sst(&resolved, lr, rr, plan, next_sym, &span);
+            }
+        }
+    }
+    if matches!(
+        op,
+        crate::construct::tree::BinOp::Equal | crate::construct::tree::BinOp::NotEqual
+    ) {
+        if let Some(dict_expr) = plan.eq_sites.get(&span.key()) {
+            let resolved = plan.resolve_dict(dict_expr);
+            if !matches!(resolved, DictExpr::CanonicalEq) {
+                let eq_res = build_inline_eq_sst(&resolved, lr, rr, plan, next_sym, &span);
+                return if op == crate::construct::tree::BinOp::NotEqual {
+                    Spanned::new(
+                        SST::Base(Base::if_expr(
+                            eq_res,
+                            Spanned::new(SST::Base(Base::Lit(Lit::Boolean(false))), span.clone()),
+                            Spanned::new(SST::Base(Base::Lit(Lit::Boolean(true))), span.clone()),
+                        )),
+                        span,
+                    )
+                } else {
+                    eq_res
+                };
+            }
         }
     }
     Spanned::new(SST::Base(Base::binop(op, lr, rr)), span)
@@ -1668,10 +2092,31 @@ fn rewrite_match(
     let sr = rewrite_sst(s, plan, next_sym);
     let mut out = Vec::with_capacity(arms.len());
     for a in arms {
+        let mut pattern = rewrite_pattern(a.pattern, plan);
+        let arm_span = pattern.span.clone();
+        let pre_checks =
+            lower_pattern_contract_checks(&mut [&mut pattern], plan, next_sym, &arm_span);
+        let mut guard = a.guard.map(|g| rewrite_sst(g, plan, next_sym));
+        let mut body = rewrite_sst(a.body, plan, next_sym);
+        if !pre_checks.is_empty() {
+            if let Some(g) = guard.take() {
+                let g_span = g.span.clone();
+                let mut stmts = Vec::with_capacity(pre_checks.len() + 1);
+                stmts.extend(pre_checks);
+                stmts.push(g);
+                guard = Some(Spanned::new(SST::Base(Base::Block(stmts)), g_span));
+            } else {
+                let b_span = body.span.clone();
+                let mut stmts = Vec::with_capacity(pre_checks.len() + 1);
+                stmts.extend(pre_checks);
+                stmts.push(body);
+                body = Spanned::new(SST::Base(Base::Block(stmts)), b_span);
+            }
+        }
         out.push(MatchArm {
-            pattern: rewrite_pattern(a.pattern, plan),
-            guard: a.guard.map(|g| rewrite_sst(g, plan, next_sym)),
-            body: rewrite_sst(a.body, plan, next_sym),
+            pattern,
+            guard,
+            body,
         });
     }
     Spanned::new(SST::Base(Base::match_expr(sr, out)), span)
@@ -1880,7 +2325,7 @@ fn rewrite_sst_base(
 ) -> Spanned<SST> {
     match base {
         Base::Assign(pat, rhs) => rewrite_assign(*pat, *rhs, plan, next_sym, span),
-        Base::Symbol(sym) => rewrite_symbol(sym, plan, span),
+        Base::Symbol(sym) => rewrite_symbol(sym, plan, next_sym, span),
         Base::Field(rec, field) => rewrite_field(*rec, field, plan, next_sym, span),
         Base::Block(xs) => {
             let mut out = Vec::with_capacity(xs.len());
@@ -1947,6 +2392,9 @@ fn rewrite_sst_base_other(
         Base::Impl(decl) => rewrite_impl(*decl, plan, next_sym, span),
         Base::TypeDecl(td) => rewrite_type_decl(*td, plan, next_sym, span),
         Base::NominalRecord(name, fs) => rewrite_nominal_record(name, fs, plan, next_sym, span),
+        Base::NominalRecordDefaults(name, fs) => {
+            rewrite_nominal_record_defaults(name, fs, plan, next_sym, span)
+        }
         Base::RecordUpdate(b, fs) => Spanned::new(
             SST::Base(Base::RecordUpdate(
                 Box::new(rewrite_sst(*b, plan, next_sym)),
@@ -2047,7 +2495,9 @@ fn sst_references_sym(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 xs.iter().any(|x| sst_references_sym(x, target))
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 fs.iter().any(|(_, v)| sst_references_sym(v, target))
             }
             Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
@@ -2150,7 +2600,9 @@ fn substitute_sym(sst: &mut Spanned<SST>, from: UniqueSymbol, to: UniqueSymbol) 
                     substitute_sym(x, from, to);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     substitute_sym(v, from, to);
                 }
@@ -2418,7 +2870,9 @@ fn collect_scope_locals(
                     collect_scope_locals(x, enclosing, scope);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     collect_scope_locals(v, enclosing, scope);
                 }
@@ -2703,7 +3157,9 @@ fn recompute_expr_refs(
                     recompute_expr_refs(x, enclosing, child_enclosing, refs);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     recompute_expr_refs(v, enclosing, child_enclosing, refs);
                 }
@@ -2817,7 +3273,9 @@ fn optimize_lazy_record_patterns(
                     optimize_lazy_record_patterns(x, plan, next_sym);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     optimize_lazy_record_patterns(v, plan, next_sym);
                 }
@@ -3189,7 +3647,9 @@ fn analyze_sym_uses(
                     analyze_sym_uses(x, in_closure, field_slots, stats);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     analyze_sym_uses(v, in_closure, field_slots, stats);
                 }
@@ -3294,7 +3754,9 @@ fn substitute_lazy_fields(
                     substitute_lazy_fields(x, rec_sym, lazy_map, field_slots);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     substitute_lazy_fields(v, rec_sym, lazy_map, field_slots);
                 }

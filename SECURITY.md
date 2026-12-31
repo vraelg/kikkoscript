@@ -108,7 +108,65 @@ runtimes).
 
 ---
 
-## 2. Continuous Verification and Auditing
+## 2. Per-Package Effect Isolation (`allow-effects = []`) and Confused Deputy Limits
+
+Every `[dependencies]` and `[dev-dependencies]` edge in `Umibudo.toml` defaults to
+`allow-effects = []` and `allow-macros = false`.
+
+### What `allow-effects = []` Guarantees
+
+Polarity-aware static effect analysis (`kikkoscript::analyze_package_effects`)
+verifies that an isolated dependency cannot:
+- perform any unlisted concrete host capability effect during module initialization;
+- originate, mint, or return an unlisted host capability effect in positive
+  (covariant) position inside exported functions, closures, records, ADTs,
+  `where` contracts, or trait `impl`s;
+- smuggle unlisted effects through re-exported or shadowed effect handles or
+  through module-level mutable state (`Module-Mut`); or
+- inject compile-time code into importing callers via exported macros unless the
+  edge explicitly sets `allow-macros = true`.
+
+### Confused Deputy Limits (What `allow-effects = []` Does Not Eliminate)
+
+Static capability isolation prevents an untrusted dependency from forging host
+effects on its own, yet it does **not** magically eliminate Confused Deputy
+attacks when a privileged caller hands effectful callbacks or thunks into that
+dependency:
+
+1. **Polymorphic callback amplification** (`helper :: (String -> Int can e) -> Int can e`):
+   A pure dependency that accepts an effect-polymorphic callback cannot mint
+   concrete effects, yet it fully controls the arguments passed to the callback,
+   the ordering of calls, whether the callback is suppressed, and how many times
+   it is invoked. Passing a raw privileged closure (such as writing files,
+   spawning subprocesses, or issuing network requests) lets the pure dependency
+   amplify, reorder, or redirect those calls within the caller's privileges.
+2. **Negative-polarity (contravariant) effect parameters** (`with-hook :: (() -> a can Read-Env) -> a`):
+   A pure dependency cannot synthesize `Read-Env` itself, yet if a privileged
+   caller supplies a thunk carrying `Read-Env`, the dependency controls whether,
+   when, and how many times that thunk executes and can wrap it in `on-effect`
+   to intercept, suppress, or spoof `Read-Env` responses.
+
+### Recommended Safeguards and Workarounds
+
+- **Pass pure callbacks or tightly attenuated single-purpose closures**:
+  Before handing any callback to an untrusted dependency, attenuate directory
+  capabilities with `std.os.dir-downgrade-ro` and `std.os.dir-open-sub`, and
+  wrap effectful closures with explicit argument allowlists, invocation caps or
+  rate limits, and idempotency checks.
+- **Keep raw privileged effects outside untrusted higher-order combinators**:
+  Never pass raw `Exec-Proc`, `Dir-Write-Bytes`, `Tcp-*`, or `Read-Env`
+  capabilities directly into untrusted higher-order functions. Instead, have the
+  pure dependency compute and return plain data, validate that data in trusted
+  caller code, and perform the effect afterward.
+- **Audit capability diffs and enforce runtime ceilings**:
+  Review `Umibudo.lock` effect and macro-export diffs (`--accept-effect-changes`)
+  before upgrading dependencies, and pair static isolation with runtime `Host`
+  or CLI `--sandbox`, `--step-budget`, `--memory-budget`, and `--max-io-bytes`
+  ceilings.
+
+---
+
+## 3. Continuous Verification and Auditing
 
 - Repository audit record:
   [`docs/audits/2026-12-security-audit-tob-percival-tptacek.md`](docs/audits/2026-12-security-audit-tob-percival-tptacek.md)
@@ -119,7 +177,7 @@ runtimes).
 
 ---
 
-## 3. Reporting a Vulnerability
+## 4. Reporting a Vulnerability
 
 Please do not open public GitHub issues for unpatched security vulnerabilities
 affecting sandbox escapes, host crashes/OOM/stack-overflows, SSRF, or bytecode

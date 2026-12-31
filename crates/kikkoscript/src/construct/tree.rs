@@ -84,11 +84,14 @@ pub enum TypeExpr {
     LitKeyword(String),
     /// Set-theoretic negation type (`not "a"`, `not 0`, `not Int`).
     Neg(Box<Spanned<TypeExpr>>),
-    /// Explicit set-theoretic union type annotation (`Int | String`, `[|] Int String`).
+    /// Explicit set-theoretic union type annotation (`Int | String`).
     Union(Vec<Spanned<TypeExpr>>),
     /// Explicit set-theoretic intersection type annotation (`String & not "a"`,
-    /// `[&] ("a" -> true) ((String & not "a") -> false)`).
+    /// or combined from adjacent stacked `name :: ...` overload declarations).
     Intersection(Vec<Spanned<TypeExpr>>),
+    /// Synthesized Castagna multi-dispatch umbrella (`name :: <&>`) above
+    /// pattern-matching function equations. Rejected fail-closed anywhere else.
+    InferIntersection,
     /// Qualified trait and/or record-field constraint annotation
     /// (`Describe[a] => a -> String`, `r has { val :: a } => r -> r`,
     /// `(Describe[a], r has { val :: a }) => r -> String`).
@@ -152,9 +155,10 @@ pub enum TypeDeclBody<T, S> {
         check_sym: S,
         check_field_name: String,
     },
-    /// Declared nominal record (`[opaque] record Server-Cfg [a ...] = { host :: String, port :: Int } [where ...]`).
+    /// Declared nominal record (`[opaque] record Server-Cfg [a ...] = { host :: String, port :: Int = 80 } [where ...]`).
     Record {
         fields: Vec<(String, Spanned<TypeExpr>)>,
+        defaults: Vec<(String, T)>,
         contract: Option<Box<RecordContract<T, S>>>,
     },
 }
@@ -517,6 +521,7 @@ pub enum BinOp {
     SeqConcat,
     Mul,
     Div,
+    Mod,
     Rem,
     Pow,
     Equal,
@@ -537,7 +542,7 @@ pub enum UnaryOp {
 /// Default export visibility for a `mod` block or file module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModuleVisibility {
-    /// Inline `mod do ... end`: private by default (requiring `@pub { ... }` or
+    /// Inline `module do ... end`: private by default (requiring `@pub { ... }` or
     /// `@pub use ...`), while preserving eager outer-lexical capture for
     /// value-level functors.
     InlinePrivate,
@@ -554,22 +559,6 @@ pub enum ModuleVisibility {
     PrivateIsolated,
 }
 
-/// Prefix type reduction operator (`[&]` intersection or `[|]` union).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TypeReduceOp {
-    Intersection,
-    Union,
-}
-
-impl TypeReduceOp {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            TypeReduceOp::Intersection => "[&]",
-            TypeReduceOp::Union => "[|]",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum Base<T, S> {
     Wildcard,
@@ -584,13 +573,15 @@ pub enum Base<T, S> {
     Record(Vec<(String, T)>),
     /// Declared nominal record construction (`Server-Cfg { host = "a", port = 80 }`).
     NominalRecord(String, Vec<(String, T)>),
+    /// Declared nominal record construction with explicit default fill (`Server-Cfg { host = "a", .. }` or `Write-Opts { .. }`).
+    NominalRecordDefaults(String, Vec<(String, T)>),
     /// Functional record update (`{ ..base, k1 = v1, ... }`, copy-on-write,
     /// vaporized in-place when `base` is at its static last use).
     RecordUpdate(Box<T>, Vec<(String, T)>),
     /// Declared nominal record update (`Server-Cfg { ..base, port = 443 }`).
     NominalRecordUpdate(String, Box<T>, Vec<(String, T)>),
     Field(Box<T>, String),
-    /// `mod do ... end` (`PublicByDefault`) or a compiled file module
+    /// `module do ... end` (`InlinePrivate`) or a compiled file module
     /// (`PrivateByDefault`, exporting only items declared via `@pub`).
     Module(Box<T>, ModuleVisibility),
     Use(Box<UseImport<S>>),
@@ -719,7 +710,6 @@ pub enum Sugar<T> {
     TypeIntersection(Vec<T>), // `A & B & ...` in type annotation position
     TypeNot(Box<T>), // `not A` in type annotation position
     TypeApp(String, Vec<T>), // `Option[a]`, `Result[a, e]`, `List[a]` in type position
-    TypeReduce(TypeReduceOp), // `[&]` or `[|]` prefix reduction in type position
     TypeConstrained(Box<T>, Box<T>), // `Trait[a] => Ty` or `r has { f :: T } => Ty` in type annotation position
     TypeHasFields(Box<T>, Box<T>), // `r has { f :: T }` in type constraint position
     EffectRow(TypeEffectRow),  // `can ()`, `can Ask`, `can (Ask, ..e)` in type position
@@ -834,7 +824,6 @@ impl AST {
             ) | AST::Sugar(
                 Sugar::Keyword(_)
                     | Sugar::Spread(None)
-                    | Sugar::TypeReduce(_)
                     | Sugar::EffectRow(_)
             )
         )
@@ -846,7 +835,6 @@ impl AST {
             AST::Sugar(s) => match core::mem::replace(s, Sugar::Spread(None)) {
                 Sugar::Keyword(_)
                 | Sugar::Spread(None)
-                | Sugar::TypeReduce(_)
                 | Sugar::EffectRow(_) => {}
                 Sugar::Group(e) | Sugar::TypeNot(e) | Sugar::Spread(Some(e)) => {
                     stack.push(e.item);
@@ -902,7 +890,7 @@ fn drain_base_children<T, S>(base: &mut Base<Spanned<T>, S>, stack: &mut Vec<T>)
                 stack.push(x.item);
             }
         }
-        Base::Record(fs) | Base::NominalRecord(_, fs) => {
+        Base::Record(fs) | Base::NominalRecord(_, fs) | Base::NominalRecordDefaults(_, fs) => {
             for (_, v) in fs {
                 stack.push(v.item);
             }
@@ -951,9 +939,16 @@ fn drain_base_children<T, S>(base: &mut Base<Spanned<T>, S>, stack: &mut Vec<T>)
                 stack.push(predicate.item);
             }
             TypeDeclBody::Record {
-                contract: Some(c), ..
+                defaults,
+                contract,
+                ..
             } => {
-                stack.push(c.predicate.item);
+                for (_, d) in defaults {
+                    stack.push(d.item);
+                }
+                if let Some(c) = contract {
+                    stack.push(c.predicate.item);
+                }
             }
             _ => {}
         },
@@ -1400,7 +1395,149 @@ impl Pattern<SharedSymbol> {
     }
 }
 
+impl TraitConstraint {
+    pub fn eq_ignore_spans(&self, other: &Self) -> bool {
+        self.trait_name == other.trait_name
+            && self.type_vars == other.type_vars
+            && self.effect == other.effect
+    }
+}
+
+impl HasFieldsConstraint {
+    pub fn eq_ignore_spans(&self, other: &Self) -> bool {
+        self.var == other.var
+            && self.fields.len() == other.fields.len()
+            && self
+                .fields
+                .iter()
+                .zip(other.fields.iter())
+                .all(|((k1, t1), (k2, t2))| k1 == k2 && t1.item.eq_ignore_spans(&t2.item))
+    }
+}
+
 impl TypeExpr {
+    /// Unwraps any leading `Constrained` layers and returns the inner `TypeExpr`.
+    pub fn peel_constrained(&self) -> &TypeExpr {
+        let mut cur = self;
+        while let TypeExpr::Constrained { ty, .. } = cur {
+            cur = &ty.item;
+        }
+        cur
+    }
+
+    fn has_top_level_fn_arm(&self) -> bool {
+        match self.peel_constrained() {
+            TypeExpr::Function { .. } => true,
+            TypeExpr::Intersection(arms) => arms.iter().any(|a| a.item.has_top_level_fn_arm()),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when this type expression (after unwrapping `Constrained`)
+    /// is a top-level `TypeExpr::Intersection` containing at least one function
+    /// arm (`A -> B`), which is disallowed on top-level function declarations in
+    /// favor of adjacent stacked `name :: ...` signatures or `name :: <&>`.
+    pub fn is_top_level_fn_intersection(&self) -> bool {
+        match self.peel_constrained() {
+            TypeExpr::Intersection(arms) => arms.iter().any(|a| a.item.has_top_level_fn_arm()),
+            _ => false,
+        }
+    }
+
+    /// Structural equality on [`TypeExpr`] ignoring source spans.
+    /// Wildcards `_` and `InferIntersection` are never considered equal to anything.
+    pub fn eq_ignore_spans(&self, other: &Self) -> bool {
+        match (self, other) {
+            (TypeExpr::Unit, TypeExpr::Unit)
+            | (TypeExpr::Int, TypeExpr::Int)
+            | (TypeExpr::Float, TypeExpr::Float)
+            | (TypeExpr::Bool, TypeExpr::Bool)
+            | (TypeExpr::String, TypeExpr::String)
+            | (TypeExpr::Never, TypeExpr::Never) => true,
+            (TypeExpr::Var(a), TypeExpr::Var(b)) => a == b,
+            (TypeExpr::LitBool(a), TypeExpr::LitBool(b)) => a == b,
+            (TypeExpr::LitInt(a), TypeExpr::LitInt(b)) => a == b,
+            (TypeExpr::LitString(a), TypeExpr::LitString(b)) => a == b,
+            (TypeExpr::LitKeyword(a), TypeExpr::LitKeyword(b)) => a == b,
+            (TypeExpr::List(a), TypeExpr::List(b))
+            | (TypeExpr::Neg(a), TypeExpr::Neg(b)) => a.item.eq_ignore_spans(&b.item),
+            (TypeExpr::Tuple(a), TypeExpr::Tuple(b))
+            | (TypeExpr::Union(a), TypeExpr::Union(b))
+            | (TypeExpr::Intersection(a), TypeExpr::Intersection(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.item.eq_ignore_spans(&y.item))
+            }
+            (
+                TypeExpr::Record {
+                    fields: f1,
+                    open: o1,
+                },
+                TypeExpr::Record {
+                    fields: f2,
+                    open: o2,
+                },
+            ) => {
+                o1 == o2
+                    && f1.len() == f2.len()
+                    && f1
+                        .iter()
+                        .zip(f2.iter())
+                        .all(|((k1, t1), (k2, t2))| k1 == k2 && t1.item.eq_ignore_spans(&t2.item))
+            }
+            (
+                TypeExpr::Function {
+                    arg: a1,
+                    ret: r1,
+                    effects: e1,
+                },
+                TypeExpr::Function {
+                    arg: a2,
+                    ret: r2,
+                    effects: e2,
+                },
+            ) => {
+                e1 == e2
+                    && a1.item.eq_ignore_spans(&a2.item)
+                    && r1.item.eq_ignore_spans(&r2.item)
+            }
+            (TypeExpr::Named(n1, args1), TypeExpr::Named(n2, args2)) => {
+                n1 == n2
+                    && args1.len() == args2.len()
+                    && args1
+                        .iter()
+                        .zip(args2.iter())
+                        .all(|(x, y)| x.item.eq_ignore_spans(&y.item))
+            }
+            (
+                TypeExpr::Constrained {
+                    constraints: c1,
+                    has_fields: h1,
+                    ty: t1,
+                },
+                TypeExpr::Constrained {
+                    constraints: c2,
+                    has_fields: h2,
+                    ty: t2,
+                },
+            ) => {
+                c1.len() == c2.len()
+                    && h1.len() == h2.len()
+                    && c1
+                        .iter()
+                        .zip(c2.iter())
+                        .all(|(x, y)| x.eq_ignore_spans(y))
+                    && h1
+                        .iter()
+                        .zip(h2.iter())
+                        .all(|(x, y)| x.eq_ignore_spans(y))
+                    && t1.item.eq_ignore_spans(&t2.item)
+            }
+            _ => false,
+        }
+    }
+
     /// Parses a surface [`AST`] node in type position (the RHS of `:`) into a
     /// structured [`TypeExpr`] using an explicit heap stack so arbitrarily
     /// nested type expressions (`Tuple`, `Record`, `OpenRecord`, `TypeNot`,
@@ -1410,12 +1547,6 @@ impl TypeExpr {
         enum Frame {
             Named {
                 name: String,
-                span: Span,
-                rem: Vec<Spanned<AST>>,
-                done: Vec<Spanned<TypeExpr>>,
-            },
-            TypeReduce {
-                op: TypeReduceOp,
                 span: Span,
                 rem: Vec<Spanned<AST>>,
                 done: Vec<Spanned<TypeExpr>>,
@@ -1546,16 +1677,6 @@ impl TypeExpr {
                         };
                         ready = Some(Spanned::new(ty, span));
                     }
-                    AstParts::Sugar(Sugar::TypeReduce(op)) => {
-                        let op_str = op.as_str();
-                        return Err((
-                            format!(
-                                "Type reduction `{}` requires at least one operand type (e.g. `{} (Int -> Bool) (String -> Bool)`)",
-                                op_str, op_str
-                            ),
-                            span,
-                        ));
-                    }
                     AstParts::Sugar(Sugar::TypeApp(name, mut args)) => {
                         if args.is_empty() {
                             return Err((
@@ -1586,25 +1707,6 @@ impl TypeExpr {
                         items.reverse();
                         let head = items.pop().unwrap();
                         match head.item.into_parts() {
-                            AstParts::Sugar(Sugar::TypeReduce(op)) => {
-                                let Some(first) = items.pop() else {
-                                    return Err((
-                                        format!(
-                                            "Type reduction `{}` requires at least one operand type",
-                                            op.as_str()
-                                        ),
-                                        head.span,
-                                    ));
-                                };
-                                let done = Vec::with_capacity(items.len() + 1);
-                                stack.push(Frame::TypeReduce {
-                                    op,
-                                    span,
-                                    rem: items,
-                                    done,
-                                });
-                                cur_ast = Some(first);
-                            }
                             AstParts::Base(Base::Label(_, name)) => {
                                 return Err((
                                     format!(
@@ -1616,7 +1718,7 @@ impl TypeExpr {
                             }
                             _ => {
                                 return Err((
-                                    "Type arguments must be enclosed in brackets (e.g. `Option[Int]`, `Result[a, e]`), or start with a type reduction (`[&]`, `[|]`)"
+                                    "Type arguments must be enclosed in brackets (e.g. `Option[Int]`, `Result[a, e]`)"
                                         .into(),
                                     head.span,
                                 ))
@@ -1874,31 +1976,6 @@ impl TypeExpr {
                             cur_ast = Some(next);
                         } else {
                             ready = Some(Spanned::new(TypeExpr::Named(name, done), span));
-                        }
-                    }
-                    Frame::TypeReduce {
-                        op,
-                        span,
-                        mut rem,
-                        mut done,
-                    } => {
-                        done.push(val);
-                        if let Some(next) = rem.pop() {
-                            stack.push(Frame::TypeReduce {
-                                op,
-                                span,
-                                rem,
-                                done,
-                            });
-                            cur_ast = Some(next);
-                        } else if done.len() == 1 {
-                            ready = Some(done.pop().unwrap());
-                        } else {
-                            let ty = match op {
-                                TypeReduceOp::Intersection => TypeExpr::Intersection(done),
-                                TypeReduceOp::Union => TypeExpr::Union(done),
-                            };
-                            ready = Some(Spanned::new(ty, span));
                         }
                     }
                     Frame::Tuple {
@@ -2475,8 +2552,8 @@ pub struct ScopedModule<T> {
     pub scope: Scope,
     pub exports: Vec<(String, UniqueSymbol)>,
     /// Exported type/record/opaque/contract declarations `(exported_name, local_name)`.
-    /// `Some` when `@pub` encapsulation is active (file modules or inline `mod`
-    /// blocks using `@pub`); `None` for legacy inline `mod do ... end` blocks.
+    /// `Some` when `@pub` encapsulation is active (file modules or inline `module`
+    /// blocks using `@pub`); `None` for internal open compilation units.
     #[allow(clippy::box_collection)] // Keeps `ScopedModule` compact when `None`.
     pub type_exports: Option<Box<Vec<(String, String)>>>,
 }

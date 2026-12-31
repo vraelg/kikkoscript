@@ -24,7 +24,7 @@ record Scope-Handle[sp, yd, wt, cn, ns, pk, wk, wa, ck] = {
     check :: ck,
 }
 
-record Queue[s, r, c, ts, tr] = {
+record Async-Queue[s, r, c, ts, tr] = {
     send :: s,
     recv :: r,
     close :: c,
@@ -32,20 +32,29 @@ record Queue[s, r, c, ts, tr] = {
     try-recv :: tr,
 }
 
-std = mod do
+std = module do
     @pub { concurrency }
-    concurrency = mod do
+    concurrency = module do
         @pub {
             scope, sub-scope, fork, await, await-all, yield, cancel-task,
             race, race-all, make-queue, try-send, try-recv, protocol,
         }
+
+        q-empty = queue.empty
+        q-singleton = queue.singleton
+        q-to-list = queue.to-list
+        q-is-empty = queue.is-empty
+        q-push = queue.push
+        q-push-all = queue.push-all
+        q-pop = queue.pop
+        q-filter = queue.filter
 
         ;;; Exported protocol submodule hosting the internal cooperative scheduler
         ;;; effect handles (`Coop-Yield`..`Coop-Check`) required in inferred effect
         ;;; rows. Direct external calls are blocked statically by the private
         ;;; `opaque type Scope-Token` capability and dynamically by each scope's
         ;;; write-to-private-cell identity probe.
-        protocol = mod do
+        protocol = module do
             @pub {
                 Coop-Yield, Coop-Fork, Coop-Wait, Coop-Cancel, Coop-Park, Coop-Wake,
                 Coop-Check, Coop-Protocol,
@@ -75,6 +84,14 @@ std = mod do
             | Coop-Fork-Ok Int
             | Coop-Fork-Abort
             | Coop-Fork-Foreign
+
+        ;; Pre-sealed nullary signal constants so cooperative checkpoints reuse
+        ;; immutable opaque tags instead of reallocating and sealing on every tick.
+        coop-continue = Coop-Continue
+        coop-abort = Coop-Abort
+        coop-foreign = Coop-Foreign
+        coop-fork-abort = Coop-Fork-Abort
+        coop-fork-foreign = Coop-Fork-Foreign
 
         type Task-State[a, e] =
             | Task-Pending
@@ -236,6 +253,45 @@ std = mod do
                     ()
                 end
             end) with k do
+                | protocol.Coop-Check probe -> if (match probe do
+                    | Scope-Token p -> do
+                        scope-marker := 0
+                        p 1
+                        a = scope-marker
+                        p 2
+                        b = scope-marker
+                        scope-marker := 0
+                        a == 1 and b == 2
+                    end
+                end) do
+                    k.resume coop-continue
+                else if is-sub do
+                    res = protocol.Coop-Check probe
+                    note-parent-abort res
+                    k.resume res
+                else
+                    k.resume coop-foreign
+                end
+                | protocol.Coop-Park (probe, key) -> if is-my-scope probe do
+                    step-slot := Coop-Step-Park (key, sig -> k.resume sig)
+                    ()
+                else if is-sub do
+                    res = protocol.Coop-Park (probe, key)
+                    note-parent-abort res
+                    k.resume res
+                else
+                    k.resume coop-foreign
+                end
+                | protocol.Coop-Wake (probe, key, all) -> if is-my-scope probe do
+                    step-slot := Coop-Step-Wake (key, all, sig -> k.resume sig)
+                    ()
+                else if is-sub do
+                    res = protocol.Coop-Wake (probe, key, all)
+                    note-parent-abort res
+                    k.resume res
+                else
+                    k.resume coop-foreign
+                end
                 | protocol.Coop-Yield probe -> if is-my-scope probe do
                     step-slot := Coop-Step-Yield (sig -> k.resume sig)
                     ()
@@ -244,7 +300,7 @@ std = mod do
                     note-parent-abort res
                     k.resume res
                 else
-                    k.resume Coop-Foreign
+                    k.resume coop-foreign
                 end
                 | protocol.Coop-Fork probe -> if is-my-scope probe do
                     match pending-fork do
@@ -253,7 +309,7 @@ std = mod do
                             step-slot := Coop-Step-Fork (child, res -> k.resume res)
                             ()
                         end
-                        | None -> k.resume Coop-Fork-Foreign
+                        | None -> k.resume coop-fork-foreign
                     end
                 else if is-sub do
                     res = protocol.Coop-Fork probe
@@ -265,7 +321,7 @@ std = mod do
                     end
                     k.resume res
                 else
-                    k.resume Coop-Fork-Foreign
+                    k.resume coop-fork-foreign
                 end
                 | protocol.Coop-Wait (probe, tid) -> if is-my-scope probe do
                     step-slot := Coop-Step-Wait (tid, sig -> k.resume sig)
@@ -275,7 +331,7 @@ std = mod do
                     note-parent-abort res
                     k.resume res
                 else
-                    k.resume Coop-Foreign
+                    k.resume coop-foreign
                 end
                 | protocol.Coop-Cancel (probe, tid) -> if is-my-scope probe do
                     step-slot := Coop-Step-Cancel (tid, sig -> k.resume sig)
@@ -285,43 +341,16 @@ std = mod do
                     note-parent-abort res
                     k.resume res
                 else
-                    k.resume Coop-Foreign
-                end
-                | protocol.Coop-Park (probe, key) -> if is-my-scope probe do
-                    step-slot := Coop-Step-Park (key, sig -> k.resume sig)
-                    ()
-                else if is-sub do
-                    res = protocol.Coop-Park (probe, key)
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume Coop-Foreign
-                end
-                | protocol.Coop-Wake (probe, key, all) -> if is-my-scope probe do
-                    step-slot := Coop-Step-Wake (key, all, sig -> k.resume sig)
-                    ()
-                else if is-sub do
-                    res = protocol.Coop-Wake (probe, key, all)
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume Coop-Foreign
-                end
-                | protocol.Coop-Check probe -> if is-my-scope probe do
-                    k.resume Coop-Continue
-                else if is-sub do
-                    res = protocol.Coop-Check probe
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume Coop-Foreign
+                    k.resume coop-foreign
                 end
             end
 
             mut next-sig = -2
             do-check :: () -> () can (Coop-Check, Condition)
             do-check = -> do
-                ensure-open ()
+                when scope-closed do
+                    ensure-open ()
+                end
                 match protocol.Coop-Check my-token do
                     | Coop-Continue -> ()
                     | Coop-Abort -> raise :std/task-cancelled
@@ -424,7 +453,8 @@ std = mod do
 
             mut next-id = 1
             mut live-ids = set-conj 0 (set-empty ())
-            mut ready-front = [(0, sig -> match sig do
+            empty-ready = q-empty ()
+            mut ready = q-singleton (0, sig -> match sig do
                 | Coop-Continue -> run-task (root-thunk, -> (), _ -> ())
                 | Coop-Abort -> do
                     step-slot := Coop-Step-Aborted
@@ -434,8 +464,7 @@ std = mod do
                     step-slot := Coop-Step-Aborted
                     ()
                 end
-            end)]
-            mut ready-back = []
+            end)
             ;; Separate waiter namespaces prevent task-ID (`>= 0`) and signal (`<= -2`) collisions.
             mut task-waiters = {}
             mut sig-waiters = {}
@@ -446,8 +475,7 @@ std = mod do
                 scope-closed := true
                 step-slot := Coop-Step-Done
                 pending-fork := None
-                ready-front := []
-                ready-back := []
+                ready := empty-ready
                 task-waiters := {}
                 sig-waiters := {}
             end
@@ -458,35 +486,32 @@ std = mod do
             end
 
             push-ready = item -> do
-                b = ready-back
-                ready-back := []
-                ready-back := [..b, item]
+                q = ready
+                ready := empty-ready
+                ready := q-push item q
                 ()
             end
 
             push-ready-all = items -> do
-                b = ready-back
-                ready-back := []
-                ready-back := b ++ items
+                q = ready
+                ready := empty-ready
+                ready := q-push-all items q
                 ()
             end
 
-            pop-ready = -> match ready-front do
-                | [item, ..rest] -> do
-                    ready-front := rest
-                    Some item
-                end
-                | [] -> match ready-back do
-                    | [] -> None
-                    | [item, ..rest] -> do
-                        ready-back := []
-                        ready-front := rest
+            pop-ready = -> do
+                q = ready
+                ready := empty-ready
+                match q-pop q do
+                    | Some (item, next-q) -> do
+                        ready := next-q
                         Some item
                     end
+                    | None -> None
                 end
             end
 
-            ready-is-empty = -> is-empty ready-front and is-empty ready-back
+            ready-is-empty = -> q-is-empty ready
             has-waiters = -> map-count task-waiters > 0 or map-count sig-waiters > 0
 
             wake-waiters = tid -> do
@@ -528,28 +553,28 @@ std = mod do
                 | Coop-Step-Aborted -> ()
                 | Coop-Step-Fail err -> record-err err
                 | Coop-Step-Yield k -> do
-                    k Coop-Abort
+                    k coop-abort
                     drain-cancel-loop (take-step ())
                 end
                 | Coop-Step-Wait (_, k) -> do
-                    k Coop-Abort
+                    k coop-abort
                     drain-cancel-loop (take-step ())
                 end
                 | Coop-Step-Park (_, k) -> do
-                    k Coop-Abort
+                    k coop-abort
                     drain-cancel-loop (take-step ())
                 end
                 | Coop-Step-Fork (_, k) -> do
-                    k Coop-Fork-Abort
+                    k coop-fork-abort
                     drain-cancel-loop (take-step ())
                 end
                 | Coop-Step-Cancel (_, k) -> do
-                    k Coop-Abort
+                    k coop-abort
                     drain-cancel-loop (take-step ())
                 end
                 | Coop-Step-Wake (key, all, k) -> do
                     wake-signal key all
-                    k Coop-Continue
+                    k coop-continue
                     drain-cancel-loop (take-step ())
                 end
             end
@@ -586,13 +611,10 @@ std = mod do
             cancel-by-id = target-id -> if not (set-has target-id live-ids) do
                 ()
             else
-                kept-front = filter ((tid, _) -> tid != target-id) ready-front
-                hit-front = filter ((tid, _) -> tid == target-id) ready-front
-                kept-back = filter ((tid, _) -> tid != target-id) ready-back
-                hit-back = filter ((tid, _) -> tid == target-id) ready-back
-                ready-front := kept-front
-                ready-back := kept-back
-                hit-ready = hit-front ++ hit-back
+                q = ready
+                ready := empty-ready
+                hit-ready = filter ((tid, _) -> tid == target-id) (q-to-list q)
+                ready := q-filter ((tid, _) -> tid != target-id) q
 
                 (new-tw, hit-tw) = extract-from-waiters target-id task-waiters
                 task-waiters := new-tw
@@ -602,7 +624,7 @@ std = mod do
                 run-cancels = items -> match items do
                     | [] -> ()
                     | [(_, k), ..more] -> do
-                        k Coop-Abort
+                        k coop-abort
                         drain-cancel (take-step ())
                         run-cancels more
                     end
@@ -617,7 +639,7 @@ std = mod do
                 drain-list = items -> match items do
                     | [] -> ()
                     | [(tid, k), ..more] -> do
-                        k Coop-Abort
+                        k coop-abort
                         drain-cancel (take-step ())
                         live-ids := set-disj tid live-ids
                         drain-list more
@@ -633,12 +655,9 @@ std = mod do
                 drain-until-empty = -> if ready-is-empty () and not (has-waiters ()) do
                     ()
                 else
-                    pending-front = ready-front
-                    pending-back = ready-back
-                    ready-front := []
-                    ready-back := []
-                    drain-list pending-front
-                    drain-list pending-back
+                    pending-ready = ready
+                    ready := empty-ready
+                    drain-list (q-to-list pending-ready)
 
                     pending-tw = map-vals task-waiters
                     task-waiters := {}
@@ -691,7 +710,7 @@ std = mod do
                         handle-step cur-id (take-step ())
                     end
                     | Coop-Step-Wait (target-id, k) -> if not (set-has target-id live-ids) do
-                        k Coop-Continue
+                        k coop-continue
                         handle-step cur-id (take-step ())
                     else
                         existing = match map-get target-id task-waiters do
@@ -705,7 +724,7 @@ std = mod do
                         when (cur-id == 0) do
                             root-cancelled := true
                         end
-                        k-sig Coop-Abort
+                        k-sig coop-abort
                         drain-cancel (take-step ())
                         wake-waiters cur-id
                         when (cur-id == 0) do
@@ -714,13 +733,13 @@ std = mod do
                     else if target-id == 0 do
                         root-cancelled := true
                         cancel-by-id 0
-                        k-sig Coop-Abort
+                        k-sig coop-abort
                         drain-cancel (take-step ())
                         wake-waiters cur-id
                         cancel-all ()
                     else
                         cancel-by-id target-id
-                        k-sig Coop-Continue
+                        k-sig coop-continue
                         handle-step cur-id (take-step ())
                     end
                     | Coop-Step-Park (key, k) -> do
@@ -733,7 +752,7 @@ std = mod do
                     end
                     | Coop-Step-Wake (key, wake-all-flag, k-unit) -> do
                         wake-signal key wake-all-flag
-                        k-unit Coop-Continue
+                        k-unit coop-continue
                         handle-step cur-id (take-step ())
                     end
                 end
@@ -764,7 +783,7 @@ std = mod do
                             end
                         end
                     end
-                    k Coop-Continue
+                    k coop-continue
                     handle-step cur-id (take-step ())
                     sched-loop ()
                 end
@@ -878,7 +897,7 @@ std = mod do
                     end
                 end
 
-                spawn-all = idx rem acc-handles acc-ids -> match rem do
+                spawn-all = idx remaining acc-handles acc-ids -> match remaining do
                     | [] -> (acc-handles, acc-ids)
                     | [bfn, ..more] -> do
                         th = fork s (-> run-branch idx bfn)
@@ -920,15 +939,20 @@ std = mod do
 
         ;;; Bounded cooperative backpressure queue scoped to nursery `s`, using real
         ;;; parked waiter lists, waiter-count fast paths (zero wake overhead when no
-        ;;; peer is parked), cancel-wakeup guards preventing lost wakeups, and a
-        ;;; two-slice Perceus FIFO buffer for O(1) amortized `send` and `recv`.
-        make-queue :: { check :: () -> () can e, new-signal :: () -> sig can e1, park :: sig -> r can e, wake :: sig -> () can e, wake-all :: sig -> () can e, .. } -> Int -> Queue[a -> () can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> Option[a] can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> () can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), a -> Bool can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> Option[a] can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e)] can e1
+        ;;; peer is parked), cancel-wakeup guards preventing lost wakeups, and
+        ;;; `std.queue`'s two-slice Perceus FIFO buffer for O(1) amortized `send`
+        ;;; and `recv`.
+        make-queue :: { check :: () -> () can e, new-signal :: () -> sig can e1, park :: sig -> r can e, wake :: sig -> () can e, wake-all :: sig -> () can e, .. } -> Int -> Async-Queue[a -> () can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> Option[a] can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> () can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), a -> Bool can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e), () -> Option[a] can (raise :std/queue-closed, raise :std/scope-closed, raise :std/task-cancelled, ..e)] can e1
         make-queue = s capacity -> do
             cap = max 1 capacity
+            s-check = s.check
+            s-park = s.park
+            s-wake = s.wake
+            s-wake-all = s.wake-all
             not-full = s.new-signal ()
             not-empty = s.new-signal ()
-            mut front = []
-            mut back = []
+            empty-buf = q-empty ()
+            mut buf = empty-buf
             mut len = 0
             mut closed = false
             mut waiters-send = 0
@@ -938,78 +962,34 @@ std = mod do
 
             wake-one-recv = -> when (waiters-recv > pending-wake-recv) do
                 pending-wake-recv := pending-wake-recv + 1
-                s.wake not-empty
+                s-wake not-empty
             end
 
             wake-one-send = -> when (waiters-send > pending-wake-send) do
                 pending-wake-send := pending-wake-send + 1
-                s.wake not-full
+                s-wake not-full
             end
 
             enqueue = item -> do
-                b = back
-                back := []
-                back := [..b, item]
+                q = buf
+                buf := empty-buf
+                buf := q-push item q
                 len := len + 1
                 wake-one-recv ()
                 ()
             end
 
-            enqueue-checked = item -> do
-                if waiters-recv > pending-wake-recv do
-                    s.wake not-empty
-                    pending-wake-recv := pending-wake-recv + 1
-                else
-                    s.check ()
-                end
-                b = back
-                back := []
-                back := [..b, item]
-                len := len + 1
-                ()
-            end
-
-            dequeue = -> match front do
-                | [item, ..rest-items] -> do
-                    front := rest-items
-                    len := len - 1
-                    wake-one-send ()
-                    Some item
-                end
-                | [] -> match back do
-                    | [item, ..rest-items] -> do
-                        back := []
-                        front := rest-items
+            dequeue = -> do
+                q = buf
+                buf := empty-buf
+                match q-pop q do
+                    | Some (item, next-q) -> do
+                        buf := next-q
                         len := len - 1
                         wake-one-send ()
                         Some item
                     end
-                    | [] -> None
-                end
-            end
-
-            dequeue-checked-nonempty = -> do
-                if waiters-send > pending-wake-send do
-                    s.wake not-full
-                    pending-wake-send := pending-wake-send + 1
-                else
-                    s.check ()
-                end
-                match front do
-                    | [item, ..rest-items] -> do
-                        front := rest-items
-                        len := len - 1
-                        Some item
-                    end
-                    | [] -> match back do
-                        | [item, ..rest-items] -> do
-                            back := []
-                            front := rest-items
-                            len := len - 1
-                            Some item
-                        end
-                        | [] -> None
-                    end
+                    | None -> None
                 end
             end
 
@@ -1022,7 +1002,7 @@ std = mod do
             else
                 waiters-send := waiters-send + 1
                 handle do
-                    s.park not-full
+                    s-park not-full
                     waiters-send := waiters-send - 1
                     when (pending-wake-send > 0) do
                         pending-wake-send := pending-wake-send - 1
@@ -1053,7 +1033,7 @@ std = mod do
                 else
                     waiters-recv := waiters-recv + 1
                     handle do
-                        s.park not-empty
+                        s-park not-empty
                         waiters-recv := waiters-recv - 1
                         when (pending-wake-recv > 0) do
                             pending-wake-recv := pending-wake-recv - 1
@@ -1078,40 +1058,65 @@ std = mod do
                 end
             end
 
-            Queue {
+            Async-Queue {
                 send = item -> if closed do
-                    s.check ()
+                    s-check ()
                     raise :std/queue-closed (Cond-Msg {
                         message = "Cannot send to a closed queue",
                     })
                 else if len < cap do
-                    enqueue-checked item
+                    if waiters-recv > pending-wake-recv do
+                        s-wake not-empty
+                        pending-wake-recv := pending-wake-recv + 1
+                    else
+                        s-check ()
+                    end
+                    q = buf
+                    buf := empty-buf
+                    buf := q-push item q
+                    len := len + 1
+                    ()
                 else
                     send-loop item
                 end,
                 recv = -> if len > 0 do
-                    dequeue-checked-nonempty ()
+                    if waiters-send > pending-wake-send do
+                        s-wake not-full
+                        pending-wake-send := pending-wake-send + 1
+                    else
+                        s-check ()
+                    end
+                    q = buf
+                    buf := empty-buf
+                    match q-pop q do
+                        | Some (item, next-q) -> do
+                            buf := next-q
+                            len := len - 1
+                            Some item
+                        end
+                        | None -> None
+                    end
                 else if closed do
-                    s.check ()
+                    s-check ()
                     None
                 else
                     recv-loop ()
                 end,
                 close = -> do
-                    s.check ()
+                    s-check ()
                     closed := true
                     when (waiters-recv > 0) do
                         pending-wake-recv := waiters-recv
-                        s.wake-all not-empty
+                        s-wake-all not-empty
                     end
                     when (waiters-send > 0) do
                         pending-wake-send := waiters-send
-                        s.wake-all not-full
+                        s-wake-all not-full
                     end
                     ()
                 end,
                 try-send = item -> do
-                    s.check ()
+                    s-check ()
                     if closed or len >= cap do
                         false
                     else
@@ -1120,7 +1125,7 @@ std = mod do
                     end
                 end,
                 try-recv = -> do
-                    s.check ()
+                    s-check ()
                     dequeue ()
                 end,
             }

@@ -257,7 +257,7 @@ final-m = scope (s -> do
 end)
 (final-m.selected, final-m.cols, count final-m.hosts)
 "#,
-        src.rsplit_once("mod do").map(|(head, _)| head).unwrap_or(src)
+        src.rsplit_once("module do").map(|(head, _)| head).unwrap_or(src)
     );
     let (sel, cols, n_hosts): (i64, i64, i64) = Host::sandbox(5_000_000)
         .with_term_driver(Box::new(&mut driver))
@@ -525,7 +525,7 @@ p7 = is-err (check-pure "1/0") and is-err (check-pure "") and is-err (check-pure
 e1 = enumerate ["a", "b", "c"] == [(0, "a"), (1, "b"), (2, "c")]
 e2 = enumerate-from 10 ["x", "y"] == [(10, "x"), (11, "y")]
 e3 = (["p", "q"] |> enumerate-from 1) == [(1, "p"), (2, "q")]
-e4 = enumerate [] == [] and enumerate-from (-2) ["k"] == [(-2, "k")]
+e4 = enumerate ([] :: List[String]) == [] and enumerate-from (-2) ["k"] == [(-2, "k")]
 e5 = enumerate-from 9223372036854775807 ["only"] == [(9223372036854775807, "only")]
 
 p1 and p2 and p3 and p4 and p5 and p6 and p7 and e1 and e2 and e3 and e4 and e5
@@ -953,7 +953,7 @@ record Metric-Box[a] = {
         )
         .check_str(
             r#"
-vault = mod do
+vault = module do
     @pub { Metric-Box }
     opaque record Metric-Box[a] = {
         label :: String,
@@ -1194,7 +1194,7 @@ read-mode (Mode-Cfg { mode = 42 })
     let stateful_src = r#"
 effect Emit-Count
 mut n = 0
-mod do
+module do
     @pub { tick, peek }
     tick = () -> do
         n := n + 1

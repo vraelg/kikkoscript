@@ -833,7 +833,7 @@ trait Show[a] = do
 end
 
 ;;; Validated TCP port module.
-net = mod do
+net = module do
     @pub { Port, make, raw }
     ;;; Validated TCP port in `1..=65535`.
     opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
@@ -965,7 +965,7 @@ double = n -> n * 2
 effect Ask-Config
 
 ;;; Validated port module.
-net = mod do
+net = module do
     ;;; TCP port in 1..65535.
     opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
 
@@ -1081,7 +1081,7 @@ offset-port = base delta -> base + delta
         .unwrap();
         fs::write(
             src_dir.join("math.kk"),
-            ";;;; Math module.\n\nuse util.{ twice }\n\n@pub { quad, ops }\n\ninternal-quad = x -> twice (twice x)\n\n;;; Multiplies by four.\nquad :: Int -> Int\nquad = x -> internal-quad x\n\n;;; Nested module with @pub.\nops = mod do\n    @pub { bump }\n    hidden-inc = n -> n + 1\n    ;;; Increments `n`.\n    bump :: Int -> Int\n    bump = n -> hidden-inc n\nend\n",
+            ";;;; Math module.\n\nuse util.{ twice }\n\n@pub { quad, ops }\n\ninternal-quad = x -> twice (twice x)\n\n;;; Multiplies by four.\nquad :: Int -> Int\nquad = x -> internal-quad x\n\n;;; Nested module with @pub.\nops = module do\n    @pub { bump }\n    hidden-inc = n -> n + 1\n    ;;; Increments `n`.\n    bump :: Int -> Int\n    bump = n -> hidden-inc n\nend\n",
         )
         .unwrap();
 

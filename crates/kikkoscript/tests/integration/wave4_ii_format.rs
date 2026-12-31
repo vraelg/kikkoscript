@@ -11,52 +11,52 @@ use kikkoscript::{
 fn wave4_rust_ii_complete_syntax_and_exact_roundtrip() {
     let doc = r#"
 ; Top-level configuration comment
-#:kikko.policy{
-    :enabled true,
-    :disabled false,
-    :empty-unit (),
-    :max-int 9223372036854775807,
-    :min-int -9223372036854775808,
-    :hex 0x2a,
-    :oct 0o52,
-    :bin 0b101010,
-    :neg-hex -0x10,
-    :price 19.99,
-    :tenth 0.1,
-    :third #rat "1/3",
-    :sci 1.5e-3,
-    :zero-f 0.0e0,
-    :inf #float "inf",
-    :neg-inf #float "-inf",
-    :nan #float "NaN",
-    :str "hello \"world\" \u{1F422} \uD83D\uDE00 ${not-evaluated}",
-    :raw 'C:\Users\ada\${literal}\'ok\'\\',
-    :heredoc-raw '''
+{
+    :kikko.policy/enabled true,
+    :kikko.policy/disabled false,
+    :kikko.policy/empty-unit (),
+    :kikko.policy/max-int 9223372036854775807,
+    :kikko.policy/min-int -9223372036854775808,
+    :kikko.policy/hex 0x2a,
+    :kikko.policy/oct 0o52,
+    :kikko.policy/bin 0b101010,
+    :kikko.policy/neg-hex -0x10,
+    :kikko.policy/price 19.99,
+    :kikko.policy/tenth 0.1,
+    :kikko.policy/third #rat "1/3",
+    :kikko.policy/sci 1.5e-3,
+    :kikko.policy/zero-f 0.0e0,
+    :kikko.policy/inf #float "inf",
+    :kikko.policy/neg-inf #float "-inf",
+    :kikko.policy/nan #float "NaN",
+    :kikko.policy/str "hello \"world\" \u{1F422} \uD83D\uDE00 ${not-evaluated}",
+    :kikko.policy/raw 'C:\Users\ada\${literal}\'ok\'\\',
+    :kikko.policy/heredoc-raw '''
         alpha
           beta
         ''',
-    :heredoc-quad ''''
+    :kikko.policy/heredoc-quad ''''
         contains ''' safely
         '''',
-    :heredoc-esc """
+    :kikko.policy/heredoc-esc """
         line1\tindented
         ${still-inert}
         """,
-    :_/env :prod,
+    :env :prod,
     :other/flag :net.tls/verify,
-    :list [1 2, 3, #_ 999, Some (Some 4), None, Some { :nested true }],
-    :set #{:read, :write, #_ :dropped, :exec},
-    :record Server-Cfg {
+    :kikko.policy/list [1 2, 3, #_ 999, Some (Some 4), None, Some { :nested true }],
+    :kikko.policy/set #{:read, :write, #_ :dropped, :exec},
+    :kikko.policy/record Server-Cfg {
         host = "127.0.0.1",
         port = 8443,
         #_ old-field = "ignored",
         tls = Some Tls-Cfg { verify = true },
     },
-    :empty-rec Empty-Rec {},
-    :created #inst "2026-12-18T06:00:00.125+02:00",
-    :leap #inst "2024-02-29T23:59:59Z",
-    :id #uuid "550e8400-e29b-41d4-a716-446655440000",
-    :custom #vault/ref { :path "secret/app", :version 3 },
+    :kikko.policy/empty-rec Empty-Rec {},
+    :kikko.policy/created #inst "2026-12-18T06:00:00.125+02:00",
+    :kikko.policy/leap #inst "2024-02-29T23:59:59Z",
+    :kikko.policy/id #uuid "550e8400-e29b-41d4-a716-446655440000",
+    :kikko.policy/custom #vault/ref { :path "secret/app", :version 3 },
     #_ :ignored-key #_ [1, 2, 3]
 }
 ; Trailing comment
@@ -130,7 +130,7 @@ fn wave4_rust_ii_complete_syntax_and_exact_roundtrip() {
     let formatted = ii::format(doc).expect("ii::format must succeed");
     assert!(formatted.contains("; Top-level configuration comment"));
     assert!(formatted.contains("; Trailing comment"));
-    assert!(formatted.contains("#:kikko.policy{"));
+    assert!(formatted.contains(":kikko.policy/enabled"));
     assert!(formatted.contains("#_ :ignored-key"));
     assert_eq!(ii::format(&formatted).unwrap(), formatted);
     assert_eq!(ii::parse(&formatted).unwrap(), val);
@@ -147,17 +147,17 @@ use std.ii.{
 }
 
 raw = '''
-    #:order{
-        :a 0.1,
-        :b 0.2,
-        :third #rat "1/3",
-        :items [10, 20, 30],
-        :cfg App-Cfg { name = "demo", ok = true },
-        :opt Some "hi",
-        :none None,
-        :tags #{:fast, :safe},
-        :when #inst "2026-12-18T06:00:00Z",
-        :_/id #uuid "550e8400-e29b-41d4-a716-446655440000",
+    {
+        :order/a 0.1,
+        :order/b 0.2,
+        :order/third #rat "1/3",
+        :order/items [10, 20, 30],
+        :order/cfg App-Cfg { name = "demo", ok = true },
+        :order/opt Some "hi",
+        :order/none None,
+        :order/tags #{:fast, :safe},
+        :order/when #inst "2026-12-18T06:00:00Z",
+        :id #uuid "550e8400-e29b-41d4-a716-446655440000",
     }
     '''
 

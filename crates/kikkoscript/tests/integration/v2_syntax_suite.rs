@@ -226,7 +226,7 @@ record Range-Span = {
     end :: Int,
 }
 
-vault = mod do
+vault = module do
     @pub { Safe-Port, make, bump, value }
     opaque record Safe-Port = {
         port :: Int,
@@ -323,7 +323,7 @@ end
         ),
         // 8. Sealed `opaque record` construction outside module rejected
         (
-            "m = mod do\n    @pub { Tok, make }\n    opaque record Tok = { raw :: String }\n    make = s -> Tok { raw = s }\nend\nuse m.{ Tok }\nTok { raw = \"forged\" }",
+            "m = module do\n    @pub { Tok, make }\n    opaque record Tok = { raw :: String }\n    make = s -> Tok { raw = s }\nend\nuse m.{ Tok }\nTok { raw = \"forged\" }",
             "opaque record `Tok`",
         ),
         // 9. Mismatched `do { end }` delimiter rejected
@@ -348,7 +348,7 @@ fn v2_thunks_do_end_quote_and_use_as() {
     let mut host = Host::new();
 
     let src = r#"
-math = mod do
+math = module do
     @pub { square }
     square :: Int -> Int
     square = n -> n * n
@@ -623,7 +623,8 @@ direct-hit = #{1, 2, 3} 2
 direct-miss = #{1, 2, 3} 9
 
 ; 3. Point-free `match do | ... end` lambda + Castagna intersection signature
-classify-env :: (:dev -> 8080) & (:prod -> 443)
+classify-env :: :dev -> 8080
+classify-env :: :prod -> 443
 classify-env = match do
     | :dev  -> 8080
     | :prod -> 443
@@ -634,7 +635,8 @@ point-free-mapped = [Some 10, None, Some 32] |> map (match do
 end)
 
 ; 4. Adjacent multi-clause & guarded function equations (1-arg, 2-arg, recursive, Castagna-typed)
-tier-port :: (:dev -> 8080) & (:prod -> 443)
+tier-port :: :dev -> 8080
+tier-port :: :prod -> 443
 tier-port :dev  = 8080
 tier-port :prod = 443
 
@@ -826,7 +828,7 @@ pair-alias = do
     on-raise do
         | (:db/timeout, info) as raw-pair -> do
             tag-ok = match raw-pair do
-                | (tag-k, _) -> tag-k == :db/timeout
+                | (tag-k, _) -> is-keyword tag-k and tag-k == :db/timeout
                 | _          -> false
             end
             ms-opt = if is-map info do
@@ -1427,9 +1429,9 @@ alias-out = 42
     assert_eq!(pub_analysis.warnings.len(), 1, "{:?}", pub_analysis.warnings);
     assert!(pub_analysis.warnings[0].message.contains("`dead-private`"));
 
-    // 4. Inline `mod do ... end` is private-by-default: `@pub` exports stay clean while dead private/local bindings are flagged.
+    // 4. Inline `module do ... end` is private-by-default: `@pub` exports stay clean while dead private/local bindings are flagged.
     let open_mod_src = r#"
-m = mod do
+m = module do
     @pub { pub-val, fn-with-dead }
     pub-val = 10
     fn-with-dead = x dead-arg -> x + pub-val
@@ -1828,22 +1830,22 @@ x := x + 2
         ])
     );
 
-    // 5. Uniform private-by-default inline `mod do ... end` (values, types, macros, functors).
+    // 5. Uniform private-by-default inline `module do ... end` (values, types, macros, functors).
     assert!(
-        typecheck_with_prelude(Source::source("m = mod do\n    x = 1\nend\nm.x")).is_err(),
-        "inline `mod do ... end` without `@pub` must not export private bindings"
+        typecheck_with_prelude(Source::source("m = module do\n    x = 1\nend\nm.x")).is_err(),
+        "inline `module do ... end` without `@pub` must not export private bindings"
     );
     assert!(
         typecheck_with_prelude(Source::source(
-            "m = mod do\n    macro inc-one = [e] -> quote do ($e) + 1 end\nend\nuse m.{ inc-one }\ninc-one 1"
+            "m = module do\n    macro inc-one = [e] -> quote do ($e) + 1 end\nend\nuse m.{ inc-one }\ninc-one 1"
         ))
         .is_err(),
-        "inline `mod do ... end` without `@pub` must not export private macros"
+        "inline `module do ... end` without `@pub` must not export private macros"
     );
     assert_eq!(
         host.eval_str(
             r#"
-make-adder = base -> mod do
+make-adder = base -> module do
     @pub { add }
     secret = 1
     add = n -> n + base + secret
@@ -1857,7 +1859,7 @@ a.add 31
     );
     assert!(
         typecheck_with_prelude(Source::source(
-            "make-adder = base -> mod do\n    @pub { add }\n    secret = 1\n    add = n -> n + base + secret\nend\n(make-adder 10).secret"
+            "make-adder = base -> module do\n    @pub { add }\n    secret = 1\n    add = n -> n + base + secret\nend\n(make-adder 10).secret"
         ))
         .is_err(),
         "inline functor private helper must remain hidden"
@@ -2055,7 +2057,7 @@ bad = r -> r.other
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-m = mod do
+m = module do
     @pub { Token, make-tok }
     opaque record Token = { raw :: String }
     record Plain = { raw :: String }
@@ -2069,7 +2071,7 @@ m
         "opaque record must not unify with another record even inside its defining module"
     );
     let opaque_ok = r#"
-m = mod do
+m = module do
     @pub { Token, make-tok, tok-len, peek }
     opaque record Token = { raw :: String }
     make-tok = s -> Token { raw = s }
@@ -2088,7 +2090,7 @@ use m.{ Token, make-tok, tok-len, peek }
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-m = mod do
+m = module do
     @pub { Token, make-tok }
     opaque record Token = { raw :: String }
     make-tok = s -> Token { raw = s }
@@ -2104,7 +2106,7 @@ generic-raw (make-tok "secret")
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-m = mod do
+m = module do
     @pub { Token, make-tok }
     opaque record Token = { raw :: String }
     make-tok = s -> Token { raw = s }
@@ -2195,7 +2197,7 @@ merged = record-merge p e
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-m = mod do
+m = module do
     @pub { Vault, mk }
     opaque record Vault = { pin :: Int }
     mk = n -> Vault { pin = n }
@@ -2209,7 +2211,7 @@ record-keys (m.mk 1234)
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-m = mod do
+m = module do
     @pub { Vault, mk }
     opaque record Vault = { pin :: Int }
     mk = n -> Vault { pin = n }
@@ -2434,7 +2436,7 @@ m-arm = s -> match s do
 end
 when-eq x = x + 1
 
-val-mod = mod do
+val-mod = module do
     @pub { comment }
     comment = "from-mod"
 end
@@ -2504,7 +2506,7 @@ piped-zero = 7 |> dbl-fn |> adder 1
     );
 
     let priv_helper_src = r#"
-helper-mod = mod do
+helper-mod = module do
     @pub { wrap }
     secret-triple x = x * 3
     macro wrap = [v] -> quote do secret-triple ($v) end
@@ -2520,7 +2522,7 @@ wrap 14
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-helper-mod = mod do
+helper-mod = module do
     @pub { wrap }
     secret-triple x = x * 3
     macro wrap = [v] -> quote do secret-triple ($v) end
@@ -2534,7 +2536,7 @@ helper-mod.secret-triple 14
     assert!(
         typecheck_with_prelude(Source::source(
             r#"
-helper-mod = mod do
+helper-mod = module do
     @pub { wrap }
     secret-triple x = x * 3
     macro wrap = [v] -> quote do secret-triple ($v) end
@@ -2570,8 +2572,8 @@ use helper-mod.{ secret-triple }
     );
 
     // 15. Diagnostic and hint sweep.
-    let stale_mod = typecheck_with_prelude(Source::source("m = mod\n"))
-        .expect_err("incomplete mod must fail")
+    let stale_mod = typecheck_with_prelude(Source::source("m = module\n"))
+        .expect_err("incomplete module must fail")
         .to_string();
     assert!(stale_mod.contains("do ... end"), "got:\n{}", stale_mod);
 
@@ -2670,24 +2672,26 @@ step (0.5, 40)
 fn batch4_numerics_strings_stdlib_and_par() {
     let mut host = Host::new().with_par().with_max_parallel_threads(2);
 
-    // 1. Truncating integer `/` and `%` satisfy `(a / b) * b + (a % b) == a`,
-    //    while `div-euclid` and `rem-euclid` provide Euclidean division & remainder.
+    // 1. Truncating integer `/` and `rem` satisfy `(a / b) * b + (a rem b) == a`,
+    //    while `mod`, `div-euclid`, and `rem-euclid` provide Euclidean division & remainder.
     let int_div_ok: bool = host
         .eval_str_as(
             r#"
 pairs = [(-7, 3), (7, -3), (-7, -3), (7, 3), (-3, 5), (0, 5)]
-ident-ok = all ((a, b) -> (a / b) * b + (a % b) == a) pairs
-trunc-vals = ((-7) / 3, (-7) % 3, 7 / (-3), 7 % (-3), (-7) / (-3), (-7) % (-3))
+ident-ok = all ((a, b) -> (a / b) * b + (a rem b) == a) pairs
+trunc-vals = ((-7) / 3, (-7) rem 3, 7 / (-3), 7 rem (-3), (-7) / (-3), (-7) rem (-3))
 euclid-vals = (
     div-euclid (-7) 3, rem-euclid (-7) 3,
     div-euclid (-3) 5, rem-euclid (-3) 5,
     div-euclid 7 (-3), rem-euclid 7 (-3),
 )
+mod-vals = ((-7) mod 3, (-3) mod 5, 7 mod (-3), (-7) mod (-3))
 z1 = try-condition (-> div-euclid 7 0) |> is-err
 z2 = try-condition (-> rem-euclid 7 0) |> is-err
 ident-ok
     and trunc-vals == (-2, -1, -2, 1, 2, -1)
     and euclid-vals == (-3, 2, -1, 2, -2, 1)
+    and mod-vals == (2, 2, 1, 2)
     and z1 and z2
 "#,
         )
@@ -2814,8 +2818,8 @@ record Override-Cfg = { port :: Int, tls :: Bool }
 r1 = Ok 10 |> result-or 0
 r2 = Err "boom" |> result-or 99
 r3 = Some 42 |> ok-or "missing"
-r4 = None |> ok-or "missing"
-r5 = Err 404 |> map-err (code -> "err:" ~ to-string code)
+r4 = (None :: Option[Int]) |> ok-or "missing"
+r5 = (Err 404 :: Result[Int, Int]) |> map-err (code -> "err:" ~ to-string code)
 r6 = Ok 7 |> map-err ((code :: Int) -> "err:" ~ to-string code)
 
 base = Base-Cfg { host = "localhost", port = 8080 }
@@ -3184,7 +3188,7 @@ edge-ok = (
     normalize "///a/./b//../c" == "/a/c",
     normalize "" == ".",
 )
-deep-segs = map (i -> if i % 5 == 0 do ".." else "seg" end) (range 0 1500)
+deep-segs = map (i -> if i mod 5 == 0 do ".." else "seg" end) (range 0 1500)
 deep-path = "/" ~ str-join "/" deep-segs
 deep-norm = normalize deep-path
 ; 1500 segments: 300 ".." (indices 0,5,10,...,1495). Index 0 clamps at root; 299 cancel 299 "seg"s;

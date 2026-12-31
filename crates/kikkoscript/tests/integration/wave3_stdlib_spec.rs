@@ -260,7 +260,7 @@ z1 = zip [1, 2, 3] ["a", "b"]
 z2 = zip-with (a b -> a + b) [1, 2, 3] [10, 20]
 tr1 = transpose [[1, 2, 3], [4, 5, 6]]
 tr2 = transpose [[1, 2, 3], [4, 5]]
-tr3 = transpose []
+tr3 = transpose ([] :: List[List[Int]])
 mz = map-zip [:a, :b, :c] [1, 2]
 
 freq = frequencies [:a, :b, :a, :c, :a]
@@ -1047,33 +1047,45 @@ impl Tag for Int do tag = _ -> "second" end
         "coherence must reject overlapping `impl Tag for (Int | a)` and `impl Tag for Int`"
     );
 
-    // 3. Order-independent union matching for `impl Tag for (String | a)` on `Int | String`,
-    //    and non-overlapping `impl Tag2 for (Int | String)` + `impl Tag2 for Int`.
-    let ok: (String, String, String) = Host::sandbox(200_000)
-        .eval_str_as(
-            r#"
+    // 3. [R14-B-MED-1] Transparent union aliases cannot bypass forbidden `impl` target
+    //    validation, while concrete base-type `impl`s remain allowed and unambiguous.
+    let union_alias_impl_a = Host::sandbox(200_000).eval_str(
+        r#"
 type Str-Or[a] = String | a
-type Int-Or-Str = Int | String
 trait Tag[a] = do tag :: a -> String end
 impl Tag for Str-Or[a] do tag = _ -> "has-string" end
+()
+"#,
+    );
+    assert!(
+        union_alias_impl_a.is_err(),
+        "post-expansion validation must reject `impl Tag for Str-Or[a]` (expands to union)"
+    );
 
+    let union_alias_impl_b = Host::sandbox(200_000).eval_str(
+        r#"
+type Int-Or-Str = Int | String
 trait Tag2[a] = do tag2 :: a -> String end
 impl Tag2 for Int-Or-Str do tag2 = _ -> "union" end
-impl Tag2 for Int do tag2 = _ -> "int" end
+()
+"#,
+    );
+    assert!(
+        union_alias_impl_b.is_err(),
+        "post-expansion validation must reject `impl Tag2 for Int-Or-Str` (expands to union)"
+    );
 
-x :: (Int | String) = 1
-(tag x, tag2 x, tag2 42)
+    let ok: (String, String) = Host::sandbox(200_000)
+        .eval_str_as(
+            r#"
+trait Tag2[a] = do tag2 :: a -> String end
+impl Tag2 for Int do tag2 = _ -> "int" end
+impl Tag2 for String do tag2 = _ -> "string" end
+(tag2 42, tag2 "hi")
 "#,
         )
-        .expect("order-independent union impl matching and non-overlapping impls must succeed");
-    assert_eq!(
-        ok,
-        (
-            "has-string".to_string(),
-            "union".to_string(),
-            "int".to_string()
-        )
-    );
+        .expect("concrete base-type impls must succeed");
+    assert_eq!(ok, ("int".to_string(), "string".to_string()));
 }
 
 #[test]
@@ -1202,9 +1214,9 @@ fn wave3_r2_audit_regressions() {
         let mut sess = Session::with_prelude().expect("Session::with_prelude must succeed");
         sess.eval_str(
             r#"
-std = mod do
+std = module do
     @pub { map }
-    map = mod do
+    map = module do
         @pub { get-in }
         get-in = _ _ -> 42
     end

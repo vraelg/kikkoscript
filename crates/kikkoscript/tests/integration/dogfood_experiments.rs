@@ -31,7 +31,9 @@ in-interp = "val=${ 'a}b' }"
 in-custom-interp = "val=${= 'a=}b' =}"
 
 ; Single-quoted literals also work seamlessly as Castagna singleton types & patterns.
-is-ok-tag :: ([&] ('ok' -> true) ((String & not 'ok') -> false)) = s -> match s do
+is-ok-tag :: 'ok' -> true
+is-ok-tag :: (String & not 'ok') -> false
+is-ok-tag = s -> match s do
     | 'ok' -> true
     | _    -> false
 end
@@ -96,7 +98,7 @@ fn match_guards_semantics_exhaustiveness_and_typechecking() {
 classify = n -> match n do
     | x if x < 0 -> "neg"
     | 0 -> "zero"
-    | x if x % 2 == 0 -> "even"
+    | x if x mod 2 == 0 -> "even"
     | _ -> "odd"
 end
 
@@ -654,7 +656,7 @@ end
 
 jq-path = (root, path) -> do
     segs = path |> str-split "." |> filter (s -> not (str-is-empty s))
-    go = (cur, rem) -> match rem do
+    go = (cur, remaining) -> match remaining do
         | [] -> Some cur
         | [s, ..rest] -> match jq-step (cur, s) do
             | Some next -> go (next, rest)

@@ -11,7 +11,8 @@ use kikkoscript::{
         lambda::Lambda,
         opcode::Opcode,
     },
-    Data, Effect, Host, HostBytecode, ResumeSignal, SandboxConfig, SecretBytes, Session, Source,
+    typecheck_with_prelude, Data, Effect, Host, HostBytecode, ResumeSignal, SandboxConfig,
+    SecretBytes, Session, Source,
 };
 
 fn run_checked(src: &str) -> Data {
@@ -39,8 +40,6 @@ basic-ok =
     and secret-ct-eq s1 s2
     and not (secret-ct-eq s1 s3)
     and not (secret-ct-eq s1 s-short)
-    and s1 == s2
-    and s1 != s3
     and map-get s2 (map-assoc s1 99 (map-empty ())) == Some 99
     and set-has s2 (set-conj s1 (set-empty ()))
     and not (set-has s3 (set-conj s1 (set-empty ())))
@@ -68,6 +67,26 @@ no-leak-ok =
         res,
         Data::tuple(vec![Data::Boolean(true), Data::Boolean(true)])
     );
+
+    // `==` and `!=` on `Secret-Bytes` are statically rejected (must use `secret-ct-eq`).
+    for (label, bad_expr) in [
+        (
+            "Secret-Bytes ==",
+            "s1 = secret-from-str \"abc\"\ns2 = secret-from-str \"abc\"\ns1 == s2",
+        ),
+        (
+            "Secret-Bytes !=",
+            "s1 = secret-from-str \"abc\"\ns2 = secret-from-str \"def\"\ns1 != s2",
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_expr))
+            .expect_err("Secret-Bytes equality operators must be rejected statically");
+        let rendered = format!("{err}");
+        assert!(
+            rendered.contains("Eq") && rendered.contains("secret-ct-eq"),
+            "{label}: expected Eq error with secret-ct-eq hint, got: {rendered}"
+        );
+    }
 
     // Host Inject round-trip for SecretBytes.
     let secret_in = SecretBytes::from_slice(b"host-api-key-material");
@@ -131,7 +150,7 @@ no-leak-ok =
 #[test]
 fn deliverable2_vm_inspect_opaque_sealing_full_matrix() {
     let script = r##"
-auth = mod do
+auth = module do
     @pub { Token, make-token, bump-token, inspect-inside, inspect-all-inside }
     opaque record Token = { raw :: String, id :: Int }
     make-token = raw -> Token { raw = raw, id = 7 }
@@ -140,14 +159,14 @@ auth = mod do
     inspect-all-inside = xs -> map inspect xs
 end
 
-validated = mod do
+validated = module do
     @pub { Positive, make-pos, show-pos }
     opaque record Positive = { n :: Int } where p -> p.n > 0
     make-pos = n -> Positive { n = n }
     show-pos = p -> inspect p
 end
 
-vault = mod do
+vault = module do
     @pub { Secret-Box, mk-empty, mk-wrap, mk-pair, mk-many, show-box }
     opaque type Secret-Box =
         | Empty
@@ -160,11 +179,11 @@ vault = mod do
     show-box = b -> inspect b
 end
 
-nested = mod do
+nested = module do
     @pub { Outer, mk-outer, outer-inspect-both, sub }
     opaque record Outer = { o :: Int }
     mk-outer = n -> Outer { o = n }
-    sub = mod do
+    sub = module do
         @pub { Inner, mk-inner, sub-inspect-both }
         opaque record Inner = { i :: String }
         mk-inner = s -> Inner { i = s }
@@ -173,11 +192,11 @@ nested = mod do
     outer-inspect-both = (o, i) -> (inspect o, inspect i)
 end
 
-shadowed = mod do
+shadowed = module do
     @pub { Tag, mk-opaque, inner }
     opaque record Tag = { secret :: String }
     mk-opaque = s -> Tag { secret = s }
-    inner = mod do
+    inner = module do
         @pub { Tag, mk-plain }
         record Tag = { plain :: String }
         mk-plain = s -> Tag { plain = s }
@@ -186,7 +205,7 @@ end
 
 ;; Generative module factory: two distinct instances of the same opaque record
 ;; must NOT pierce each other's sealing.
-make-factory = () -> mod do
+make-factory = () -> module do
     @pub { Key, mk, peek }
     opaque record Key = { v :: Int }
     mk = n -> Key { v = n }
@@ -276,7 +295,7 @@ shadow-and-gen-ok =
 
     // `.kkb` v2 round-trip preserves opaque sealing identically.
     let kkb_src = r#"
-m = mod do
+m = module do
     @pub { Secret, mk, peek }
     opaque record Secret = { pin :: Int }
     mk = n -> Secret { pin = n }
@@ -305,7 +324,7 @@ s = m.mk 1234
     // Host-level `format_preview` on a returned opaque value seals its internals.
     let raw_opaque = run_checked(
         r#"
-m = mod do
+m = module do
     @pub { Vault, mk }
     opaque record Vault = { pin :: Int }
     mk = n -> Vault { pin = n }
@@ -324,7 +343,7 @@ m.mk 9999
 
     let replay_src = r#"
 effect Echo-Opaque
-m = mod do
+m = module do
     @pub { Handle, mk }
     opaque record Handle = { f :: Int -> Int, tag :: String }
     mk = offset -> do
@@ -633,7 +652,7 @@ blake2b-ok =
 
 ;; 3. Official BLAKE3 (empty, short, multi-chunk 3072B, keyed, derive-key, bad key)
 seq-bytes = n -> do
-    go = (i, acc) -> if i == n do bytes-from-list acc else go (i + 1, [..acc, i % 251]) end
+    go = (i, acc) -> if i == n do bytes-from-list acc else go (i + 1, [..acc, i mod 251]) end
     go (0, [])
 end
 key-32 = bytes-from-str "whats the Elvish word for friend"
@@ -830,11 +849,11 @@ ok-restart = r-in == "{ n = 77 }" and inspect r-val == "#<Opaque Restart-Sec>"
 
     // 2. MUST-FIX #7b: non-opaque contracted record shadows outer opaque record of same name.
     let shadow_contract_script = r#"
-outer = mod do
+outer = module do
     @pub { Tag, mk-opaque, inner, mk-block-plain }
     opaque record Tag = { secret :: String }
     mk-opaque = s -> Tag { secret = s }
-    inner = mod do
+    inner = module do
         @pub { Tag, mk-plain }
         record Tag = { plain :: String } where t -> str-len t.plain > 0
         mk-plain = s -> Tag { plain = s }
@@ -862,11 +881,11 @@ pl2 = outer.mk-block-plain "also-visible"
     // 3. MUST-FIX #6: `.kkb` bytecode emitted for multi-scope opaque sealing is 100% deterministic.
     let det_src = r#"
 effect Ping
-m = mod do
+m = module do
     @pub { A, B, run }
     opaque record A = { a :: Int }
     opaque record B = { b :: Int }
-    sub = mod do
+    sub = module do
         @pub { C, f }
         opaque record C = { c :: Int }
         f = x -> handle do
@@ -899,7 +918,7 @@ m.run 1
     for expr in [
         "inspect big",
         "to-string big",
-        "m = mod do\n    @pub { show }\n    opaque record S = { x :: Int }\n    show = v -> inspect v\nend\nm.show big",
+        "m = module do\n    @pub { show }\n    opaque record S = { x :: Int }\n    show = v -> inspect v\nend\nm.show big",
     ] {
         let mut tight_steps = Host::new()
             .with_sandbox_config(SandboxConfig {
@@ -927,7 +946,7 @@ m.run 1
     let seal_err = tight_seal
         .eval_str(
             r#"
-m = mod do
+m = module do
     @pub { mk }
     opaque record Wide = {
         a :: Int, b :: Int, c :: Int, d :: Int,
@@ -982,33 +1001,33 @@ fn imported_public_record_and_adt_shadow_outer_opaque_decl_without_over_sealing(
     // aliased, or from a separately compiled sibling module) whose name or constructor
     // collides with an outer `opaque` declaration must NOT over-seal the public value.
     let inline_script = r#"
-pub-mod = mod do
+pub-mod = module do
     @pub { Tag, Pub-Box, helper }
     record Tag = { plain :: String }
     type Pub-Box = | Box-Val String
     helper = 1
 end
 
-alias-mod = mod do
+alias-mod = module do
     @pub { Alt-Rec }
     record Alt-Rec = { label :: String }
 end
 
-outer = mod do
+outer = module do
     @pub { Tag, Secret-Box, mk-opaque-rec, mk-opaque-adt, inner-named, inner-mixed, inner-wild, inner-alias }
     opaque record Tag = { secret :: String }
     opaque type Secret-Box = | Box-Val String
     mk-opaque-rec = s -> Tag { secret = s }
     mk-opaque-adt = s -> Box-Val s
 
-    inner-named = mod do
+    inner-named = module do
         use pub-mod.{ Tag, Pub-Box }
         @pub { mk-rec, mk-adt }
         mk-rec = s -> Tag { plain = s }
         mk-adt = s -> Box-Val s
     end
 
-    inner-mixed = mod do
+    inner-mixed = module do
         use pub-mod.{ Tag, Pub-Box, helper }
         @pub { mk-rec, mk-adt }
         mk-rec = s -> do
@@ -1018,14 +1037,14 @@ outer = mod do
         mk-adt = s -> Box-Val s
     end
 
-    inner-wild = mod do
+    inner-wild = module do
         use pub-mod.{..}
         @pub { mk-rec, mk-adt }
         mk-rec = s -> Tag { plain = s }
         mk-adt = s -> Box-Val s
     end
 
-    inner-alias = mod do
+    inner-alias = module do
         use alias-mod.{ Alt-Rec as Tag }
         @pub { mk-rec }
         mk-rec = s -> Tag { label = s }
@@ -1077,13 +1096,13 @@ type Pub-Box = | Box-Val String
         Source::named(
             r#"
 use pub_sib
-outer = mod do
+outer = module do
     @pub { Tag, Secret-Box, mk-opaque-rec, mk-opaque-adt, inner }
     opaque record Tag = { secret :: String }
     opaque type Secret-Box = | Box-Val String
     mk-opaque-rec = s -> Tag { secret = s }
     mk-opaque-adt = s -> Box-Val s
-    inner = mod do
+    inner = module do
         use pub_sib.{ Tag, Pub-Box }
         @pub { mk-rec, mk-adt }
         mk-rec = s -> Tag { plain = s }
@@ -1160,13 +1179,13 @@ fn sealed_opaque_adt_import_and_pub_use_reexport_and_same_block_shadowing() {
     // 1. [R2-M1] Importing a sealed `opaque type Ext = | Secret String` from another
     //    inline module MUST NOT unseal the importing module's own `opaque type My-Vault = | Secret String`.
     let inline_sealed_import = r#"
-ext-mod = mod do
+ext-mod = module do
     @pub { Ext, mk-ext }
     opaque type Ext = | Secret String
     mk-ext = s -> Secret s
 end
 
-my-mod = mod do
+my-mod = module do
     use ext-mod.{ Ext }
     @pub { My-Vault, mk-vault, pass-ext }
     opaque type My-Vault = | Secret String
@@ -1201,7 +1220,7 @@ mk-ext = s -> Secret s
         Source::named(
             r#"
 use ext_sib
-my-mod = mod do
+my-mod = module do
     use ext_sib.{ Ext }
     @pub { My-Vault, mk-vault, pass-ext }
     opaque type My-Vault = | Secret String
@@ -1228,17 +1247,17 @@ end
     // 2. [B-L2] Inline `@pub use` re-export of a public ADT (`mod a` -> `mod b` -> inner block,
     //    including aliased re-export) properly shadows an outer opaque constructor without over-sealing.
     let reexport_script = r#"
-mod-a = mod do
+mod-a = module do
     @pub { Pub-Box }
     type Pub-Box = | Box-Val String
 end
 
-mod-b = mod do
+mod-b = module do
     @pub use mod-a.{ Pub-Box }
     @pub use mod-a.{ Pub-Box as Re-Box }
 end
 
-outer = mod do
+outer = module do
     @pub { Secret-Box, mk-opaque, mk-via-reexport, mk-via-alias }
     opaque type Secret-Box = | Box-Val String
     mk-opaque = s -> Box-Val s
@@ -1274,13 +1293,13 @@ end
     //    (d) `use other.{ Token as Other-Token }` never unseals local `opaque record Token`,
     //        while `use other.{ Other as Token }` shadows `Token` from that point onward.
     let same_block_script = r#"
-other = mod do
+other = module do
     @pub { Token, Other }
     record Token = { public :: Int }
     record Other = { tag :: String }
 end
 
-dir-a = mod do
+dir-a = module do
     @pub { mk-sec, mk-pub }
     opaque record Token = { secret :: String }
     mk-sec = s -> Token { secret = s }
@@ -1288,7 +1307,7 @@ dir-a = mod do
     mk-pub = n -> Token { public = n }
 end
 
-dir-b = mod do
+dir-b = module do
     @pub { mk-sec, mk-pub }
     opaque record Token = { secret :: String }
     mk-sec = s -> Token { secret = s }
@@ -1296,7 +1315,7 @@ dir-b = mod do
     mk-pub = n -> Token { public = n }
 end
 
-dir-c = mod do
+dir-c = module do
     @pub { mk-pub, mk-sec }
     record Token = { public :: Int }
     mk-pub = n -> Token { public = n }
@@ -1304,7 +1323,7 @@ dir-c = mod do
     mk-sec = s -> Token { secret = s }
 end
 
-dir-d = mod do
+dir-d = module do
     @pub { mk-sec, mk-other, mk-shadowed }
     opaque record Token = { secret :: String }
     use other.{ Token as Other-Token }
@@ -1314,7 +1333,7 @@ dir-d = mod do
     mk-shadowed = t -> Token { tag = t }
 end
 
-dir-e-adt = mod do
+dir-e-adt = module do
     @pub { mk-sec-1, mk-pub-1, mk-pub-2, mk-sec-2 }
     opaque type Vault-A = | Cell String
     mk-sec-1 = s -> Cell s
@@ -1367,7 +1386,7 @@ fn non_adt_trait_effect_imports_and_duplicate_same_name_type_decls_match_unifier
     // [R3-M1] Importing a non-ADT record, type alias, sealed opaque type, trait, or
     // effect alias MUST NOT unseal a local `opaque type` constructor or `opaque record`.
     let inline_non_adt_and_trait = r#"
-other = mod do
+other = module do
     @pub { Box, Box-Alias, Sealed-Box, Some-Trait, Eff-Alias, Ping }
     record Box = { plain :: Int }
     type Box-Alias = Int
@@ -1379,7 +1398,7 @@ other = mod do
     effect Eff-Alias = (Ping)
 end
 
-guarded-ctor = mod do
+guarded-ctor = module do
     @pub { Secret, mk-rec-import, mk-alias-import, mk-sealed-import }
     opaque type Secret = | Box String
     mk-rec-import = s -> do
@@ -1396,7 +1415,7 @@ guarded-ctor = mod do
     end
 end
 
-guarded-rec = mod do
+guarded-rec = module do
     @pub { Secret, mk-trait-import, mk-eff-import }
     opaque record Secret = { token :: String }
     mk-trait-import = s -> do
@@ -1447,7 +1466,7 @@ end
         Source::named(
             r#"
 use trait_sib
-m = mod do
+m = module do
     @pub { Secret-Adt, Secret-Rec, mk-adt, mk-rec }
     opaque type Secret-Adt = | Box String
     opaque record Secret-Rec = { token :: String }
@@ -1480,7 +1499,7 @@ end
     // for a given type name is pre-seeded at block entry (matching `Unifier` Pass 1b),
     // while later same-name declarations take effect sequentially when reached.
     let dup_type_decl_script = r#"
-outer-opaque = mod do
+outer-opaque = module do
     @pub { Secret, leak-attempt }
     opaque type Secret = | Box String
     leak-attempt = () -> do
@@ -1492,7 +1511,7 @@ outer-opaque = mod do
     end
 end
 
-outer-public = mod do
+outer-public = module do
     @pub { Pub, public-preserve }
     type Pub = | Box String
     public-preserve = () -> do
@@ -1525,7 +1544,7 @@ fn first_class_opaque_constructor_preserves_tag_in_par_map_and_host_call_fn() {
     // must preserve the `OpaqueTag` across both inline (1-item) and multi-worker paths.
     let par_map_script = r#"
 use std.par as par
-vault-mod = mod do
+vault-mod = module do
     @pub { Vault, mk-one, mk-many, peek-inside }
     opaque type Vault = | Seal String
     mk-one = xs -> par.map Seal xs
@@ -1562,7 +1581,7 @@ many = vault-mod.mk-many ["s1", "s2", "s3", "s4"]
     let exports = host
         .eval_str(
             r#"
-vault-mod = mod do
+vault-mod = module do
     @pub { Vault, mk-vault, peek-inside }
     opaque type Vault = | Seal String
     mk-vault = Seal
@@ -1604,49 +1623,31 @@ vault-mod
 
 #[test]
 fn wave13a1_high01_opaque_sealing_eq_ord_reflection_serialization_and_is_record() {
-    // 1. Union-widening `==` oracle blocked, `set-from` ordering oracle blocked,
-    //    distinct generative `scope_id` inequality, and `is-record` returns false on sealed records
-    //    (all under full static typechecking).
+    // 1. `set-from` ordering oracle blocked, `is-record` returns false on sealed records,
+    //    and exported `impl Eq` works cleanly while preserving sealed opaque encapsulation.
     let oracle_script = r#"
 record Plain-Rec = { pin :: Int }
-type Plain-Tag = | Json-Str String
 
-m = mod do
-    @pub { Vault, Secret-Tag, mk-rec, mk-tag }
+m = module do
+    @pub { Vault, mk-rec }
     opaque record Vault = { pin :: Int }
-    opaque type Secret-Tag = | Json-Str String
     mk-rec = n -> Vault { pin = n }
-    mk-tag = s -> Json-Str s
 end
-use m.{ Vault, Secret-Tag }
+use m.{ Vault }
 
-make-vault-mod = () -> mod do
-    @pub { Gen-Vault, Gen-Tag, mk-rec, mk-tag }
-    opaque record Gen-Vault = { pin :: Int }
-    opaque type Gen-Tag = | Gen-Wrap String
-    mk-rec = n -> Gen-Vault { pin = n }
-    mk-tag = s -> Gen-Wrap s
+m-eq = module do
+    @pub { Eq-Vault, mk-rec }
+    opaque record Eq-Vault = { pin :: Int }
+    mk-rec = n -> Eq-Vault { pin = n }
+    impl Eq for Eq-Vault do
+        eq = a b -> a.pin == b.pin
+    end
 end
-
-m1 = make-vault-mod ()
-m2 = make-vault-mod ()
+use m-eq.{ Eq-Vault, mk-rec as mk-eq-rec }
 
 v-low = m.mk-rec 1
 v-high = m.mk-rec 999999
-v-same = m.mk-rec 1
-
-;; Same module instance with equal fields compares equal; distinct module
-;; instances with identical fields MUST NOT compare equal.
-same-scope-eq = v-low == v-same
-diff-scope-neq = (m1.mk-rec 1) != (m2.mk-rec 1)
-
-;; Union widening against structurally identical unsealed record must be false.
 plain-rec = Plain-Rec { pin = 1 }
-u-sealed :: Vault | Plain-Rec
-u-sealed = v-low
-u-plain :: Vault | Plain-Rec
-u-plain = plain-rec
-rec-vs-plain-neq = u-sealed != u-plain
 
 ;; Ordering oracle via `set-from` with union-widened elements: unsealed records
 ;; always sort strictly before sealed opaque records regardless of hidden field values.
@@ -1673,21 +1674,102 @@ ord-oracle-blocked =
 is-rec-sealed-false = not (is-record v-low)
 is-rec-plain-true = is-record plain-rec
 
-;; Same-scope opaque label equality vs distinct-scope and unsealed inequality.
-t1 = m.mk-tag "secret"
-t1-same = m.mk-tag "secret"
-ut1 :: Secret-Tag | Plain-Tag
-ut1 = t1
-ut-plain :: Secret-Tag | Plain-Tag
-ut-plain = Json-Str "secret"
-lbl-scope-ok = (t1 == t1-same) and ((m1.mk-tag "secret") != (m2.mk-tag "secret")) and (ut1 != ut-plain)
+;; Exported `impl Eq` on an opaque record enables controlled equality cleanly.
+exported-eq-ok = (mk-eq-rec 7 == mk-eq-rec 7) and (mk-eq-rec 7 != mk-eq-rec 8)
 
-(same-scope-eq, diff-scope-neq, rec-vs-plain-neq, ord-oracle-blocked, is-rec-sealed-false, is-rec-plain-true, lbl-scope-ok)
+(ord-oracle-blocked, is-rec-sealed-false, is-rec-plain-true, exported-eq-ok)
 "#;
     assert_eq!(
         run_checked(oracle_script),
-        Data::tuple(vec![Data::Boolean(true); 7])
+        Data::tuple(vec![Data::Boolean(true); 4])
     );
+
+    // 1b. Sealed opaque record/ADT without exported `impl Eq` and `Vault | Plain-Rec`
+    //     unions are statically rejected by `==` / `!=`.
+    for (label, bad_src) in [
+        (
+            "sealed opaque record without impl Eq",
+            r#"
+m = module do
+    @pub { Vault, mk-rec }
+    opaque record Vault = { pin :: Int }
+    mk-rec = n -> Vault { pin = n }
+end
+m.mk-rec 1 == m.mk-rec 1
+"#,
+        ),
+        (
+            "sealed opaque ADT without impl Eq",
+            r#"
+m = module do
+    @pub { Secret-Tag, mk-tag }
+    opaque type Secret-Tag = | Wrap String
+    mk-tag = s -> Wrap s
+end
+m.mk-tag "a" == m.mk-tag "a"
+"#,
+        ),
+        (
+            "union widening Vault | Plain-Rec without impl Eq",
+            r#"
+record Plain-Rec = { pin :: Int }
+m = module do
+    @pub { Vault, mk-rec }
+    opaque record Vault = { pin :: Int }
+    mk-rec = n -> Vault { pin = n }
+end
+use m.{ Vault }
+u1 :: Vault | Plain-Rec
+u1 = m.mk-rec 1
+u2 :: Vault | Plain-Rec
+u2 = Plain-Rec { pin = 1 }
+u1 != u2
+"#,
+        ),
+    ] {
+        let err = typecheck_with_prelude(Source::source(bad_src))
+            .expect_err("sealed opaque without impl Eq must be rejected statically");
+        let rendered = format!("{err}");
+        assert!(
+            rendered.contains("Eq"),
+            "{label}: expected Eq error, got: {rendered}"
+        );
+    }
+
+    // 1c. Runtime `Data` equality / `cmp_bounded_with_work` still enforces `OpaqueTag`
+    //     scope isolation as defense-in-depth (verified both via `set-count` in KikkoScript
+    //     and directly on returned `Data` values in Rust).
+    let runtime_scope_script = r#"
+record Plain-Rec = { pin :: Int }
+make-vault-mod = () -> module do
+    @pub { Gen-Vault, Gen-Tag, mk-rec, mk-tag }
+    opaque record Gen-Vault = { pin :: Int }
+    opaque type Gen-Tag = | Gen-Wrap String
+    mk-rec = n -> Gen-Vault { pin = n }
+    mk-tag = s -> Gen-Wrap s
+end
+m1 = make-vault-mod ()
+m2 = make-vault-mod ()
+(
+    m1.mk-rec 1,
+    m1.mk-rec 1,
+    m2.mk-rec 1,
+    Plain-Rec { pin = 1 },
+    m1.mk-tag "s",
+    m1.mk-tag "s",
+    m2.mk-tag "s",
+)
+"#;
+    let runtime_res = run_checked(runtime_scope_script);
+    let Data::Tuple(vals) = runtime_res else {
+        panic!("expected tuple from runtime_scope_script, got {:?}", runtime_res);
+    };
+    assert_eq!(vals.len(), 7);
+    assert_eq!(vals[0], vals[1], "same generative opaque record scope must compare equal");
+    assert_ne!(vals[0], vals[2], "distinct generative opaque record scopes must not compare equal");
+    assert_ne!(vals[0], vals[3], "opaque record must not compare equal to plain record");
+    assert_eq!(vals[4], vals[5], "same generative opaque ADT scope must compare equal");
+    assert_ne!(vals[4], vals[6], "distinct generative opaque ADT scopes must not compare equal");
 
     // 2. Runtime `record-keys`, `record-has`, `record-to-map`, `record-merge`
     //    (both base and overlay) MUST fail closed at runtime on opaque records under `with_typecheck(false)`.
@@ -1701,7 +1783,7 @@ lbl-scope-ok = (t1 == t1-same) and ((m1.mk-tag "secret") != (m2.mk-tag "secret")
         let src = format!(
             r#"
 record Extra = {{ extra :: Int }}
-m = mod do
+m = module do
     @pub {{ Vault, mk }}
     opaque record Vault = {{ pin :: Int }}
     mk = n -> Vault {{ pin = n }}
@@ -1737,7 +1819,7 @@ v = m.mk (7000 + 777)
     let opaque_json_lbl = ser_host
         .eval_str(
             r#"
-m = mod do
+m = module do
     @pub { Trap, mk }
     opaque type Trap = | Json-Str String
     mk = s -> Json-Str s
@@ -1767,7 +1849,7 @@ m.mk ("leaked-" ~ "json-secret")
     let opaque_ii_lbl = ser_host
         .eval_str(
             r#"
-m = mod do
+m = module do
     @pub { Trap, mk }
     opaque type Trap = | II-Str String
     mk = s -> II-Str s
@@ -1801,7 +1883,7 @@ m.mk ("leaked-" ~ "ii-secret")
 
     let record_src = r#"
 effect Sink-Val
-m = mod do
+m = module do
     @pub { Vault, mk }
     opaque record Vault = { pin :: Int }
     mk = n -> Vault { pin = n }

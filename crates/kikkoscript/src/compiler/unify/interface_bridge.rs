@@ -12,9 +12,9 @@ use crate::{
         expand::MacroModule,
         hoist::HoistMeta,
         interface::{
-            ElabNamesSummary, ModuleId, ModuleInterface, PortableAdtDef, PortableEffectExport,
-            PortableImplDef, PortableModuleShape, PortableRecordDef, PortableTraitDef,
-            PortableTraitExports, PortableTypeDef, PortableTypeExpr,
+            CompileKey, ElabNamesSummary, InterfaceHash, ModuleId, ModuleInterface, PortableAdtDef,
+            PortableEffectExport, PortableImplDef, PortableModuleShape, PortableRecordDef,
+            PortableTraitDef, PortableTraitExports, PortableTypeDef, PortableTypeExpr,
         },
         syntax::Syntax,
     },
@@ -62,6 +62,8 @@ pub(crate) struct ExternalDep<'a> {
 /// standalone module unit (`prelude.kk`, `std_*.kk`, or a file module).
 pub(crate) struct ExtractModuleSpec {
     pub id: ModuleId,
+    pub compile_key: CompileKey,
+    pub provenance_id: ModuleId,
     pub canonical_name: String,
     pub dep_order: Vec<(String, ModuleId)>,
     pub macros: MacroModule,
@@ -112,6 +114,14 @@ impl TypeDef {
                 qualified_name: rec.qualified_name.clone(),
                 param_count: rec.param_count,
                 fields: rec.fields.clone(),
+                defaults: if rec.is_opaque && rec.sealed {
+                    BTreeMap::new()
+                } else {
+                    rec.defaults
+                        .iter()
+                        .map(|(k, v)| (k.clone(), (**v).clone()))
+                        .collect()
+                },
                 is_opaque: rec.is_opaque,
                 sealed: rec.sealed,
                 contract_field_name: rec.contract.as_ref().map(|(_, f)| f.clone()),
@@ -170,6 +180,16 @@ impl TypeDef {
                 qualified_name: rec.qualified_name.clone(),
                 param_count: rec.param_count,
                 fields: rec.fields.clone(),
+                defaults: if rec.is_opaque && rec.sealed {
+                    Arc::new(BTreeMap::new())
+                } else {
+                    Arc::new(
+                        rec.defaults
+                            .iter()
+                            .map(|(k, v)| (k.clone(), Arc::new(v.clone())))
+                            .collect(),
+                    )
+                },
                 is_opaque: rec.is_opaque,
                 sealed: rec.sealed,
                 contract: rec
@@ -247,6 +267,8 @@ impl ImplDef {
             dict_field_name: self.dict_field_name.clone(),
             origin,
             has_escape_sink: self.has_escape_sink,
+            is_canonical_eq: self.is_canonical_eq,
+            has_canonical_eq_sig: self.has_canonical_eq_sig,
         }
     }
 
@@ -271,6 +293,8 @@ impl ImplDef {
             dict_field_name: p.dict_field_name.clone(),
             origin: p.origin.clone(),
             has_escape_sink: p.has_escape_sink,
+            is_canonical_eq: p.is_canonical_eq,
+            has_canonical_eq_sig: p.has_canonical_eq_sig,
         }
     }
 }
@@ -336,7 +360,7 @@ impl Unifier {
                 String::new()
             } else if let Some(mid) = opts
                 .module_id
-                .or_else(|| opts.extract_module.as_ref().map(|s| s.id))
+                .or_else(|| opts.extract_module.as_ref().map(|s| s.provenance_id))
             {
                 let mut hex = String::with_capacity(16);
                 for b in &mid.0[..8] {
@@ -570,6 +594,7 @@ impl Unifier {
                     &exports,
                     spec,
                     new_aliases,
+                    &effects,
                     is_pure_init,
                     &fallback_span,
                 )?)
@@ -741,7 +766,7 @@ impl Unifier {
         for pimp in &iface.trait_exports.impls {
             traits
                 .impls
-                .push(ImplDef::from_portable(pimp, root_sym, path));
+                .push(Arc::new(ImplDef::from_portable(pimp, root_sym, path)));
         }
         for (cname, cinfo) in &iface.trait_exports.contracts {
             traits.contracts.insert(cname.clone(), cinfo.clone());
@@ -786,11 +811,11 @@ impl Unifier {
         }
         // Also ensure top-level `type_exports` are present on `traits.types`.
         for (tname, (ptdef, ctors)) in &iface.type_exports {
+            if traits.types.contains_key(tname) {
+                continue;
+            }
             let tdef = register_imported_typedef(self, None, ptdef);
-            traits
-                .types
-                .entry(tname.clone())
-                .or_insert_with(|| (tdef, ctors.clone()));
+            traits.types.insert(tname.clone(), (tdef, ctors.clone()));
         }
         // Import hidden runtime contract definitions ONLY into
         // `canonical_type_defs` and `internal_contracts` (never `traits.types`
@@ -894,20 +919,20 @@ impl Unifier {
         )))
     }
 
-    fn open_interface_top_level(
+    pub(super) fn open_interface_top_level(
         &mut self,
         iface: &ModuleInterface,
         root_sym: Option<UniqueSymbol>,
         exports: &ModuleExports,
         span: &Span,
     ) -> Result<(), Syntax> {
-        for (tname, (ptdef, ctors)) in &iface.type_exports {
+        for (tname, (tdef, ctors)) in &exports.traits.types {
             if root_sym.is_none()
                 && matches!(
-                    ptdef,
-                    PortableTypeDef::Contract { .. }
-                        | PortableTypeDef::Record(PortableRecordDef {
-                            contract_field_name: Some(_),
+                    tdef,
+                    TypeDef::Contract { .. }
+                        | TypeDef::Record(super::RecordDef {
+                            contract: Some(_),
                             ..
                         })
                 )
@@ -920,12 +945,7 @@ impl Unifier {
                     span,
                 ));
             }
-            let tdef = TypeDef::from_portable(ptdef, root_sym, &[]);
-            self.scopes
-                .canonical_type_defs
-                .insert(tdef.qualified_name().to_string(), tdef.clone());
-            self.scopes.type_defs.insert(tname.clone(), tdef);
-            self.bump_variance_epoch();
+            self.scopes.type_defs.insert(tname.clone(), tdef.clone());
             for (ctor, adt) in ctors {
                 self.scopes.ctor_to_adt.insert(ctor.clone(), adt.clone());
             }
@@ -959,43 +979,187 @@ impl Unifier {
         // coherence checking. When `self.traits.impl_defs` is empty, bulk-extend
         // in O(N) instead of re-checking all prelude impls pairwise in O(N^2).
         if self.traits.impl_defs.is_empty() {
-            self.traits
-                .impl_defs
-                .extend(exports.traits.impls.iter().cloned());
+            self.traits.impl_defs.reserve(exports.traits.impls.len());
+            for imp in &exports.traits.impls {
+                self.push_impl_def(Arc::clone(imp));
+            }
         } else {
             for imp in &exports.traits.impls {
-                let same_origin = self.traits.impl_defs.iter().any(|e| {
-                    e.trait_name == imp.trait_name
-                        && if imp.origin.0 != ModuleId::LOCAL {
-                            e.origin == imp.origin
-                        } else {
-                            e.origin.0 == ModuleId::LOCAL
-                                && e.dict_field_name == imp.dict_field_name
-                                && e.target_template == imp.target_template
+                let trait_name_cost = super::cost::str_cost(&imp.trait_name);
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    trait_name_cost,
+                    "Type inference exceeded unification complexity limit while opening module interface impls",
+                    span,
+                )?;
+                let is_eq_trait = imp.trait_name == "Eq";
+                let mut same_origin = false;
+                let mut local_tmpl_cost: Option<usize> = None;
+                if let Some(bucket) = self.traits.impl_by_trait.get(&imp.trait_name) {
+                    let bucket_slice: &[usize] = bucket.as_slice();
+                    if !bucket_slice.is_empty() {
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            bucket_slice.len(),
+                            "Type inference exceeded unification complexity limit while opening module interface impls",
+                            span,
+                        )?;
+                    }
+                    for &idx in bucket_slice {
+                        let e = &self.traits.impl_defs[idx];
+                        if is_eq_trait && e.has_canonical_eq_sig != imp.has_canonical_eq_sig {
+                            continue;
                         }
-                });
+                        if imp.origin.0 != ModuleId::LOCAL {
+                            if e.origin.0 == imp.origin.0 && e.origin.1.len() == imp.origin.1.len()
+                            {
+                                super::cost::charge_unify_steps(
+                                    &mut self.limits.unify_steps,
+                                    super::cost::str_cost(&imp.origin.1),
+                                    "Type inference exceeded unification complexity limit while opening module interface impls",
+                                    span,
+                                )?;
+                                if e.origin.1 == imp.origin.1 {
+                                    same_origin = true;
+                                    break;
+                                }
+                            }
+                        } else if e.origin.0 == ModuleId::LOCAL
+                            && e.dict_field_name.len() == imp.dict_field_name.len()
+                        {
+                            super::cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                super::cost::str_cost(&imp.dict_field_name),
+                                "Type inference exceeded unification complexity limit while opening module interface impls",
+                                span,
+                            )?;
+                            if e.dict_field_name == imp.dict_field_name {
+                                let rem =
+                                    super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                                let imp_cost = *local_tmpl_cost.get_or_insert_with(|| {
+                                    super::cost::ty_cost_capped(
+                                        &imp.target_template,
+                                        rem.saturating_add(1),
+                                    )
+                                });
+                                let e_cost = super::cost::ty_cost_capped(
+                                    &e.target_template,
+                                    rem.saturating_add(1),
+                                );
+                                let cmp_cost = imp_cost.min(e_cost).max(1);
+                                super::cost::charge_unify_steps(
+                                    &mut self.limits.unify_steps,
+                                    cmp_cost,
+                                    "Type inference exceeded unification complexity limit while opening module interface impls",
+                                    span,
+                                )?;
+                                if e.target_template == imp.target_template {
+                                    same_origin = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 if same_origin {
                     continue;
                 }
-                for existing in &self.traits.impl_defs {
-                    if existing.trait_name == imp.trait_name
-                        && self.impl_targets_overlap(
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    trait_name_cost,
+                    "Type inference exceeded unification complexity limit while opening module interface impls",
+                    span,
+                )?;
+                let is_canon_eq = is_eq_trait && imp.has_canonical_eq_sig;
+                if is_canon_eq {
+                    let coh_bucket_len = self
+                        .traits
+                        .impl_by_trait
+                        .get("Eq")
+                        .map_or(0, Vec::len);
+                    for bpos in 0..coh_bucket_len {
+                        let idx = self.traits.impl_by_trait.get("Eq").unwrap()[bpos];
+                        if !self.traits.impl_defs[idx].has_canonical_eq_sig {
+                            super::cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                1,
+                                "Type inference exceeded unification complexity limit while opening module interface impls",
+                                span,
+                            )?;
+                            continue;
+                        }
+                        let existing = Arc::clone(&self.traits.impl_defs[idx]);
+                        let scan_cost = Self::eq_head_scan_cost(
                             &existing.target_template,
-                            existing.param_count,
                             &imp.target_template,
-                            imp.param_count,
-                        )
-                    {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Conflicting `impl` of trait `{}` for `{}`",
-                                imp.trait_name, imp.target_template
-                            ),
+                        );
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            scan_cost,
+                            "Type inference exceeded unification complexity limit while opening module interface impls",
                             span,
-                        ));
+                        )?;
+                        if self.canonical_eq_impl_overlaps_target(
+                            &existing.target_template,
+                            &imp.target_template,
+                            span,
+                        )? {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Conflicting `impl` of trait `{}` for `{}`",
+                                    imp.trait_name, imp.target_template
+                                ),
+                                span,
+                            ));
+                        }
+                    }
+                } else {
+                    let mut imp_cost_cache = local_tmpl_cost;
+                    if let Some(bucket) = self.traits.impl_by_trait.get(&imp.trait_name) {
+                        for &idx in bucket.as_slice() {
+                            let existing = &self.traits.impl_defs[idx];
+                            if is_eq_trait && existing.has_canonical_eq_sig {
+                                super::cost::charge_unify_steps(
+                                    &mut self.limits.unify_steps,
+                                    1,
+                                    "Type inference exceeded unification complexity limit while opening module interface impls",
+                                    span,
+                                )?;
+                                continue;
+                            }
+                            let rem =
+                                super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                            let cap = rem.saturating_add(1);
+                            let imp_cost = *imp_cost_cache.get_or_insert_with(|| {
+                                super::cost::ty_cost_capped(&imp.target_template, cap)
+                            });
+                            let existing_cost =
+                                super::cost::ty_cost_capped(&existing.target_template, cap);
+                            let overlap_cost = existing_cost.saturating_add(imp_cost).max(1);
+                            super::cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                overlap_cost,
+                                "Type inference exceeded unification complexity limit while opening module interface impls",
+                                span,
+                            )?;
+                            if self.impl_targets_overlap(
+                                &existing.target_template,
+                                existing.param_count,
+                                &imp.target_template,
+                                imp.param_count,
+                            ) {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Conflicting `impl` of trait `{}` for `{}`",
+                                        imp.trait_name, imp.target_template
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
                     }
                 }
-                self.traits.impl_defs.push(imp.clone());
+                self.push_impl_def(Arc::clone(imp));
             }
         }
         Ok(())
@@ -1037,7 +1201,7 @@ impl Unifier {
             }
         }
         // For built-in `std.*` modules (such as `std.net` declaring `Tcp-Open`
-        // inside `net = mod do ... end`), expose nested effect tag names so
+        // inside `net = module do ... end`), expose nested effect tag names so
         // `can Tcp-Open` resolves identically to monolithic compilation.
         if is_root && iface.is_builtin_std {
             for (sub_name, sub_iface) in &iface.nested {
@@ -1054,6 +1218,7 @@ impl Unifier {
         exports: &ModuleExports,
         spec: &ExtractModuleSpec,
         effect_aliases: BTreeMap<String, Vec<EffectTag>>,
+        init_effects: &BTreeSet<EffectTag>,
         is_pure_init: bool,
         span: &Span,
     ) -> Result<ModuleInterface, Syntax> {
@@ -1063,6 +1228,7 @@ impl Unifier {
             exports,
             Some(&spec.grammar_schemas),
             spec.id,
+            spec.provenance_id,
             spec.canonical_name.clone(),
             spec.is_builtin_std,
             spec.deps_have_escaping_mut_factory,
@@ -1071,10 +1237,12 @@ impl Unifier {
             &mut budget,
             span,
         )?;
+        iface.compile_key = spec.compile_key;
         iface.dep_order = spec.dep_order.clone();
         iface.macros = spec.macros.clone();
         iface.shape = Arc::new(spec.shape.clone());
         iface.effect_aliases = effect_aliases;
+        iface.init_effects = init_effects.clone();
         iface.is_pure_init = is_pure_init;
         let has_escaping_mut_factory =
             exports.has_escaping_mut_factory || spec.deps_have_escaping_mut_factory;
@@ -1120,6 +1288,7 @@ impl Unifier {
             )?;
         }
         iface.refresh_elab_summary();
+        iface.refresh_interface_hash();
         Ok(iface)
     }
 
@@ -1129,6 +1298,7 @@ impl Unifier {
         exports: &ModuleExports,
         parsed_grammars: Option<&crate::compiler::interface::ModuleGrammarSchemas>,
         id: ModuleId,
+        provenance_id: ModuleId,
         canonical_name: String,
         is_builtin_std: bool,
         deps_have_escaping_mut_factory: bool,
@@ -1201,7 +1371,7 @@ impl Unifier {
         for imp in &exports.traits.impls {
             let cost = super::cost::impl_def_cost_capped(imp, (*budget).saturating_add(1));
             Self::debit_export_budget(budget, cost, span)?;
-            trait_exports.impls.push(imp.to_portable(id));
+            trait_exports.impls.push(imp.to_portable(provenance_id));
         }
         for (cname, cinfo) in &exports.traits.contracts {
             let cost = Self::ty_str_cost(cname).saturating_add(Self::ty_str_cost(&cinfo.0));
@@ -1313,6 +1483,7 @@ impl Unifier {
                 sub_exports,
                 sub_parsed_grammars,
                 id,
+                provenance_id,
                 format!("{}.{}", canonical_name, sub_name),
                 is_builtin_std,
                 deps_have_escaping_mut_factory,
@@ -1414,6 +1585,8 @@ impl Unifier {
 
         let mut iface = ModuleInterface {
             id,
+            compile_key: CompileKey(id.0),
+            interface_hash: InterfaceHash::EMPTY,
             canonical_name,
             dep_order: Vec::new(),
             macros: MacroModule::default(),
@@ -1436,6 +1609,7 @@ impl Unifier {
             nested,
             std_map_path_exports,
             elab_summary: ElabNamesSummary::default(),
+            init_effects: BTreeSet::new(),
             is_pure_init: exports.is_pure_init,
             has_module_init_mut,
             has_escaping_mut_factory,
@@ -1685,6 +1859,7 @@ impl Unifier {
                 }
                 PortableTypeDef::Record(rec) => {
                     rec.sealed = true;
+                    rec.defaults.clear();
                     rec.contract_field_name = None;
                 }
                 PortableTypeDef::Alias { .. } | PortableTypeDef::Contract { .. } => {}

@@ -16,9 +16,9 @@ effect Read-Password-Secret
 effect Is-Tty
 effect Exit
 
-std = mod do
+std = module do
     @pub { io }
-    io = mod do
+    io = module do
         @pub {
             print, println, eprint, eprintln, flush,
             read-line, read-stdin, read-stdin-bytes, read-password, read-password-secret,

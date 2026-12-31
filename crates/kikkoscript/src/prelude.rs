@@ -8,20 +8,20 @@
 
 use crate::{
     common::{
-        Closure,
         lambda::Lambda,
-        InferredType, Ty,
-        Module, Source, Spanned,
+        sha256::Sha256,
+        Closure, InferredType, Module, Source, Spanned, Ty,
     },
     compat::*,
     compiler::{
         build_module_block_with_options,
         interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface, PortableModuleShape, DEP_PARAM_PREFIX},
         separate::{
-            build_dep_inputs_with_prelude_iface, compile_module_tree_separate, compile_module_unit,
-            compile_module_unit_front, compile_unit_with_deps, external_grammars_from_deps,
-            finish_compiled_module_codegen, inspect_unit_with_deps, typecheck_unit_with_deps,
-            CompiledModuleFront, DepBindingKind, DepInput, LinkGraphBuilder,
+            build_dep_inputs_with_prelude_iface, compile_module_tree_separate,
+            compile_module_tree_separate_detailed, compile_module_unit, compile_module_unit_front,
+            compile_unit_with_deps, external_grammars_from_deps, finish_compiled_module_codegen,
+            inspect_unit_with_deps, typecheck_unit_with_deps, CompiledModuleFront, DepBindingKind,
+            DepInput, LinkGraphBuilder,
         },
         Expander, Lexer, MacroModule, Parser, Reader, Syntax,
     },
@@ -120,6 +120,11 @@ pub const STD_II_SOURCE: &str = include_str!("std-ii.kk");
 /// primitives module (`std.crypto`), lazily loaded when a script references
 /// `std.crypto`.
 pub const STD_CRYPTO_SOURCE: &str = include_str!("std-crypto.kk");
+
+/// Source code of KikkoScript's built-in pure zero-`mut` persistent O(1)
+/// amortized FIFO queue module (`std.queue`), lazily loaded when a script
+/// references `std.queue` (or `std.concurrency` / `std.supervisor`).
+pub const STD_QUEUE_SOURCE: &str = include_str!("std-queue.kk");
 
 #[cfg(feature = "std")]
 macro_rules! cached_builtin_source {
@@ -245,13 +250,18 @@ pub fn std_crypto_source() -> Arc<Source> {
     cached_builtin_source!(STD_CRYPTO_SOURCE, "<std.crypto>")
 }
 
+/// Returns a [`Source`] pointing to `<std.queue>` containing [`STD_QUEUE_SOURCE`].
+pub fn std_queue_source() -> Arc<Source> {
+    cached_builtin_source!(STD_QUEUE_SOURCE, "<std.queue>")
+}
+
 /// Returns `true` when `path` is a synthetic `<std>` / `<std.*>` source label.
 pub(crate) fn is_std_source_path(path: &str) -> bool {
     path == "<std>" || (path.starts_with("<std.") && path.ends_with('>'))
 }
 
 /// Individual built-in `std.*` modules, each compiled independently once and
-/// cached in its own slot (19 modules total instead of up to `2^19` combined
+/// cached in its own slot (20 modules total instead of up to `2^20` combined
 /// source strings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -275,10 +285,11 @@ pub(crate) enum StdMod {
     Spec = 16,
     II = 17,
     Crypto = 18,
+    Queue = 19,
 }
 
 impl StdMod {
-    pub(crate) const ALL: [StdMod; 19] = [
+    pub(crate) const ALL: [StdMod; 20] = [
         StdMod::Concurrency,
         StdMod::Json,
         StdMod::Par,
@@ -298,6 +309,7 @@ impl StdMod {
         StdMod::Spec,
         StdMod::II,
         StdMod::Crypto,
+        StdMod::Queue,
     ];
 
     pub(crate) fn raw_source(self) -> &'static str {
@@ -321,6 +333,7 @@ impl StdMod {
             StdMod::Spec => STD_SPEC_SOURCE,
             StdMod::II => STD_II_SOURCE,
             StdMod::Crypto => STD_CRYPTO_SOURCE,
+            StdMod::Queue => STD_QUEUE_SOURCE,
         }
     }
 
@@ -345,6 +358,7 @@ impl StdMod {
             StdMod::Spec => "spec",
             StdMod::II => "ii",
             StdMod::Crypto => "crypto",
+            StdMod::Queue => "queue",
         }
     }
 
@@ -369,6 +383,7 @@ impl StdMod {
             StdMod::Spec => "std.spec",
             StdMod::II => "std.ii",
             StdMod::Crypto => "std.crypto",
+            StdMod::Queue => "std.queue",
         }
     }
 
@@ -393,15 +408,19 @@ impl StdMod {
             StdMod::Spec => std_spec_source(),
             StdMod::II => std_ii_source(),
             StdMod::Crypto => std_crypto_source(),
+            StdMod::Queue => std_queue_source(),
         }
     }
 
     /// Returns the requested `std.*` modules in deterministic topological order
-    /// (`Concurrency` before `Supervisor`, `Os` before `Cli`, `Pred` before
-    /// `Spec`, `Json` before `II`).
+    /// (`Queue` before `Concurrency` before `Supervisor`, `Os` before `Cli`,
+    /// `Pred` before `Spec`, `Json` before `II`).
     pub(crate) fn from_needs(needs: StdNeeds) -> Vec<StdMod> {
         let needs = needs.with_transitive();
         let mut out = Vec::new();
+        if needs.queue {
+            out.push(StdMod::Queue);
+        }
         if needs.concurrency {
             out.push(StdMod::Concurrency);
         }
@@ -485,16 +504,21 @@ pub(crate) struct StdNeeds {
     pub spec: bool,
     pub ii: bool,
     pub crypto: bool,
+    pub queue: bool,
 }
 
 impl StdNeeds {
     /// Expands transitive dependencies between `std.*` submodules (for example,
-    /// `std.supervisor` requires `std.concurrency`, `std.cli` requires
-    /// `std.os` for `Os-Args`, `std.spec` requires `std.pred` for `Accepts`,
-    /// and `std.ii` requires `std.json` for `Json`).
+    /// `std.supervisor` requires `std.concurrency`, `std.concurrency` requires
+    /// `std.queue`, `std.cli` requires `std.os` for `Os-Args`, `std.spec`
+    /// requires `std.pred` for `Accepts`, and `std.ii` requires `std.json` for
+    /// `Json`).
     pub(crate) fn with_transitive(mut self) -> Self {
         if self.supervisor {
             self.concurrency = true;
+        }
+        if self.concurrency {
+            self.queue = true;
         }
         if self.cli {
             self.os = true;
@@ -528,6 +552,7 @@ impl StdNeeds {
             || self.spec
             || self.ii
             || self.crypto
+            || self.queue
     }
 
     pub(crate) fn difference(self, loaded: Self) -> Self {
@@ -551,6 +576,7 @@ impl StdNeeds {
             spec: self.spec && !loaded.spec,
             ii: self.ii && !loaded.ii,
             crypto: self.crypto && !loaded.crypto,
+            queue: self.queue && !loaded.queue,
         }
     }
 
@@ -575,12 +601,21 @@ impl StdNeeds {
             spec: self.spec || other.spec,
             ii: self.ii || other.ii,
             crypto: self.crypto || other.crypto,
+            queue: self.queue || other.queue,
         }
     }
 
-    pub(crate) fn singles(self) -> [(bool, Self); 19] {
+    pub(crate) fn singles(self) -> [(bool, Self); 20] {
         [
-            (self.concurrency, Self { concurrency: true, ..Self::default() }),
+            (self.queue, Self { queue: true, ..Self::default() }),
+            (
+                self.concurrency,
+                Self {
+                    queue: true,
+                    concurrency: true,
+                    ..Self::default()
+                },
+            ),
             (self.json, Self { json: true, ..Self::default() }),
             (self.par, Self { par: true, ..Self::default() }),
             (self.os, Self { os: true, ..Self::default() }),
@@ -592,6 +627,7 @@ impl StdNeeds {
             (
                 self.supervisor,
                 Self {
+                    queue: true,
                     concurrency: true,
                     supervisor: true,
                     ..Self::default()
@@ -651,6 +687,7 @@ impl StdNeeds {
             | (u32::from(self.spec) << 16)
             | (u32::from(self.ii) << 17)
             | (u32::from(self.crypto) << 18)
+            | (u32::from(self.queue) << 19)
     }
 }
 
@@ -687,6 +724,7 @@ pub(crate) fn tokens_std_needs(tokens: &Spanned<Tokens>) -> StdNeeds {
                                         "spec" => needs.spec = true,
                                         "ii" => needs.ii = true,
                                         "crypto" => needs.crypto = true,
+                                        "queue" => needs.queue = true,
                                         _ => {}
                                     }
                                 }
@@ -948,17 +986,17 @@ pub(crate) fn module_std_needs(module: &Module) -> StdNeeds {
 
 /// Splits a `std-*.kk` source into `(top_level_prefix, inner_std_mod_body)` so
 /// multiple lazily requested `std.*` submodules combine cleanly inside a single
-/// `std = mod do ... end` record with full `nested_module_schemes` support.
+/// `std = module do ... end` record with full `nested_module_schemes` support.
 fn split_std_mod_source(src: &str) -> (&str, &str) {
-    let marker = "std = mod do";
+    let marker = "std = module do";
     let start = src
         .find(marker)
-        .expect("built-in std module must declare `std = mod do ... end`");
+        .expect("built-in std module must declare `std = module do ... end`");
     let prefix = &src[..start];
     let after_open = &src[start + marker.len()..];
     let end = after_open
         .rfind("\nend")
-        .expect("built-in std module must close `std = mod do ... end`");
+        .expect("built-in std module must close `std = module do ... end`");
     (prefix, &after_open[..end])
 }
 
@@ -967,8 +1005,8 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     if mods.len() == 1 {
         return mods[0].source();
     }
-    // Emit `std.map` last so `map = mod do ... end` inside the combined
-    // `std = mod do ... end` block never shadows the prelude's list `map`
+    // Emit `std.map` last so `map = module do ... end` inside the combined
+    // `std = module do ... end` block never shadows the prelude's list `map`
     // function for sibling stdlib modules compiled in the same block.
     if let Some(idx) = mods.iter().position(|&m| m == StdMod::Map) {
         let map_mod = mods.remove(idx);
@@ -985,7 +1023,7 @@ pub(crate) fn build_combined_std_source(needs: StdNeeds) -> Arc<Source> {
     }
     let mut combined = String::with_capacity(prefixes.len() + bodies.len() + 32);
     combined.push_str(&prefixes);
-    combined.push_str("\nstd = mod do\n");
+    combined.push_str("\nstd = module do\n");
     combined.push_str(&bodies);
     combined.push_str("\nend\n");
     Source::builtin_std(&combined, "<std>")
@@ -1370,6 +1408,7 @@ impl StdModDepOwners {
         let prelude_iface = cached_prelude_interface();
         // Intra-std dependencies compiled independently (never string-concatenated).
         let extra_dep = match which {
+            StdMod::Concurrency => Some(cached_std_module(StdMod::Queue)),
             StdMod::Supervisor => Some(cached_std_module(StdMod::Concurrency)),
             StdMod::Cli => Some(cached_std_module(StdMod::Os)),
             StdMod::Spec => Some(cached_std_module(StdMod::Pred)),
@@ -1393,6 +1432,17 @@ impl StdModDepOwners {
         }];
         if let Some(ref extra) = self.extra_dep {
             match which {
+                StdMod::Concurrency => {
+                    deps.push(DepInput {
+                        param_name: format!("{}std_queue", DEP_PARAM_PREFIX),
+                        interface: &extra.interface,
+                        kind: DepBindingKind::BindNestedAs {
+                            local_name: "queue".to_string(),
+                            field_path: vec!["std".to_string(), "queue".to_string()],
+                            span_source: std_queue_source(),
+                        },
+                    });
+                }
                 StdMod::Supervisor => {
                     deps.push(DepInput {
                         param_name: format!("{}std_concurrency", DEP_PARAM_PREFIX),
@@ -1479,13 +1529,13 @@ fn build_std_module(which: StdMod) -> CompiledModule {
 
 /// Returns the individually cached [`CompiledModule`] for built-in `which`.
 ///
-/// Under `feature = "std"`, each of the 19 `std.*` modules is compiled at most
+/// Under `feature = "std"`, each of the 20 `std.*` modules is compiled at most
 /// once per process inside its own [`std::sync::OnceLock`].
 pub(crate) fn cached_std_module(which: StdMod) -> Arc<CompiledModule> {
     #[cfg(feature = "std")]
     {
         use std::sync::OnceLock;
-        static STD_CACHE: [OnceLock<Arc<CompiledModule>>; 19] = [const { OnceLock::new() }; 19];
+        static STD_CACHE: [OnceLock<Arc<CompiledModule>>; 20] = [const { OnceLock::new() }; 20];
         Arc::clone(STD_CACHE[which as usize].get_or_init(|| Arc::new(build_std_module(which))))
     }
     #[cfg(not(feature = "std"))]
@@ -1524,6 +1574,9 @@ pub(crate) fn build_std_bundle_interface(
         all_pure &= compiled.interface.is_pure_init;
         any_module_init_mut |= compiled.interface.has_module_init_mut;
         any_escaping_mut_factory |= compiled.interface.has_escaping_mut_factory;
+        bundle
+            .init_effects
+            .extend(compiled.interface.init_effects.iter().cloned());
 
         if let Some(std_iface) = compiled.interface.nested.get("std") {
             if let Some(sub_scheme) = std_iface.value_schemes.get(sub_name) {
@@ -1589,7 +1642,38 @@ pub(crate) fn build_std_bundle_interface(
     bundle.has_module_init_mut = any_module_init_mut;
     bundle.has_escaping_mut_factory = any_escaping_mut_factory;
     bundle.refresh_elab_summary();
+    bundle.refresh_interface_hash();
     bundle
+}
+
+/// Computes a deterministic SHA-256 fingerprint covering [`PRELUDE_SOURCE`]
+/// and every built-in `std.*` module source so persistent caches invalidate
+/// automatically whenever built-in stdlib sources change.
+pub fn builtin_stdlib_fingerprint() -> [u8; 32] {
+    fn compute() -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"kikkoscript-builtin-stdlib-v1\0");
+        h.update(&(PRELUDE_SOURCE.len() as u64).to_le_bytes());
+        h.update(PRELUDE_SOURCE.as_bytes());
+        for which in StdMod::ALL {
+            let name = which.canonical_name();
+            let src = which.source();
+            h.update(&(name.len() as u64).to_le_bytes());
+            h.update(name.as_bytes());
+            h.update(&(src.contents.len() as u64).to_le_bytes());
+            h.update(src.contents.as_bytes());
+        }
+        h.finalize_bytes()
+    }
+    #[cfg(feature = "std")]
+    {
+        static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        *DIGEST.get_or_init(compute)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        compute()
+    }
 }
 
 /// Compiles a single [`Source`] against pre-compiled prelude + individually
@@ -1806,6 +1890,33 @@ pub(crate) fn compile_module_with_full_options(
     )
 }
 
+/// Single-pass variant of [`compile_module_with_full_options`] that also
+/// returns `has_module_init_mut` across the root module and all linked
+/// dependencies.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_module_with_full_options_detailed(
+    module: &Module,
+    use_prelude: bool,
+    allow_user_macros: bool,
+    run_typecheck: bool,
+    global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+    cache: Option<&mut ModuleCache>,
+) -> Result<(Arc<Lambda>, Option<InferredType>, bool), Syntax> {
+    compile_module_tree_separate_detailed(
+        module,
+        use_prelude,
+        allow_user_macros,
+        run_typecheck,
+        global_names,
+        global_tys,
+        host_effect_sigs,
+        cache,
+    )
+}
+
 /// Compiles a single [`Source`] with the standard prelude in scope (both
 /// runtime bindings and hygienic macros) while preserving exact user source
 /// [`Span`](crate::common::Span)s in diagnostics.
@@ -1855,7 +1966,7 @@ pub(crate) struct InspectPipelineOutput {
 }
 
 /// Inspects a [`Source`] that matches the exact compiled-in `prelude.kk` or
-/// one of the 19 built-in `std-*.kk` files with its true internal compilation
+/// one of the 20 built-in `std-*.kk` files with its true internal compilation
 /// dependencies (so `kk doc` and `kk lsp` analyze stdlib sources accurately
 /// without duplicating `prelude` or colliding with self-imported `std.*` types).
 ///

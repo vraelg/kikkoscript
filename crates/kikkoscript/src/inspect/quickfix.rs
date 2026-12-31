@@ -550,11 +550,11 @@ fn find_enclosing_immutable_binding_start(
                 pending_do_shadow = false;
                 at_stmt_start = true;
             }
-            Token::Open(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => {
+            Token::Open(Delim::Curly | Delim::Set) => {
                 brace_depth += 1;
                 at_stmt_start = false;
             }
-            Token::Close(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => {
+            Token::Close(Delim::Curly | Delim::Set) => {
                 brace_depth = brace_depth.saturating_sub(1);
                 if brace_depth == 0 && bracket_depth == 0 {
                     if let Some(frame) = scopes.last_mut() {
@@ -565,7 +565,7 @@ fn find_enclosing_immutable_binding_start(
                 }
                 at_stmt_start = false;
             }
-            Token::Open(Delim::Paren) => {
+            Token::Open(Delim::Paren | Delim::FnParen) => {
                 paren_depth += 1;
                 scopes.push(ScopeFrame {
                     kind: ScopeKind::Paren,
@@ -732,7 +732,7 @@ fn arrow_header_binds_var(
                 depth += 1;
                 start -= 1;
             }
-            Token::Open(Delim::Paren | Delim::Curly | Delim::Square) => {
+            Token::Open(Delim::Paren | Delim::FnParen | Delim::Curly | Delim::Square) => {
                 if depth == 0 {
                     break;
                 }
@@ -771,7 +771,7 @@ fn fn_eq_header_binds_var(
                 depth += 1;
                 stmt_start -= 1;
             }
-            Token::Open(Delim::Paren | Delim::Curly | Delim::Square) => {
+            Token::Open(Delim::Paren | Delim::FnParen | Delim::Curly | Delim::Square) => {
                 if depth == 0 {
                     break;
                 }
@@ -822,7 +822,9 @@ fn fn_eq_header_binds_var(
             | "defer"
             | "for"
             | "while"
+            | "module"
             | "mod"
+            | "rem"
             | "quote"
     ) {
         return false;
@@ -918,7 +920,7 @@ fn find_outer_can_unit_span_on_line(text: &str, anchor_byte: usize) -> Option<(u
     let mut i = 0usize;
     while i < toks.len() {
         match &toks[i].item {
-            Token::Open(Delim::Paren) => paren_depth += 1,
+            Token::Open(Delim::Paren | Delim::FnParen) => paren_depth += 1,
             Token::Close(Delim::Paren) => paren_depth = paren_depth.saturating_sub(1),
             Token::Iden(kw) if kw == "can" && paren_depth == 0 => {
                 if let Some(t1) = toks.get(i + 1) {

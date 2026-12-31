@@ -26,7 +26,7 @@ use crate::{
 
 type ModulePubExports = (Vec<(String, UniqueSymbol)>, Vec<(String, String)>);
 
-/// Compile-time export layout of a statically known `mod do ... end` or file
+/// Compile-time export layout of a statically known `module do ... end` or file
 /// module binding, enabling wildcard imports (`use math.{..}`), type-only
 /// imports (`use db.{ User }`), and re-exported submodules with 100% static
 /// lexical scoping.
@@ -321,7 +321,7 @@ pub struct Hoister {
     /// representation of symbol.
     symbol_table: SymbolTable,
     /// Reverse lookup from `SharedSymbol` index to its original source name (used
-    /// for exporting named bindings from `mod do ... end` scopes and diagnostics).
+    /// for exporting named bindings from `module do ... end` scopes and diagnostics).
     shared_names: Vec<Option<String>>,
     /// Spillover reverse lookup for sparse or sentinel `SharedSymbol` IDs outside
     /// the dense `shared_names` table; empty on all dense-interned compiles.
@@ -379,6 +379,14 @@ pub struct Hoister {
     preallocated_contract_sym: Option<(UniqueSymbol, u64)>,
     /// Current expression-tree recursion depth in `Hoister::walk`.
     hoist_depth: usize,
+    /// `true` while hoisting a Variant A `record` field default expression in
+    /// complete lexical isolation from enclosing scopes.
+    in_record_default: bool,
+    /// Enclosing scopes saved read-only while `in_record_default` is active so
+    /// shadowed builtins or in-scope `effect` labels never bypass constant validation.
+    saved_default_outer_scopes: Vec<Scope>,
+    /// Enclosing scope name indices saved in lockstep with `saved_default_outer_scopes`.
+    saved_default_outer_indices: Vec<ScopeNameIndex>,
 }
 
 const MAX_HOIST_DEPTH: usize = 128;
@@ -436,6 +444,9 @@ impl Hoister {
             portable_to_origin_id: HashMap::new(),
             preallocated_contract_sym: None,
             hoist_depth: 0,
+            in_record_default: false,
+            saved_default_outer_scopes: Vec::new(),
+            saved_default_outer_indices: Vec::new(),
         }
     }
 
@@ -881,8 +892,61 @@ impl Hoister {
         res
     }
 
+    fn is_bound_in_saved_outer_scopes(&self, shared: SharedSymbol) -> bool {
+        for (scope, idx) in self
+            .saved_default_outer_scopes
+            .iter()
+            .zip(self.saved_default_outer_indices.iter())
+            .rev()
+        {
+            if idx.lookup_local(scope, shared).is_some()
+                || idx.lookup_nonlocal_excluding(shared, None).is_some()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline(never)]
+    fn hoist_record_default_expr(&mut self, expr: Spanned<CST>) -> Result<Spanned<SST>, Syntax> {
+        let prev_in = self.in_record_default;
+        let saved_scopes = core::mem::replace(&mut self.scopes, vec![Scope::new()]);
+        let saved_indices =
+            core::mem::replace(&mut self.scope_indices, vec![ScopeNameIndex::default()]);
+        let saved_unresolved = core::mem::take(&mut self.unresolved_hoists);
+        let saved_pub_stack = core::mem::take(&mut self.module_pub_stack);
+        let saved_arms = core::mem::take(&mut self.arm_id_stack);
+        let prev_outer_scopes =
+            core::mem::replace(&mut self.saved_default_outer_scopes, saved_scopes);
+        let prev_outer_indices =
+            core::mem::replace(&mut self.saved_default_outer_indices, saved_indices);
+        self.in_record_default = true;
+
+        let res = self.walk(expr);
+
+        self.in_record_default = prev_in;
+        self.scopes = core::mem::replace(&mut self.saved_default_outer_scopes, prev_outer_scopes);
+        self.scope_indices =
+            core::mem::replace(&mut self.saved_default_outer_indices, prev_outer_indices);
+        self.unresolved_hoists = saved_unresolved;
+        self.module_pub_stack = saved_pub_stack;
+        self.arm_id_stack = saved_arms;
+        res
+    }
+
     #[inline(never)]
     fn hoist_label(&mut self, sym: SharedSymbol, name: String) -> SST {
+        if self.in_record_default {
+            if let Some(unique) = self.try_resolve(sym) {
+                return SST::Base(Base::Symbol(unique));
+            }
+            if self.is_bound_in_saved_outer_scopes(sym) {
+                let unique = self.symbol_table.push(sym);
+                return SST::Base(Base::Symbol(unique));
+            }
+            return SST::Base(Base::Label(UniqueSymbol(0), name));
+        }
         if !self.unresolved_hoists.is_empty() {
             if let Some(unresolved_u) = self.unresolved_hoists.get(&sym).map(|e| e.spanned.item) {
                 if let Some(bound) = self.try_resolve_excluding(sym, Some(unresolved_u)) {
@@ -948,6 +1012,9 @@ impl Hoister {
             )),
             Base::Record(fields) => self.hoist_record(fields),
             Base::NominalRecord(name, fields) => self.hoist_nominal_record(name, fields),
+            Base::NominalRecordDefaults(name, fields) => {
+                self.hoist_nominal_record_defaults(name, fields)
+            }
             Base::RecordUpdate(base, fields) => self.hoist_record_update(*base, fields),
             Base::NominalRecordUpdate(name, base, fields) => {
                 self.hoist_nominal_record_update(name, *base, fields)
@@ -994,6 +1061,19 @@ impl Hoister {
             sst_fields.push((k, self.walk(val)?));
         }
         Ok(SST::Base(Base::NominalRecord(name, sst_fields)))
+    }
+
+    #[inline(never)]
+    fn hoist_nominal_record_defaults(
+        &mut self,
+        name: String,
+        fields: Vec<(String, Spanned<CST>)>,
+    ) -> Result<SST, Syntax> {
+        let mut sst_fields = Vec::with_capacity(fields.len());
+        for (k, val) in fields {
+            sst_fields.push((k, self.walk(val)?));
+        }
+        Ok(SST::Base(Base::NominalRecordDefaults(name, sst_fields)))
     }
 
     #[inline(never)]
@@ -1117,7 +1197,7 @@ impl Hoister {
     ) -> Result<SST, Syntax> {
         let pre_contract = self.preallocated_contract_sym.take();
         // Remove any pre-allocated `check_sym` from `upcoming_contracts` BEFORE
-        // walking the contract's own `where` predicate so an inline `mod do ... end`
+        // walking the contract's own `where` predicate so an inline `module do ... end`
         // inside that predicate cannot capture and eagerly read this contract's own
         // uninitialized `check_sym`.
         if let Some((pre_unique, _)) = pre_contract {
@@ -1160,7 +1240,16 @@ impl Hoister {
                     check_field_name,
                 }
             }
-            TypeDeclBody::Record { fields, contract } => {
+            TypeDeclBody::Record {
+                fields,
+                defaults,
+                contract,
+            } => {
+                let mut sst_defaults = Vec::with_capacity(defaults.len());
+                for (fname, def_cst) in defaults {
+                    let def_sst = self.hoist_record_default_expr(def_cst)?;
+                    sst_defaults.push((fname, def_sst));
+                }
                 let contract = match contract {
                     Some(c) => {
                         self.enter_arm();
@@ -1186,7 +1275,11 @@ impl Hoister {
                     }
                     None => None,
                 };
-                TypeDeclBody::Record { fields, contract }
+                TypeDeclBody::Record {
+                    fields,
+                    defaults: sst_defaults,
+                    contract,
+                }
             }
         };
         if self.at_module_top_level() {
@@ -1903,7 +1996,7 @@ impl Hoister {
     }
 
     /// Computes the compile-time [`ModuleShape`] of a hoisted expression when
-    /// it refers to a statically known `mod do ... end` or file module
+    /// it refers to a statically known `module do ... end` or file module
     /// (directly, via an alias, or via nested field projections such as
     /// `outer.inner`).
     fn shape_of_sst(&self, sst: &SST) -> Option<Arc<ModuleShape>> {
@@ -2478,13 +2571,13 @@ impl Hoister {
         Ok((exports, type_exports))
     }
 
-    /// Hoists a `mod do ... end` block or file module into an isolated [`ScopedModule`].
+    /// Hoists a `module do ... end` block or file module into an isolated [`ScopedModule`].
     ///
-    /// Both file modules and inline `mod do ... end` blocks are private by
+    /// Both file modules and inline `module do ... end` blocks are private by
     /// default and export ONLY the bindings, types, effects, traits, and
     /// submodules explicitly listed via `@pub { ... }` or `@pub use ...`.
-    /// Inline `mod do ... end` blocks retain eager outer-lexical capture for
-    /// value-level functors (`spec -> mod do @pub { ... } ... end`), while file
+    /// Inline `module do ... end` blocks retain eager outer-lexical capture for
+    /// value-level functors (`spec -> module do @pub { ... } ... end`), while file
     /// modules forbid outer lexical capture.
     #[inline(never)]
     fn module(
@@ -2515,7 +2608,7 @@ impl Hoister {
             None
         };
         let walk_res = self.walk(body);
-        // For nested inline `mod do ... end` blocks, forward deduplicated
+        // For nested inline `module do ... end` blocks, forward deduplicated
         // hidden `__contract_*` runtime checkers from enclosing modules in the
         // same compilation unit so aliases, ADTs, or derived contracts inside
         // this submodule remain live even if the enclosing module is private
@@ -3035,6 +3128,22 @@ impl Hoister {
     /// Replaces a symbol name with a unique identifier or built-in primitive in
     /// a single resolution pass.
     fn symbol(&mut self, name: SharedSymbol, span: Span) -> SST {
+        if self.in_record_default {
+            if let Some(unique_symbol) = self.try_resolve(name) {
+                return SST::Base(Base::Symbol(unique_symbol));
+            }
+            if !self.is_bound_in_saved_outer_scopes(name) {
+                if let Some(builtin) = self.shared_name(name).and_then(Builtin::from_name) {
+                    if builtin.visibility() == crate::common::BuiltinVisibility::Public
+                        || span.source().is_builtin_std()
+                    {
+                        return SST::Base(Base::Builtin(builtin));
+                    }
+                }
+            }
+            let unique_symbol = self.symbol_table.push(name);
+            return SST::Base(Base::Symbol(unique_symbol));
+        }
         if !self.unresolved_hoists.is_empty() {
             if let Some(unresolved_u) = self.unresolved_hoists.get(&name).map(|e| e.spanned.item) {
                 if let Some(bound) = self.try_resolve_excluding(name, Some(unresolved_u)) {

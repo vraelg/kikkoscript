@@ -283,19 +283,19 @@ fn filter_public_symbols_budgeted(
 
 fn format_module_summary(sym: &DocumentSymbolInfo) -> String {
     if sym.children.is_empty() {
-        "mod do ... end".to_string()
+        "module do ... end".to_string()
     } else if sym.children.len() <= 4 {
         let names: Vec<&str> = sym.children.iter().map(|c| c.name.as_str()).collect();
-        format!("mod {{ {} }}", names.join(", "))
+        format!("module {{ {} }}", names.join(", "))
     } else {
-        format!("mod ({} public exports)", sym.children.len())
+        format!("module ({} public exports)", sym.children.len())
     }
 }
 
 /// Extracts module-level and public symbol-level documentation plus inferred
 /// and annotated type/effect signatures from a KikkoScript [`Source`].
 ///
-/// When a file or nested `mod do ... end` declares `@pub`, private helpers are
+/// When a file or nested `module do ... end` declares `@pub`, private helpers are
 /// omitted from the extracted API documentation.
 pub fn extract_module_doc(source: Arc<Source>) -> ModuleDoc {
     let path = source_path_string(&source);
@@ -708,7 +708,7 @@ fn format_symbol_code_block(sym: &DocumentSymbolInfo, display_name: &str) -> Str
             Some(sig) => format!("effect {}\n{} :: {}", display_name, display_name, sig),
             None => format!("effect {}", display_name),
         },
-        DocumentSymbolKind::Module => format!("{} = mod do ... end", display_name),
+        DocumentSymbolKind::Module => format!("{} = module do ... end", display_name),
         DocumentSymbolKind::Function | DocumentSymbolKind::Variable => match &sym.detail {
             Some(sig) => format!("{} :: {}", display_name, sig),
             None => display_name.to_string(),
@@ -757,7 +757,7 @@ fn is_docgen_reserved_keyword(ident: &str) -> bool {
     matches!(
         ident,
         "use"
-            | "mod"
+            | "module"
             | "do"
             | "end"
             | "if"
@@ -776,6 +776,8 @@ fn is_docgen_reserved_keyword(ident: &str) -> bool {
             | "mut"
             | "and"
             | "or"
+            | "mod"
+            | "rem"
             | "not"
             | "is"
             | "as"
@@ -1240,7 +1242,7 @@ fn scan_expr_seq(
             TokenTree::Block(lines) => {
                 scan_block_lines(lines, scopes, None, referenced_mods, depth + 1);
             }
-            TokenTree::Form(inner) => {
+            TokenTree::Form(inner) | TokenTree::FnForm(inner) => {
                 for part in inner.split(|t| tt_is_op(t, ",")) {
                     scan_expr_seq(part, scopes, referenced_mods, depth + 1, in_type_expr);
                 }
@@ -1258,7 +1260,7 @@ fn scan_expr_seq(
                     }
                 }
             }
-            TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+            TokenTree::Brace(lines) => {
                 for line in lines {
                     for entry in line.item.split(|t| tt_is_op(t, ",")) {
                         if entry.is_empty() {
@@ -1536,7 +1538,7 @@ use alpha.beta.{ item as renamed }
 
 record Cfg = { host :: String, port :: Int }
 
-local-mod = mod do
+local-mod = module do
     @pub { run }
     run = x -> x + 1
 end

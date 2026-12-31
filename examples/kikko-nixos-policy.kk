@@ -1,7 +1,7 @@
 ;;;; Kikko NixOS Fleet Policy & Firewall Evaluator
 ;;;;
 ;;;; Demonstrates an end-to-end declarative infrastructure workflow:
-;;;; - `std.ii`: inert `.ii` manifest parsing with `#:kikko{...}` namespaced maps,
+;;;; - `std.ii`: inert `.ii` manifest parsing with namespaced `:kikko/...` keyword maps,
 ;;;;   `#_` discards, `'''...'''` Nix heredocs, `#inst` timestamps, exact `Rat`
 ;;;;   quotas, and custom `#mib` / `#cores` tags resolved via `parse-with-strict`.
 ;;;; - Raku S05 `grammar`: `~` goal-matching (`'[' ~ ']'`, `'{' ~ '}'`) for
@@ -363,42 +363,42 @@ end
 
 sample-manifest = ''''
     ; Kikko NixOS production fleet policy in inert `.ii` format
-    #:kikko{
-        :fleet "tokyo-core"
-        :updated #inst "2026-12-18T12:00:00Z"
+    {
+        :kikko/fleet "tokyo-core"
+        :kikko/updated #inst "2026-12-18T12:00:00Z"
         #_ :debug-override #_ true
-        :hosts [
-            #:kikko{
-                :name "edge-gw-01"
-                :tier :tier/edge
-                :enabled true
-                :cpu #cores 1.5
-                :mem #mib 2048
-                :rules [
+        :kikko/hosts [
+            {
+                :kikko/name "edge-gw-01"
+                :kikko/tier :tier/edge
+                :kikko/enabled true
+                :kikko/cpu #cores 1.5
+                :kikko/mem #mib 2048
+                :kikko/rules [
                     "allow tcp [443, 8443] { unit = edge-proxy }"
                     "allow udp [51820] { unit = wireguard-wg0 }"
                 ]
-                :nix-extra '''
+                :kikko/nix-extra '''
                     services.nginx.enable = true;
                 '''
             }
-            #:kikko{
-                :name "api-node-01"
-                :tier :tier/prod
-                :enabled true
-                :cpu #cores 2.25
-                :mem #mib 4096
-                :rules [
+            {
+                :kikko/name "api-node-01"
+                :kikko/tier :tier/prod
+                :kikko/enabled true
+                :kikko/cpu #cores 2.25
+                :kikko/mem #mib 4096
+                :kikko/rules [
                     "allow tcp [8080, 9090] { unit = api-server }"
                 ]
             }
-            #:kikko{
-                :name "canary-01"
-                :tier :tier/staging
-                :enabled false
-                :cpu #cores 0.5
-                :mem #mib 1024
-                :rules [
+            {
+                :kikko/name "canary-01"
+                :kikko/tier :tier/staging
+                :kikko/enabled false
+                :kikko/cpu #cores 0.5
+                :kikko/mem #mib 1024
+                :kikko/rules [
                     "deny tcp [23] { unit = legacy-telnet }"
                 ]
             }
@@ -406,7 +406,7 @@ sample-manifest = ''''
     }
     ''''
 
-mod do
+module do
     @pub { evaluate, parse-rule, manifest }
     evaluate = (manifest-ii :: String, flags :: List[String]) -> evaluate-fleet-manifest manifest-ii flags
     parse-rule = text -> parse-firewall-rule text

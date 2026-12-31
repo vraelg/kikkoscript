@@ -7,9 +7,8 @@
 
 use crate::{
     common::{
-        Span, Spanned,
-        EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, Scheme, TraitBound, Ty,
-        TyVarId, VarKind,
+        EffectRow, EffectTag, EqSigFilter, FieldRow, RecordConstraint, RowVarId, Scheme, Span,
+        Spanned, TraitBound, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
@@ -22,10 +21,14 @@ use crate::{
     },
 };
 
-use super::{hybrid::RepWalkCtx, Unifier};
+use super::{
+    hybrid::{RepWalkCtx, Variance},
+    Unifier,
+};
 
 const MAX_IMPL_SEARCH_DEPTH: usize = 16;
 const TRAIT_REP_WALK_BUDGET: usize = 4_096;
+const FORBIDDEN_IMPL_WALK_BUDGET: usize = 16_384;
 const MAX_SINK_SEARCH_STEPS: usize = 4_096;
 
 struct ReduceCtx<'a> {
@@ -35,6 +38,36 @@ struct ReduceCtx<'a> {
     allow_existing_abstract: bool,
     abstracted: &'a mut Vec<(TraitBound, UniqueSymbol)>,
     used_abstracted: bool,
+}
+
+/// Maximum number of structural `Eq` dictionary nodes (`TupleEq` / `RecordEq` /
+/// non-canonical `ImplApp` entries) allowed in a single synthesized `Eq` tree
+/// before failing closed and recommending an explicit `impl Eq`.
+const MAX_EQ_DICT_NODES: usize = 1024;
+
+/// Per-query state threaded through structural `Eq` solving to track recursive
+/// visit stacks, per-entry cycle back-edges, cumulative `DictExpr` size, and
+/// the symmetric [`EqSigFilter`] discriminating canonical vs non-canonical `Eq`.
+#[derive(Default)]
+struct EqSolveCtx {
+    visiting: HashSet<String>,
+    cycle_targets: HashSet<String>,
+    dict_nodes: usize,
+    dict_limit_exceeded: bool,
+    eq_sig_filter: EqSigFilter,
+}
+
+impl EqSolveCtx {
+    #[inline]
+    fn charge_dict_nodes(&mut self, n: usize) -> bool {
+        self.dict_nodes = self.dict_nodes.saturating_add(n);
+        if self.dict_nodes > MAX_EQ_DICT_NODES {
+            self.dict_limit_exceeded = true;
+            false
+        } else {
+            true
+        }
+    }
 }
 
 /// Escape-sink propagation level returned by [`Unifier::solve_constraint`] and
@@ -114,6 +147,18 @@ pub enum DictExpr {
     /// Deferred constraint ID resolved in `TraitPlan::resolved_constraints` once
     /// its enclosing generalization scope finishes solving.
     Deferred(usize),
+    /// Canonical built-in structural `Eq` dispatch matching `Opcode::Equal`.
+    /// At `==` / `!=` sites, lowers directly to `Opcode::Equal` / `Opcode::NotEqual`
+    /// with zero dictionary overhead; when passed as a first-class dictionary,
+    /// synthesizes `{ eq = a b -> a == b }`.
+    CanonicalEq,
+    /// Element-wise structural `Eq` dispatch for a tuple `(T0, ..., Tn)` when at
+    /// least one element uses a custom or polymorphic `Eq` dictionary.
+    TupleEq(Vec<DictExpr>),
+    /// Field-wise structural `Eq` dispatch for a non-opaque nominal or closed
+    /// structural record when at least one field uses a custom or polymorphic
+    /// `Eq` dictionary.
+    RecordEq(Vec<(String, DictExpr)>),
 }
 
 /// Elaboration metadata for a single `impl` declaration.
@@ -265,6 +310,9 @@ pub struct TraitPlan {
     /// Maps `span.key()` of a `lhs ~~ rhs` smartmatch expression dispatched through
     /// the static `Accepts` trait to its resolved dictionary expression.
     pub smartmatch_sites: HashMap<crate::common::SpanKey, DictExpr>,
+    /// Maps `span.key()` of a `lhs == rhs` or `lhs != rhs` expression gated on
+    /// `trait Eq` to its resolved equality dispatch recipe.
+    pub eq_sites: HashMap<crate::common::SpanKey, DictExpr>,
     /// Statically verified alphabetical slot indices (`RecordData::Small`
     /// index) for closed/nominal record field accesses (`Base::Field`) and
     /// `Pattern::Record` subpatterns, used by `Compiler` to emit guarded
@@ -274,6 +322,13 @@ pub struct TraitPlan {
     /// patterns targeting an ADT variant declared with an inline record payload
     /// (e.g. `Parse-Node { alias, rule }`, `Circle { radius = 5.0 }`).
     pub struct_variant_ctors: HashSet<crate::common::SpanKey>,
+    /// Maps `span.key()` of a `Base::NominalRecordDefaults` construction site
+    /// to the omitted `(field_name, Arc<PortableConst>)` default values to splice
+    /// after user-written fields during elaboration.
+    pub record_default_sites: HashMap<
+        crate::common::SpanKey,
+        Vec<(String, Arc<crate::compiler::interface::PortableConst>)>,
+    >,
     /// `true` when the module contains at least one `Pattern::Record` so
     /// `elaborate_traits` runs lazy field-projection lowering.
     pub has_record_patterns: bool,
@@ -297,7 +352,12 @@ impl TraitPlan {
             && self.contract_return_sites.is_empty()
             && self.contract_param_checks.is_empty()
             && self.smartmatch_sites.is_empty()
+            && self
+                .eq_sites
+                .values()
+                .all(|d| matches!(self.resolve_dict(d), DictExpr::CanonicalEq))
             && self.struct_variant_ctors.is_empty()
+            && self.record_default_sites.is_empty()
             && !self.has_record_patterns
     }
 
@@ -317,6 +377,29 @@ impl TraitPlan {
                     access.clone(),
                     args.iter().map(|a| go(plan, a, depth + 1)).collect(),
                 ),
+                DictExpr::TupleEq(elems) => {
+                    let resolved: Vec<DictExpr> =
+                        elems.iter().map(|e| go(plan, e, depth + 1)).collect();
+                    if resolved.iter().all(|d| matches!(d, DictExpr::CanonicalEq)) {
+                        DictExpr::CanonicalEq
+                    } else {
+                        DictExpr::TupleEq(resolved)
+                    }
+                }
+                DictExpr::RecordEq(fields) => {
+                    let resolved: Vec<(String, DictExpr)> = fields
+                        .iter()
+                        .map(|(k, v)| (k.clone(), go(plan, v, depth + 1)))
+                        .collect();
+                    if resolved
+                        .iter()
+                        .all(|(_, d)| matches!(d, DictExpr::CanonicalEq))
+                    {
+                        DictExpr::CanonicalEq
+                    } else {
+                        DictExpr::RecordEq(resolved)
+                    }
+                }
                 other => other.clone(),
             }
         }
@@ -396,8 +479,8 @@ pub(super) struct ImplDef {
     pub effect_param_count: usize,
     /// Optional index (`0..effect_param_count`) of the open effect tail on this `impl`.
     pub effect_tail_var: Option<usize>,
-    /// Required sub-constraints `(required_trait_name, ty_param_indices, effect_spec)`.
-    pub constraints: Vec<(String, Vec<usize>, ConstraintEffect)>,
+    /// Required sub-constraints `(required_trait_name, ty_param_indices, effect_spec, eq_sig_filter)`.
+    pub constraints: Vec<(String, Vec<usize>, ConstraintEffect, EqSigFilter)>,
     /// Runtime lexical dictionary access path.
     pub access: DictAccess,
     /// Stable export field name (`__impl_<Trait>_<n>`) for module re-exporting.
@@ -409,6 +492,13 @@ pub(super) struct ImplDef {
     /// parameter into a dynamically-dispatched escape sink (`raise`, `warn`,
     /// `k.restart`, `k.try-restart`, or a sink helper/trait).
     pub has_escape_sink: bool,
+    /// `true` when this `impl` is a canonical built-in `Eq` implementation from
+    /// authenticated prelude/stdlib whose runtime semantics match `Opcode::Equal`
+    /// whenever all sub-dictionaries are also canonical.
+    pub is_canonical_eq: bool,
+    /// `true` when this `impl` was defined against a canonical `trait Eq`
+    /// (`trait Eq[a] = do eq :: a -> a -> Bool end` with pure arrows).
+    pub has_canonical_eq_sig: bool,
 }
 
 /// Local given dictionary available inside a constrained `impl` or explicitly
@@ -419,6 +509,13 @@ pub(super) struct GivenDict {
     pub target_ty: Ty,
     pub effect: Option<EffectRow>,
     pub expr: DictExpr,
+    /// Monotonic constraint ID watermark when this local given dictionary
+    /// entered scope, used to prevent outer deferred constraints from observing
+    /// inner constrained-function or `impl` givens.
+    pub constraint_start_id: usize,
+    /// `true` when this local given dictionary was bound against a canonical
+    /// `trait Eq` signature (`eq :: a -> a -> Bool` with pure arrows).
+    pub has_canonical_eq_sig: bool,
 }
 
 /// Active self-impl context allowing direct zero-allocation recursive calls to
@@ -429,12 +526,23 @@ pub(super) struct ActiveSelfImpl {
     pub skolem_target: Ty,
     pub effect: Option<EffectRow>,
     pub method_syms: HashMap<String, UniqueSymbol>,
+    /// Monotonic constraint ID watermark when this active `impl` entered scope,
+    /// used to prevent outer deferred smartmatches from resolving against
+    /// inner `DictExpr::SelfImplMethod` shortcuts.
+    pub constraint_start_id: usize,
+    /// `true` when this active self-`impl` was defined against a canonical
+    /// `trait Eq` signature (`eq :: a -> a -> Bool` with pure arrows).
+    pub has_canonical_eq_sig: bool,
 }
 
 /// Unsolved trait constraint recorded during expression inference.
 #[derive(Debug, Clone)]
 pub(super) struct WantedConstraint {
     pub id: usize,
+    /// Lexical creation watermark (`id` for directly emitted constraints, or the
+    /// originating [`DeferredSmartMatch::id`] when materialized from a deferred
+    /// smartmatch), used for lexical scope isolation.
+    pub origin_id: usize,
     pub trait_name: String,
     pub ty: Ty,
     pub effect: Option<EffectRow>,
@@ -443,6 +551,10 @@ pub(super) struct WantedConstraint {
     /// Instantiated method/call-site type so escape-sink propagation also
     /// covers extra method-level type/effect parameters.
     pub method_ty: Option<Ty>,
+    /// Symmetric filter discriminating canonical `trait Eq` (`==` / `!=` / `~~`,
+    /// canonical `TraitBound`, canonical `where Eq[a]`) from shadowed/aliased
+    /// non-canonical `trait Eq` constraints.
+    pub eq_sig_filter: EqSigFilter,
 }
 
 /// Deferred `lhs ~~ rhs` smartmatch constraint recorded when `rhs` is an
@@ -477,7 +589,7 @@ pub(super) struct DeferredTupleIndex {
     pub span: Span,
 }
 
-/// Trait, impl, type, and boundary-contract exports collected when inferring a `mod do ... end` or file module.
+/// Trait, impl, type, and boundary-contract exports collected when inferring a `module do ... end` or file module.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ModuleTraitExports {
     /// Publicly exported traits importable by name via `use mod.{ T }`.
@@ -488,7 +600,7 @@ pub(super) struct ModuleTraitExports {
     pub backing_traits: HashMap<String, TraitDef>,
     /// Maps exported method name (`"describe"`) -> `(trait_name, method_name)`.
     pub method_to_trait: HashMap<String, (String, String)>,
-    pub impls: Vec<ImplDef>,
+    pub impls: Vec<Arc<ImplDef>>,
     /// Maps exported contract type name -> `(check_field_name, ContractKind)`.
     pub contracts: HashMap<String, (String, ContractKind)>,
     /// Maps exported nominal type / record / opaque / contract name ->
@@ -592,6 +704,28 @@ impl Unifier {
         }
     }
 
+    pub(super) fn record_eq_site(&mut self, key: crate::common::SpanKey, dict: DictExpr) {
+        let prev = self.traits.trait_plan.eq_sites.insert(key, dict);
+        if self.arena.trail_depth > 0 {
+            self.traits.eq_sites_trail.push((key, prev));
+        }
+    }
+
+    pub(super) fn record_record_default_site(
+        &mut self,
+        key: crate::common::SpanKey,
+        defaults: Vec<(String, Arc<crate::compiler::interface::PortableConst>)>,
+    ) {
+        let prev = self
+            .traits
+            .trait_plan
+            .record_default_sites
+            .insert(key, defaults);
+        if self.arena.trail_depth > 0 {
+            self.traits.record_default_sites_trail.push((key, prev));
+        }
+    }
+
     /// Computes a canonical dispatch signature for `key` in `smartmatch_sites`:
     /// `None` when handled dynamically by `Opcode::SmartMatch` (`==`, `Regex`,
     /// `Set`, `Map`, or function predicate), or `Some(resolved_accepts_target)`
@@ -633,26 +767,70 @@ impl Unifier {
                     }
                     for frame in u.traits.wanted_stack.iter().rev() {
                         if let Some(wc) = frame.iter().find(|w| w.id == *cid) {
-                            let resolved_ty = u.resolve_ty(&wc.ty);
-                            return match &wc.effect {
+                            const MAX_DEFERRED_KEY_RESOLVE_NODES: usize = 256;
+                            const MAX_DEFERRED_KEY_BYTES: usize = 256;
+                            let truncate_utf8 = |s: &mut String, max_bytes: usize| -> bool {
+                                if s.len() > max_bytes {
+                                    let mut end = max_bytes;
+                                    while end > 0 && !s.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    s.truncate(end);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            let mut ty_budget = MAX_DEFERRED_KEY_RESOLVE_NODES;
+                            let resolved_ty = u.resolve_ty_bounded(&wc.ty, &mut ty_budget);
+                            let mut truncated = ty_budget == 0;
+                            let (mut key, mut desc) = match &wc.effect {
                                 Some(e) => {
-                                    let resolved_eff = u.resolve_effect_row(e);
+                                    let mut eff_budget = MAX_DEFERRED_KEY_RESOLVE_NODES;
+                                    let resolved_eff =
+                                        u.resolve_effect_row_bounded(e, &mut eff_budget);
+                                    if eff_budget == 0 {
+                                        truncated = true;
+                                    }
                                     (
                                         format!(
-                                            "{}<{:?} / {:?}>",
-                                            wc.trait_name, resolved_ty, resolved_eff
+                                            "{}<{:?} / {:?} / {:?}>",
+                                            wc.trait_name,
+                                            resolved_ty,
+                                            resolved_eff,
+                                            wc.eq_sig_filter
                                         ),
                                         format!(
-                                            "{}<{} can {:?}>",
-                                            wc.trait_name, resolved_ty, resolved_eff
+                                            "{}<{} can {:?} / {:?}>",
+                                            wc.trait_name,
+                                            resolved_ty,
+                                            resolved_eff,
+                                            wc.eq_sig_filter
                                         ),
                                     )
                                 }
                                 None => (
-                                    format!("{}<{:?}>", wc.trait_name, resolved_ty),
-                                    format!("{}<{}>", wc.trait_name, resolved_ty),
+                                    format!(
+                                        "{}<{:?} / {:?}>",
+                                        wc.trait_name, resolved_ty, wc.eq_sig_filter
+                                    ),
+                                    format!(
+                                        "{}<{} / {:?}>",
+                                        wc.trait_name, resolved_ty, wc.eq_sig_filter
+                                    ),
                                 ),
                             };
+                            if truncate_utf8(&mut key, MAX_DEFERRED_KEY_BYTES) {
+                                truncated = true;
+                            }
+                            if truncate_utf8(&mut desc, MAX_DEFERRED_KEY_BYTES) {
+                                desc.push_str("...");
+                            }
+                            if truncated {
+                                use core::fmt::Write;
+                                let _ = write!(&mut key, "#trunc:{}", cid);
+                            }
+                            return (key, desc);
                         }
                     }
                     let s = format!("Deferred({})", cid);
@@ -701,6 +879,59 @@ impl Unifier {
                     );
                     (k, d)
                 }
+                DictExpr::CanonicalEq => (
+                    "CanonicalEq".to_string(),
+                    "canonical structural `==`".to_string(),
+                ),
+                DictExpr::TupleEq(elems) => {
+                    let parts: Vec<(String, String)> = elems
+                        .iter()
+                        .map(|e| go(u, e, param_canon, depth + 1))
+                        .collect();
+                    let k = format!(
+                        "TupleEq([{}])",
+                        parts
+                            .iter()
+                            .map(|(k, _)| k.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    let d = format!(
+                        "tuple equality [{}]",
+                        parts
+                            .iter()
+                            .map(|(_, d)| d.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    (k, d)
+                }
+                DictExpr::RecordEq(fields) => {
+                    let parts: Vec<(String, String, String)> = fields
+                        .iter()
+                        .map(|(fname, fdict)| {
+                            let (k, d) = go(u, fdict, param_canon, depth + 1);
+                            (fname.clone(), k, d)
+                        })
+                        .collect();
+                    let k = format!(
+                        "RecordEq([{}])",
+                        parts
+                            .iter()
+                            .map(|(f, k, _)| format!("{}:{}", f, k))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    let d = format!(
+                        "record equality {{{}}}",
+                        parts
+                            .iter()
+                            .map(|(f, _, d)| format!("{}: {}", f, d))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    (k, d)
+                }
             }
         }
         go(self, dict, param_canon, 0)
@@ -729,6 +960,16 @@ impl Unifier {
                     self.remap_dict_expr_params(a, remap, depth + 1);
                 }
             }
+            DictExpr::TupleEq(elems) => {
+                for e in elems {
+                    self.remap_dict_expr_params(e, remap, depth + 1);
+                }
+            }
+            DictExpr::RecordEq(fields) => {
+                for (_, fdict) in fields {
+                    self.remap_dict_expr_params(fdict, remap, depth + 1);
+                }
+            }
             DictExpr::Deferred(cid) => {
                 let cid_val = *cid;
                 if let Some(mut resolved) =
@@ -741,7 +982,7 @@ impl Unifier {
                         .insert(cid_val, resolved);
                 }
             }
-            DictExpr::ImplRef(_) | DictExpr::SelfImplMethod(_) => {}
+            DictExpr::ImplRef(_) | DictExpr::SelfImplMethod(_) | DictExpr::CanonicalEq => {}
         }
     }
 
@@ -1060,15 +1301,33 @@ impl Unifier {
     /// returning any constraints whose target remains an unconstrained variable.
     pub(super) fn drain_resolved_tuple_indices(
         &mut self,
-        mut pending: Vec<DeferredTupleIndex>,
+        pending: Vec<DeferredTupleIndex>,
     ) -> Result<Vec<DeferredTupleIndex>, Syntax> {
+        self.drain_resolved_tuple_indices_progress(pending)
+            .map(|(rem, _)| rem)
+    }
+
+    /// Like [`Self::drain_resolved_tuple_indices`], also returning `true` when
+    /// at least one deferred tuple-index constraint was resolved. Runs to a
+    /// true fixed point strictly metered against `self.limits.unify_steps`.
+    pub(super) fn drain_resolved_tuple_indices_progress(
+        &mut self,
+        mut pending: Vec<DeferredTupleIndex>,
+    ) -> Result<(Vec<DeferredTupleIndex>, bool), Syntax> {
         if pending.is_empty() {
-            return Ok(pending);
+            return Ok((pending, false));
         }
-        for _ in 0..64 {
+        let mut made_progress = false;
+        loop {
             let mut any_changed = false;
             let mut next_pending = Vec::with_capacity(pending.len());
             for ti in pending {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    1,
+                    "Type inference exceeded unification complexity limit while resolving tuple indices",
+                    &ti.span,
+                )?;
                 if self.traits.solved_tuple_indices.contains_key(&ti.id) {
                     continue;
                 }
@@ -1079,11 +1338,14 @@ impl Unifier {
                 }
             }
             pending = next_pending;
+            if any_changed {
+                made_progress = true;
+            }
             if !any_changed || pending.is_empty() {
                 break;
             }
         }
-        Ok(pending)
+        Ok((pending, made_progress))
     }
 
     /// Opportunistically drains all concrete deferred tuple-index constraints
@@ -1094,12 +1356,23 @@ impl Unifier {
     /// are never mutated; solved IDs are recorded in `solved_tuple_indices`
     /// (`TrailMap`) so `rollback_trail` restores every constraint losslessly.
     pub(super) fn drain_active_tuple_indices(&mut self, span: &Span) -> Result<(), Syntax> {
+        self.drain_active_tuple_indices_progress(span).map(|_| ())
+    }
+
+    /// Like [`Self::drain_active_tuple_indices`], returning `Ok(true)` when at
+    /// least one deferred tuple-index constraint was resolved. Runs to a true
+    /// fixed point strictly metered against `self.limits.unify_steps`.
+    pub(super) fn drain_active_tuple_indices_progress(
+        &mut self,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
         if !self.has_pending_tuple_indices() {
-            return Ok(());
+            return Ok(false);
         }
-        self.charge_pending_tuple_indices_cost(span)?;
+        let mut made_progress = false;
         if self.arena.trail_depth == 0 {
-            for _ in 0..64 {
+            self.charge_pending_tuple_indices_cost(span)?;
+            loop {
                 let mut any_changed = false;
                 let frame_count = self.traits.tuple_index_stack.len();
                 for idx in (0..frame_count).rev() {
@@ -1111,6 +1384,17 @@ impl Unifier {
                     let mut res = Ok(());
                     let mut iter = items.into_iter();
                     while let Some(ti) = iter.next() {
+                        if let Err(err) = super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            1,
+                            "Type inference exceeded unification complexity limit while resolving tuple indices",
+                            &ti.span,
+                        ) {
+                            still_pending.push(ti);
+                            still_pending.extend(iter);
+                            res = Err(err);
+                            break;
+                        }
                         if self.traits.solved_tuple_indices.contains_key(&ti.id) {
                             continue;
                         }
@@ -1128,12 +1412,15 @@ impl Unifier {
                     self.traits.tuple_index_stack[idx] = still_pending;
                     res?;
                 }
+                if any_changed {
+                    made_progress = true;
+                }
                 if !any_changed || !self.has_pending_tuple_indices() {
                     break;
                 }
             }
         } else {
-            for _ in 0..64 {
+            loop {
                 let mut any_changed = false;
                 let frame_count = self.traits.tuple_index_stack.len();
                 for idx in (0..frame_count).rev() {
@@ -1141,21 +1428,89 @@ impl Unifier {
                     for pos in 0..len {
                         let ti_id = self.traits.tuple_index_stack[idx][pos].id;
                         if self.traits.solved_tuple_indices.contains_key(&ti_id) {
+                            super::cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                1,
+                                "Type inference exceeded unification complexity limit while resolving tuple indices",
+                                span,
+                            )?;
                             continue;
                         }
-                        let ti = self.traits.tuple_index_stack[idx][pos].clone();
+                        let ti = {
+                            let entry = &self.traits.tuple_index_stack[idx][pos];
+                            let rem =
+                                super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                            let cost = super::cost::tuple_index_cost_capped(
+                                entry,
+                                rem.saturating_add(1),
+                            );
+                            super::cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                cost,
+                                "Type inference exceeded unification complexity limit while resolving tuple indices",
+                                &entry.span,
+                            )?;
+                            entry.clone()
+                        };
                         if self.try_solve_single_tuple_index(&ti)? {
                             self.traits.solved_tuple_indices.insert(ti_id, ());
                             any_changed = true;
                         }
                     }
                 }
+                if any_changed {
+                    made_progress = true;
+                }
                 if !any_changed || !self.has_pending_tuple_indices() {
                     break;
                 }
             }
         }
-        Ok(())
+        Ok(made_progress)
+    }
+
+    /// Runs a `unify_steps`-metered fixed-point pass interleaving deferred
+    /// tuple-index projections, deferred smartmatches, and multi-parameter
+    /// wanted-constraint improvement until none make further progress.
+    pub(super) fn drain_deferred_ti_and_sm_fixed_point(
+        &mut self,
+        mut pending_ti: Vec<DeferredTupleIndex>,
+        mut pending_sm: Vec<DeferredSmartMatch>,
+        wanted: &mut Vec<WantedConstraint>,
+        allow_defer_compound: bool,
+    ) -> Result<(Vec<DeferredTupleIndex>, Vec<DeferredSmartMatch>), Syntax> {
+        loop {
+            let (rem_ti, ti_changed) = self.drain_resolved_tuple_indices_progress(pending_ti)?;
+            pending_ti = rem_ti;
+            let (rem_sm, sm_changed) = self.drain_resolved_smartmatches_progress(
+                pending_sm,
+                wanted,
+                allow_defer_compound,
+            )?;
+            pending_sm = rem_sm;
+            let wanted_changed = self.improve_wanted_slice_progress(wanted)?;
+            let any_changed = ti_changed || sm_changed || wanted_changed;
+            if !any_changed {
+                break;
+            }
+            if pending_ti.is_empty() && pending_sm.is_empty() && !wanted_changed {
+                break;
+            }
+            if let Some(step_span) = pending_sm
+                .first()
+                .map(|s| &s.span)
+                .or_else(|| pending_ti.first().map(|t| &t.span))
+                .or_else(|| wanted.first().map(|w| &w.span))
+            {
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    1,
+                    "Type inference exceeded unification complexity limit while resolving smartmatches",
+                    step_span,
+                )?;
+            }
+        }
+        Ok((pending_ti, pending_sm))
     }
 
     /// Reports a compile-time error if any deferred tuple-index constraint
@@ -1179,36 +1534,72 @@ impl Unifier {
         Ok(())
     }
 
-    /// Drains any concrete deferred smartmatches across all active
-    /// `smartmatch_stack` frames into their corresponding `wanted_stack` frames
-    /// when outside speculative backtracking (`trail_depth == 0`).
+    /// Drains any concrete deferred smartmatches, tuple-index projections, and
+    /// multi-parameter wanted-constraint improvements across all active stack
+    /// frames in a `unify_steps`-metered fixed-point loop when outside
+    /// speculative backtracking (`trail_depth == 0`).
     /// Never call destructively when `trail_depth > 0`; callers inside a
     /// speculative trail must use a non-destructive probe instead.
     pub(super) fn drain_all_concrete_smartmatches(&mut self, span: &Span) -> Result<(), Syntax> {
         debug_assert_eq!(self.arena.trail_depth, 0);
-        self.drain_active_tuple_indices(span)?;
-        let total_pending: usize = self.traits.smartmatch_stack.iter().map(Vec::len).sum();
-        if total_pending == 0 {
-            return Ok(());
-        }
-        self.charge_pending_smartmatches_cost(span)?;
-        let frame_count = self.traits.smartmatch_stack.len();
-        for idx in (0..frame_count).rev() {
-            let items = core::mem::take(&mut self.traits.smartmatch_stack[idx]);
-            if items.is_empty() {
-                continue;
+        loop {
+            let ti_changed = self.drain_active_tuple_indices_progress(span)?;
+            let total_pending: usize = self.traits.smartmatch_stack.iter().map(Vec::len).sum();
+            let mut sm_changed = false;
+            if total_pending > 0 {
+                self.charge_pending_smartmatches_cost(span)?;
+                let frame_count = self.traits.smartmatch_stack.len();
+                for idx in (0..frame_count).rev() {
+                    let items = core::mem::take(&mut self.traits.smartmatch_stack[idx]);
+                    if items.is_empty() {
+                        continue;
+                    }
+                    let mut wanted = if idx < self.traits.wanted_stack.len() {
+                        core::mem::take(&mut self.traits.wanted_stack[idx])
+                    } else {
+                        Vec::new()
+                    };
+                    let remaining =
+                        self.drain_resolved_smartmatches_progress(items, &mut wanted, true);
+                    if idx < self.traits.wanted_stack.len() {
+                        let extra = core::mem::replace(&mut self.traits.wanted_stack[idx], wanted);
+                        self.traits.wanted_stack[idx].extend(extra);
+                    } else if let Some(top_w) = self.traits.wanted_stack.last_mut() {
+                        top_w.extend(wanted);
+                    } else if !wanted.is_empty() {
+                        self.traits.wanted_stack.push(wanted);
+                    }
+                    let (still_pending, changed) = remaining?;
+                    if changed {
+                        sm_changed = true;
+                    }
+                    self.traits.smartmatch_stack[idx] = still_pending;
+                }
             }
-            let mut wanted = if idx < self.traits.wanted_stack.len() {
-                core::mem::take(&mut self.traits.wanted_stack[idx])
-            } else {
-                Vec::new()
-            };
-            let remaining = self.drain_resolved_smartmatches(items, &mut wanted, true);
-            if idx < self.traits.wanted_stack.len() {
-                self.traits.wanted_stack[idx] = wanted;
+            let mut wanted_changed = false;
+            let wanted_frame_count = self.traits.wanted_stack.len();
+            for w_idx in (0..wanted_frame_count).rev() {
+                if self.traits.wanted_stack[w_idx].is_empty() {
+                    continue;
+                }
+                let frame_w = core::mem::take(&mut self.traits.wanted_stack[w_idx]);
+                let imp_res = self.improve_wanted_slice_progress(&frame_w);
+                let extra = core::mem::replace(&mut self.traits.wanted_stack[w_idx], frame_w);
+                self.traits.wanted_stack[w_idx].extend(extra);
+                if imp_res? {
+                    wanted_changed = true;
+                }
             }
-            let still_pending = remaining?;
-            self.traits.smartmatch_stack[idx] = still_pending;
+            let any_changed = ti_changed || sm_changed || wanted_changed;
+            if !any_changed {
+                break;
+            }
+            super::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while resolving smartmatches",
+                span,
+            )?;
         }
         Ok(())
     }
@@ -1249,8 +1640,9 @@ impl Unifier {
                 .any(|g| g.trait_name == "Accepts");
             let mut has_persisted_impl = false;
             let mut has_unpersisted_impl = false;
-            for (idx, imp) in self.traits.impl_defs.iter().enumerate() {
-                if imp.trait_name == "Accepts" {
+            if let Some(indices) = self.traits.impl_by_trait.get("Accepts") {
+                for &idx in indices {
+                    let imp = &self.traits.impl_defs[idx];
                     if self.is_persisted_session_impl(idx, imp) {
                         has_persisted_impl = true;
                         break;
@@ -1287,6 +1679,7 @@ impl Unifier {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_wanted_constraint(
         &mut self,
         trait_name: String,
@@ -1295,6 +1688,7 @@ impl Unifier {
         span: Span,
         method_name: Option<String>,
         method_ty: Option<Ty>,
+        eq_sig_filter: EqSigFilter,
     ) -> usize {
         self.push_wanted_constraint_full(
             trait_name,
@@ -1304,9 +1698,12 @@ impl Unifier {
             method_name,
             method_ty,
             None,
+            None,
+            eq_sig_filter,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn push_wanted_constraint_to(
         &mut self,
         trait_name: String,
@@ -1314,7 +1711,9 @@ impl Unifier {
         effect: Option<EffectRow>,
         span: Span,
         method_name: Option<String>,
+        origin_id: Option<usize>,
         wanted_out: Option<&mut Vec<WantedConstraint>>,
+        eq_sig_filter: EqSigFilter,
     ) -> usize {
         self.push_wanted_constraint_full(
             trait_name,
@@ -1323,7 +1722,9 @@ impl Unifier {
             span,
             method_name,
             None,
+            origin_id,
             wanted_out,
+            eq_sig_filter,
         )
     }
 
@@ -1336,17 +1737,21 @@ impl Unifier {
         span: Span,
         method_name: Option<String>,
         method_ty: Option<Ty>,
+        origin_id: Option<usize>,
         wanted_out: Option<&mut Vec<WantedConstraint>>,
+        eq_sig_filter: EqSigFilter,
     ) -> usize {
         let id = self.alloc_constraint_id();
         let wc = WantedConstraint {
             id,
+            origin_id: origin_id.unwrap_or(id),
             trait_name,
             ty,
             effect,
             span,
             method_name,
             method_ty,
+            eq_sig_filter,
         };
         if let Some(out) = wanted_out {
             out.push(wc);
@@ -1429,17 +1834,6 @@ impl Unifier {
                 scheme.escape_sink_ty_vars = scheme.ty_vars.iter().map(|(id, _)| *id).collect();
                 scheme.escape_sink_row_vars = scheme.row_vars.clone();
             }
-            if !scheme
-                .trait_bounds
-                .iter()
-                .any(|b| b.trait_name == decl.name && b.ty_vars == param_var_ids)
-            {
-                scheme.trait_bounds.push(TraitBound {
-                    trait_name: decl.name.clone(),
-                    ty_vars: param_var_ids,
-                    eff_var: eff_var_id,
-                });
-            }
             let param_syms: Vec<SharedSymbol> = decl.params.iter().map(|(s, _)| *s).collect();
             let eff_sym = decl.effect_param.as_ref().map(|(s, _)| *s);
             let portable_sig = self.qualify_portable_type_expr(
@@ -1447,7 +1841,13 @@ impl Unifier {
                 ("", ""),
                 &m.ty.span,
             )?;
-            bound_schemes.push((m.sym.item, m.name.clone(), scheme));
+            bound_schemes.push((
+                m.sym.item,
+                m.name.clone(),
+                scheme,
+                param_var_ids,
+                eff_var_id,
+            ));
             method_defs.push((m.name.clone(), portable_sig));
         }
 
@@ -1475,12 +1875,33 @@ impl Unifier {
             origin_id,
         };
         tdef.set_unpersisted_session_trait(unpersisted_session_trait);
+        let trait_eq_sig_filter = if decl.name == "Eq" {
+            if Self::is_canonical_eq_trait_def(&tdef) {
+                EqSigFilter::CanonicalOnly
+            } else {
+                EqSigFilter::NonCanonicalOnly
+            }
+        } else {
+            EqSigFilter::Any
+        };
         self.insert_scoped_trait_def(decl.name.clone(), tdef);
         // Bind the trait name marker as `()` so `mod { trait Describe a = ... }`
         // exports `"Describe"` cleanly for `use m.{ Describe, describe }`.
         self.note_non_module_binding(decl.sym.item);
         self.scopes.env.insert(decl.sym.item, Scheme::mono(Ty::Unit));
-        for (m_sym, m_name, scheme) in bound_schemes {
+        for (m_sym, m_name, mut scheme, param_var_ids, eff_var_id) in bound_schemes {
+            if !scheme.trait_bounds.iter().any(|b| {
+                b.trait_name == decl.name
+                    && b.ty_vars == param_var_ids
+                    && b.eq_sig_filter == trait_eq_sig_filter
+            }) {
+                scheme.trait_bounds.push(TraitBound {
+                    trait_name: decl.name.clone(),
+                    ty_vars: param_var_ids,
+                    eff_var: eff_var_id,
+                    eq_sig_filter: trait_eq_sig_filter,
+                });
+            }
             self.note_non_module_binding(m_sym);
             self.scopes.env.insert(m_sym, scheme);
             self.traits.trait_method_syms
@@ -1628,6 +2049,7 @@ impl Unifier {
             match te {
                 TypeExpr::Union(_)
                 | TypeExpr::Intersection(_)
+                | TypeExpr::InferIntersection
                 | TypeExpr::Neg(_)
                 | TypeExpr::Never
                 | TypeExpr::LitBool(_)
@@ -1787,15 +2209,22 @@ impl Unifier {
         }
 
         // Validate every `impl` constraint (`TraitC v1 [v2 ...] [can ...]`).
-        let mut template_constraints: Vec<(String, Vec<usize>, ConstraintEffect)> =
+        let mut template_constraints: Vec<(String, Vec<usize>, ConstraintEffect, EqSigFilter)> =
             Vec::with_capacity(decl.constraints.len());
         for c in &decl.constraints {
-            let Some((c_param_count, c_has_effect_param, c_trait_canonical_name)) = self
-                .traits
-                .trait_defs
-                .get(&c.trait_name)
-                .map(|td| (td.param_count, td.has_effect_param, td.name.clone()))
-            else {
+            let Some((
+                c_param_count,
+                c_has_effect_param,
+                c_trait_canonical_name,
+                c_has_canonical_eq_sig,
+            )) = self.traits.trait_defs.get(&c.trait_name).map(|td| {
+                (
+                    td.param_count,
+                    td.has_effect_param,
+                    td.name.clone(),
+                    td.name == "Eq" && Self::is_canonical_eq_trait_def(td),
+                )
+            }) else {
                 return Err(Syntax::error(
                     &format!("Unknown trait `{}` in `impl` constraint", c.trait_name),
                     &c.span,
@@ -1873,7 +2302,16 @@ impl Unifier {
                     }
                 },
             };
-            template_constraints.push((c_trait_canonical_name, p_idxs, c_eff));
+            let c_eq_sig_filter = if c_trait_canonical_name == "Eq" {
+                if c_has_canonical_eq_sig {
+                    EqSigFilter::CanonicalOnly
+                } else {
+                    EqSigFilter::NonCanonicalOnly
+                }
+            } else {
+                EqSigFilter::Any
+            };
+            template_constraints.push((c_trait_canonical_name, p_idxs, c_eff, c_eq_sig_filter));
         }
 
         // Build normalized template target type (with `Ty::Var(TyVarId(i))` for each param
@@ -1897,24 +2335,160 @@ impl Unifier {
         let target_template =
             self.normalize_template_ty(&target_template_raw?, param_syms.len(), &tmpl_eff_rv_to_idx);
 
-        // Static coherence check: reject duplicate or overlapping impls in scope.
-        for existing in &self.traits.impl_defs {
-            if existing.trait_name == trait_def.name
-                && self.impl_targets_overlap(
-                    &existing.target_template,
-                    existing.param_count,
-                    &target_template,
-                    param_syms.len(),
-                )
-            {
-                return Err(Syntax::error(
-                    &format!(
-                        "Duplicate or overlapping `impl` of trait `{}` for `{}`",
-                        trait_def.name,
-                        self.format_impl_target_for_trait(&trait_def.name, &target_template)
-                    ),
+        if trait_def.param_count > 1 {
+            match &target_template {
+                Ty::Tuple(elems) if elems.len() == trait_def.param_count => {
+                    if elems.iter().all(|e| matches!(e, Ty::Var(_))) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Blanket `impl {}` over unconstrained type variables is not permitted; specify at least one concrete or parametric target type",
+                                decl.trait_name
+                            ),
+                            &decl.target.span,
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Trait `{}` takes {} type parameters; write `impl {} for [T1, T2, ...]`",
+                            decl.trait_name, trait_def.param_count, decl.trait_name
+                        ),
+                        &decl.target.span,
+                    ));
+                }
+            }
+        } else if matches!(target_template, Ty::Var(_)) {
+            return Err(Syntax::error(
+                &format!(
+                    "Blanket `impl {}` over an unconstrained type variable is not permitted; implement for a concrete or parametric type (e.g. `Int`, `List[a]`, `Tree[a]`)",
+                    decl.trait_name
+                ),
+                &decl.target.span,
+            ));
+        }
+
+        // Post-expansion validation: transparent `type` aliases and contract
+        // types have now been expanded into `target_template`, so re-check
+        // forbidden set-theoretic/singleton types under a single shared
+        // `RepWalkCtx` and propagate consumed work into `unify_steps`.
+        let mut forbidden_ctx = RepWalkCtx::with_budget(FORBIDDEN_IMPL_WALK_BUDGET);
+        let has_forbidden =
+            self.ty_contains_forbidden_impl_type(&target_template, &mut forbidden_ctx, 0);
+        let forbidden_steps = forbidden_ctx.consumed_steps(FORBIDDEN_IMPL_WALK_BUDGET);
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            forbidden_steps,
+            "Type inference exceeded unification complexity limit while validating trait `impl` target",
+            &decl.target.span,
+        )?;
+        if has_forbidden {
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot implement trait `{}` for a set-theoretic union, intersection, negation, or singleton type; implement `{}` for concrete base types instead",
+                    decl.trait_name, decl.trait_name
+                ),
+                &decl.target.span,
+            ));
+        }
+
+        let has_canonical_eq_sig =
+            trait_def.name == "Eq" && Self::is_canonical_eq_trait_def(&trait_def);
+
+        // Static coherence check: reject duplicate or overlapping impls in scope,
+        // isolating canonical `trait Eq` from shadowed non-canonical `trait Eq`
+        // families and using set-theoretic linear overlap for canonical `Eq`.
+        let is_eq_trait = trait_def.name == "Eq";
+        let is_canon_eq = is_eq_trait && has_canonical_eq_sig;
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            super::cost::str_cost(&trait_def.name),
+            "Type inference exceeded unification complexity limit while checking trait `impl` coherence",
+            &decl.target.span,
+        )?;
+        if is_canon_eq {
+            let bucket_len = self.traits.impl_by_trait.get("Eq").map_or(0, Vec::len);
+            for pos in 0..bucket_len {
+                let idx = self.traits.impl_by_trait.get("Eq").unwrap()[pos];
+                if !self.traits.impl_defs[idx].has_canonical_eq_sig {
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1,
+                        "Type inference exceeded unification complexity limit while checking trait `impl` coherence",
+                        &decl.target.span,
+                    )?;
+                    continue;
+                }
+                let existing = Arc::clone(&self.traits.impl_defs[idx]);
+                let scan_cost =
+                    Self::eq_head_scan_cost(&existing.target_template, &target_template);
+                super::cost::charge_unify_steps(
+                    &mut self.limits.unify_steps,
+                    scan_cost,
+                    "Type inference exceeded unification complexity limit while checking trait `impl` coherence",
                     &decl.target.span,
-                ));
+                )?;
+                if self.canonical_eq_impl_overlaps_target(
+                    &existing.target_template,
+                    &target_template,
+                    &decl.target.span,
+                )? {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Duplicate or overlapping `impl` of trait `{}` for `{}`",
+                            trait_def.name,
+                            self.format_impl_target_for_trait(&trait_def.name, &target_template)
+                        ),
+                        &decl.target.span,
+                    ));
+                }
+            }
+        } else {
+            let mut target_cost_cache: Option<usize> = None;
+            if let Some(bucket) = self.traits.impl_by_trait.get(&trait_def.name) {
+                for &idx in bucket.as_slice() {
+                    let existing = &self.traits.impl_defs[idx];
+                    if is_eq_trait && existing.has_canonical_eq_sig {
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            1,
+                            "Type inference exceeded unification complexity limit while checking trait `impl` coherence",
+                            &decl.target.span,
+                        )?;
+                        continue;
+                    }
+                    let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                    let cap = rem.saturating_add(1);
+                    let target_cost = *target_cost_cache
+                        .get_or_insert_with(|| super::cost::ty_cost_capped(&target_template, cap));
+                    let existing_cost =
+                        super::cost::ty_cost_capped(&existing.target_template, cap);
+                    let overlap_cost = existing_cost.saturating_add(target_cost).max(1);
+                    super::cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        overlap_cost,
+                        "Type inference exceeded unification complexity limit while checking trait `impl` coherence",
+                        &decl.target.span,
+                    )?;
+                    if self.impl_targets_overlap(
+                        &existing.target_template,
+                        existing.param_count,
+                        &target_template,
+                        param_syms.len(),
+                    ) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Duplicate or overlapping `impl` of trait `{}` for `{}`",
+                                trait_def.name,
+                                self.format_impl_target_for_trait(
+                                    &trait_def.name,
+                                    &target_template
+                                )
+                            ),
+                            &decl.target.span,
+                        ));
+                    }
+                }
             }
         }
 
@@ -2005,6 +2579,9 @@ impl Unifier {
             // recursion on nested types like `Tree (Tree a)`).
             let origin_mod = self.effects.module_id.unwrap_or(ModuleId::LOCAL);
             let pre_impl_len = self.traits.impl_defs.len();
+            let is_canonical_eq = has_canonical_eq_sig
+                && span.source().is_builtin_std()
+                && Self::is_canonical_prelude_eq_target(&target_template);
             let new_impl = ImplDef {
                 trait_name: trait_def.name.clone(),
                 param_count: param_syms.len(),
@@ -2017,8 +2594,10 @@ impl Unifier {
                 dict_field_name: decl.dict_field_name.clone(),
                 origin: (origin_mod, decl.dict_field_name.clone()),
                 has_escape_sink: false,
+                is_canonical_eq,
+                has_canonical_eq_sig,
             };
-            self.traits.impl_defs.push(new_impl);
+            self.push_impl_def(Arc::new(new_impl));
             if self.is_session_root_decl_scope()
                 && (!self.is_session_root_level() || !is_direct_root_stmt)
             {
@@ -2031,7 +2610,8 @@ impl Unifier {
             // Push local given dictionaries (for each `impl` constraint) and active self-impl.
             let mut impl_param_syms = Vec::with_capacity(template_constraints.len());
             let prev_givens_len = self.traits.given_dicts.len();
-            for (c_trait, p_idxs, c_eff) in &template_constraints {
+            let given_constraint_start_id = self.traits.next_constraint_id;
+            for (c_trait, p_idxs, c_eff, c_eq_sig_filter) in &template_constraints {
                 let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
                 self.traits.next_synthetic_sym += 1;
                 impl_param_syms.push(p_sym);
@@ -2053,6 +2633,8 @@ impl Unifier {
                     target_ty,
                     effect: given_eff,
                     expr: DictExpr::LocalParam(p_sym),
+                    constraint_start_id: given_constraint_start_id,
+                    has_canonical_eq_sig: *c_eq_sig_filter == EqSigFilter::CanonicalOnly,
                 });
             }
             self.traits.active_self_impls.push(ActiveSelfImpl {
@@ -2060,6 +2642,8 @@ impl Unifier {
                 skolem_target: skolem_target.clone(),
                 effect: impl_skolem_eff.clone(),
                 method_syms: method_syms_map,
+                constraint_start_id: given_constraint_start_id,
+                has_canonical_eq_sig,
             });
             self.traits.active_impl_indices.push(pre_impl_len);
             self.traits.active_impl_given_start.push(prev_givens_len);
@@ -2132,7 +2716,7 @@ impl Unifier {
                     if method_has_sink {
                         impl_has_escape_sink = true;
                         if let Some(imp) = self.traits.impl_defs.get_mut(pre_impl_len) {
-                            imp.has_escape_sink = true;
+                            Arc::make_mut(imp).has_escape_sink = true;
                         }
                     }
                 }
@@ -2140,10 +2724,12 @@ impl Unifier {
                 // Solve every wanted constraint, deferred smartmatch, and deferred tuple index emitted inside the impl body.
                 let (mut wanted, smartmatches, tuple_indices) = self.pop_wanted_frame();
                 self.default_fractional_vars_above(outer_level);
-                let mut pending_ti = self.drain_resolved_tuple_indices(tuple_indices)?;
-                let pending_sm =
-                    self.drain_resolved_smartmatches(smartmatches, &mut wanted, false)?;
-                pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+                let (mut pending_ti, pending_sm) = self.drain_deferred_ti_and_sm_fixed_point(
+                    tuple_indices,
+                    smartmatches,
+                    &mut wanted,
+                    false,
+                )?;
                 for sm in pending_sm {
                     let has_outer_var = self.ty_has_var_below_idx(&sm.rhs_ty, ty_vars_before)
                         || self.ty_has_var_below_idx(&sm.lhs_ty, ty_vars_before);
@@ -2152,12 +2738,23 @@ impl Unifier {
                         self.push_deferred_smartmatch(sm);
                     } else {
                         self.clear_smartmatch_site(sm.span.key());
-                        let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
-                        let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
-                        self.unify(&w_lt, &w_rt, &sm.span)?;
+                        self.check_eq_binop_into_wanted(
+                            &sm.lhs_ty,
+                            &sm.rhs_ty,
+                            &sm.span,
+                            false,
+                            Some(sm.id),
+                            Some(&mut wanted),
+                        )?;
                     }
                 }
-                pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+                let (rem_ti, _) = self.drain_deferred_ti_and_sm_fixed_point(
+                    pending_ti,
+                    Vec::new(),
+                    &mut wanted,
+                    false,
+                )?;
+                pending_ti = rem_ti;
                 let mut unresolved_local_ti = Vec::new();
                 for ti in pending_ti {
                     let has_outer_var = self.ty_has_var_below_idx(&ti.target_ty, ty_vars_before)
@@ -2177,6 +2774,7 @@ impl Unifier {
                         &target,
                         wc.effect.as_ref(),
                         wc.method_name.as_deref(),
+                        wc.eq_sig_filter,
                         &wc.span,
                         0,
                     )? {
@@ -2195,7 +2793,7 @@ impl Unifier {
                         {
                             impl_has_escape_sink = true;
                             if let Some(imp) = self.traits.impl_defs.get_mut(pre_impl_len) {
-                                imp.has_escape_sink = true;
+                                Arc::make_mut(imp).has_escape_sink = true;
                             }
                         }
                         self.traits.trait_plan.resolved_constraints.insert(wc.id, dict);
@@ -2216,7 +2814,12 @@ impl Unifier {
                         if let Some(parent) = self.traits.wanted_stack.last_mut() {
                             parent.push(wc);
                             self.mark_session_dep_capture_overflow();
-                        } else if self.has_potential_impl_for(&wc.trait_name, &target, 0) {
+                        } else if self.has_potential_impl_for(
+                            &wc.trait_name,
+                            &target,
+                            0,
+                            wc.eq_sig_filter,
+                        ) {
                             return Err(Syntax::error(
                                 &format!(
                                     "Ambiguous type `{}` for trait `{}` inside `impl {}`",
@@ -2245,7 +2848,7 @@ impl Unifier {
                 }
                 if impl_has_escape_sink {
                     if let Some(imp) = self.traits.impl_defs.get_mut(pre_impl_len) {
-                        imp.has_escape_sink = true;
+                        Arc::make_mut(imp).has_escape_sink = true;
                     }
                 }
                 self.check_no_escaping_impl_effect_skolems(
@@ -2631,6 +3234,7 @@ impl Unifier {
                         trait_name: bound.trait_name.clone(),
                         ty_vars: resolved_ids,
                         eff_var: resolved_eff,
+                        eq_sig_filter: bound.eq_sig_filter,
                     },
                     *psym,
                 ));
@@ -2692,11 +3296,15 @@ impl Unifier {
                     ));
                 }
                 let target = self.resolve_ty_metered(&wc.ty, &wc.span)?;
+                if wc.trait_name == "Eq" {
+                    self.traits.last_eq_rejection_hint = None;
+                }
                 let (solved, used_abstracted) = self.solve_constraint_reducing(
                     &wc.trait_name,
                     &target,
                     wc.effect.as_ref(),
                     wc.method_name.as_deref(),
+                    wc.eq_sig_filter,
                     &gen_set,
                     &gen_row_set,
                     allow_abstract,
@@ -2726,6 +3334,36 @@ impl Unifier {
                 let mentions_gen = eff_mentions_gen
                     || self.ty_mentions_any_gen_var(&target, &gen_set, &gen_row_set, &wc.span)?;
                 if !is_top_level && explicit_bounds.is_some() && mentions_gen {
+                    if wc.trait_name == "Eq"
+                        && wc.eq_sig_filter == EqSigFilter::CanonicalOnly
+                        && (!self.has_canonical_eq_trait()
+                            || initial_abstracted.iter().any(|(b, _)| {
+                                b.trait_name == "Eq"
+                                    && b.eq_sig_filter != EqSigFilter::CanonicalOnly
+                            }))
+                    {
+                        return Err(Syntax::error(
+                            "Cannot satisfy canonical `Eq` constraint for `==` / `!=` because `trait Eq` in this scope does not have the canonical signature `eq :: a -> a -> Bool`",
+                            &wc.span,
+                        ));
+                    }
+                    if wc.trait_name == "Eq"
+                        && wc.eq_sig_filter == EqSigFilter::NonCanonicalOnly
+                        && initial_abstracted.iter().any(|(b, _)| {
+                            b.trait_name == "Eq" && b.eq_sig_filter == EqSigFilter::CanonicalOnly
+                        })
+                    {
+                        return Err(Syntax::error(
+                            "Cannot satisfy non-canonical `Eq` constraint with the canonical `Eq` bound from this type annotation",
+                            &wc.span,
+                        ));
+                    }
+                    if wc.trait_name == "Eq"
+                        && wc.eq_sig_filter == EqSigFilter::CanonicalOnly
+                        && self.traits.last_eq_rejection_hint.is_some()
+                    {
+                        return Err(self.make_eq_rejection_error(&target, &wc.span));
+                    }
                     return Err(Syntax::error(
                         &format!(
                             "Missing trait constraint `{}` in explicit type annotation",
@@ -2739,10 +3377,10 @@ impl Unifier {
                     )));
                 }
 
-                if !is_top_level
-                    && self.ty_has_unbound_var(&target)
-                    && !self.traits.wanted_stack.is_empty()
-                {
+                let has_deferrable_var = self.ty_has_unbound_var(&target)
+                    || (wc.trait_name == "Eq"
+                        && self.ty_has_unbound_field_row_at_or_below(&target, outer_level));
+                if !is_top_level && has_deferrable_var && !self.traits.wanted_stack.is_empty() {
                     // Clamp any unbound type/effect variables in the deferred
                     // constraint down to the enclosing scope's level so neither
                     // this binding's scheme nor any later sibling binding can
@@ -2777,7 +3415,12 @@ impl Unifier {
                 }
 
                 if self.ty_has_unbound_var(&target)
-                    && self.has_potential_impl_for(&wc.trait_name, &target, 0)
+                    && self.has_potential_impl_for(
+                        &wc.trait_name,
+                        &target,
+                        0,
+                        wc.eq_sig_filter,
+                    )
                 {
                     return Err(Syntax::error(
                         &format!(
@@ -2786,6 +3429,9 @@ impl Unifier {
                         ),
                         &wc.span,
                     ));
+                }
+                if wc.trait_name == "Eq" && wc.eq_sig_filter == EqSigFilter::CanonicalOnly {
+                    return Err(self.make_eq_rejection_error(&target, &wc.span));
                 }
                 let mut err = Syntax::error(
                     &format!(
@@ -2962,8 +3608,17 @@ impl Unifier {
         mut reduce: Option<&mut ReduceCtx<'_>>,
         span: &Span,
         depth: usize,
+        eq_ctx: &mut EqSolveCtx,
     ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
-        if depth > MAX_IMPL_SEARCH_DEPTH {
+        if eq_ctx.dict_limit_exceeded {
+            return Ok(None);
+        }
+        let max_depth = if trait_name == "Eq" {
+            32
+        } else {
+            MAX_IMPL_SEARCH_DEPTH
+        };
+        if depth > max_depth {
             return Ok(None);
         }
         let resolved_owned;
@@ -2976,33 +3631,52 @@ impl Unifier {
 
         // 1. Direct zero-allocation self-impl shortcut (recursive / mutual methods).
         if let Some(m_name) = method_name {
+            let active_len = self.traits.active_self_impls.len();
             let mut found = None;
-            for active in self.traits.active_self_impls.iter().rev() {
-                if active.trait_name == trait_name && active.skolem_target == *target {
+            for (pos, active) in self.traits.active_self_impls.iter().enumerate().rev() {
+                if active.trait_name == trait_name
+                    && active.skolem_target == *target
+                    && (trait_name != "Eq"
+                        || eq_ctx
+                            .eq_sig_filter
+                            .matches_candidate(active.has_canonical_eq_sig))
+                {
                     if let Some(&local_sym) = active.method_syms.get(m_name) {
-                        found = Some((local_sym, active.effect.clone()));
+                        let sink_kind = if pos + 1 == active_len {
+                            SolveSinkKind::LocalOnly
+                        } else {
+                            SolveSinkKind::Full
+                        };
+                        found = Some((local_sym, active.effect.clone(), sink_kind));
                         break;
                     }
                 }
             }
-            if let Some((local_sym, active_eff)) = found {
-                if let (Some(a_eff), Some(w_eff)) = (&active_eff, wanted_eff) {
+            if let Some((local_sym, active_eff, sink_kind)) = found {
+                if let Some(a_eff) = &active_eff {
+                    let empty_eff = EffectRow::Empty;
+                    let w_eff = wanted_eff.unwrap_or(&empty_eff);
                     self.check_effect_subtype(a_eff, w_eff, span)?;
                 }
-                return Ok(Some((
-                    DictExpr::SelfImplMethod(local_sym),
-                    SolveSinkKind::LocalOnly,
-                )));
+                return Ok(Some((DictExpr::SelfImplMethod(local_sym), sink_kind)));
             }
         }
 
         // 2. Local given dictionaries (constrained `impl` or `Trait a => ...`).
         let mut found_given = None;
         for g_idx in (0..self.traits.given_dicts.len()).rev() {
-            if self.traits.given_dicts[g_idx].trait_name != trait_name {
+            let given = &self.traits.given_dicts[g_idx];
+            if given.trait_name != trait_name {
                 continue;
             }
-            let given_ty = self.traits.given_dicts[g_idx].target_ty.clone();
+            if trait_name == "Eq"
+                && !eq_ctx
+                    .eq_sig_filter
+                    .matches_candidate(given.has_canonical_eq_sig)
+            {
+                continue;
+            }
+            let given_ty = given.target_ty.clone();
             if self.resolve_ty_metered(&given_ty, span)? == *target {
                 let given = &self.traits.given_dicts[g_idx];
                 found_given = Some((g_idx, given.expr.clone(), given.effect.clone()));
@@ -3010,7 +3684,9 @@ impl Unifier {
             }
         }
         if let Some((g_idx, expr, given_eff)) = found_given {
-            if let (Some(g_eff), Some(w_eff)) = (&given_eff, wanted_eff) {
+            if let Some(g_eff) = &given_eff {
+                let empty_eff = EffectRow::Empty;
+                let w_eff = wanted_eff.unwrap_or(&empty_eff);
                 self.check_effect_subtype(g_eff, w_eff, span)?;
             }
             let own_impl_given = self
@@ -3033,10 +3709,20 @@ impl Unifier {
                 Ty::Var(v_id) if r.gen_set.contains(v_id) => Some(vec![*v_id]),
                 Ty::Tuple(elems)
                     if elems.len() > 1
+                        && !(trait_name == "Eq"
+                            && eq_ctx.eq_sig_filter == EqSigFilter::CanonicalOnly)
                         && (self
                             .traits
-                            .lookup_any(trait_name)
-                            .is_some_and(|td| td.param_count == elems.len())
+                            .trait_defs
+                            .get(trait_name)
+                            .is_some_and(|td| {
+                                td.name == trait_name && td.param_count == elems.len()
+                            })
+                            || self
+                                .traits
+                                .backing_trait_defs
+                                .get(trait_name)
+                                .is_some_and(|td| td.param_count == elems.len())
                             || (trait_name == "Accepts"
                                 && self
                                     .accepts_trait_arity_and_eff()
@@ -3068,16 +3754,29 @@ impl Unifier {
                     if let Some((bound, p_sym)) = r
                         .abstracted
                         .iter()
-                        .find(|(b, _)| b.trait_name == trait_name && b.ty_vars == v_ids)
+                        .find(|(b, _)| {
+                            b.trait_name == trait_name
+                                && b.ty_vars == v_ids
+                                && b.eq_sig_filter == eq_ctx.eq_sig_filter
+                        })
                         .cloned()
                     {
-                        if let (Some(ev), Some(w_eff)) = (bound.eff_var, wanted_eff) {
+                        if let Some(ev) = bound.eff_var {
+                            let empty_eff = EffectRow::Empty;
+                            let w_eff = wanted_eff.unwrap_or(&empty_eff);
                             self.check_effect_subtype(&EffectRow::Var(ev), w_eff, span)?;
                         }
                         r.used_abstracted = true;
                         return Ok(Some((DictExpr::LocalParam(p_sym), SolveSinkKind::None)));
                     }
-                    if r.allow_abstract {
+                    let can_abstract = if trait_name == "Eq"
+                        && eq_ctx.eq_sig_filter == EqSigFilter::CanonicalOnly
+                    {
+                        self.has_canonical_eq_trait()
+                    } else {
+                        true
+                    };
+                    if r.allow_abstract && can_abstract {
                         if r.abstracted.len() >= super::MAX_CONSTRAINTS_PER_DECL {
                             return Err(Syntax::error(
                                 &format!(
@@ -3090,11 +3789,17 @@ impl Unifier {
                         let eff_var = eff_tail_in_gen;
                         let p_sym = UniqueSymbol(self.traits.next_synthetic_sym);
                         self.traits.next_synthetic_sym += 1;
+                        let bound_eq_sig_filter = if trait_name == "Eq" {
+                            eq_ctx.eq_sig_filter
+                        } else {
+                            EqSigFilter::Any
+                        };
                         r.abstracted.push((
                             TraitBound {
                                 trait_name: trait_name.to_string(),
                                 ty_vars: v_ids,
                                 eff_var,
+                                eq_sig_filter: bound_eq_sig_filter,
                             },
                             p_sym,
                         ));
@@ -3111,12 +3816,27 @@ impl Unifier {
             return Ok(None);
         }
 
-        // 4. In-scope `impl` declarations (search most-recent lexical scope first).
-        let impl_count = self.traits.impl_defs.len();
-        for idx in (0..impl_count).rev() {
-            if self.traits.impl_defs[idx].trait_name != trait_name {
+        // 4. In-scope `impl` declarations (search most-recent lexical scope first,
+        //    indexed directly by `trait_name` via `impl_by_trait`).
+        let mut matched_canonical_eq_impl_head = false;
+        let mut saw_non_prelude_canonical_eq_later = false;
+        let bucket_len = self
+            .traits
+            .impl_by_trait
+            .get(trait_name)
+            .map_or(0, Vec::len);
+        for pos in (0..bucket_len).rev() {
+            let idx = self.traits.impl_by_trait.get(trait_name).unwrap()[pos];
+            if trait_name == "Eq"
+                && !eq_ctx
+                    .eq_sig_filter
+                    .matches_candidate(self.traits.impl_defs[idx].has_canonical_eq_sig)
+            {
                 continue;
             }
+            let is_non_prelude_canon_eq = trait_name == "Eq"
+                && eq_ctx.eq_sig_filter == EqSigFilter::CanonicalOnly
+                && !self.traits.impl_defs[idx].is_canonical_eq;
             let mut matched_canon_deps = Vec::new();
             let capture_deps = !self.scopes.session_dep_capture_stack.is_empty();
             let matched = self.match_impl_target_inner(
@@ -3127,23 +3847,36 @@ impl Unifier {
                 capture_deps.then_some(&mut matched_canon_deps),
             );
             if let Some((bindings, matched_effs)) = matched {
-                let access = self.traits.impl_defs[idx].access.clone();
-                let dict_field_name = self.traits.impl_defs[idx].dict_field_name.clone();
-                let is_local_origin = self.traits.impl_defs[idx].origin.0
-                    == crate::compiler::interface::ModuleId::LOCAL;
-                let constraints = self.traits.impl_defs[idx].constraints.clone();
-                let eff_tags = self.traits.impl_defs[idx].effect_tags.clone();
-                let eff_param_count = self.traits.impl_defs[idx].effect_param_count;
-                let eff_tail_var = self.traits.impl_defs[idx].effect_tail_var;
-                let mut uses_sink = if self.traits.impl_defs[idx].has_escape_sink {
+                if trait_name == "Eq" && eq_ctx.eq_sig_filter == EqSigFilter::CanonicalOnly {
+                    if saw_non_prelude_canonical_eq_later {
+                        if let Some(overlapping_imp) = self
+                            .find_overlapping_canonical_eq_impl_from(target, pos + 1, span)?
+                        {
+                            if self.traits.last_eq_rejection_hint.is_none() {
+                                self.traits.last_eq_rejection_hint = Some(format!(
+                                    "`Eq` for `{}` is blocked by overlapping specialized `impl Eq for {}` in scope; write an explicit `impl Eq` or add a concrete type annotation",
+                                    target, overlapping_imp.target_template
+                                ));
+                            }
+                            return Ok(None);
+                        }
+                    }
+                    matched_canonical_eq_impl_head = true;
+                }
+                let imp_arc = Arc::clone(&self.traits.impl_defs[idx]);
+                let is_local_origin =
+                    imp_arc.origin.0 == crate::compiler::interface::ModuleId::LOCAL;
+                let mut uses_sink = if imp_arc.has_escape_sink {
                     SolveSinkKind::Full
-                } else if self.traits.active_impl_indices.contains(&idx) {
+                } else if self.traits.active_impl_indices.last() == Some(&idx) {
                     SolveSinkKind::LocalOnly
+                } else if self.traits.active_impl_indices.contains(&idx) {
+                    SolveSinkKind::Full
                 } else {
                     SolveSinkKind::None
                 };
 
-                let mut eff_rows = Vec::with_capacity(eff_param_count);
+                let mut eff_rows = Vec::with_capacity(imp_arc.effect_param_count);
                 for slot in matched_effs {
                     eff_rows
                         .push(slot.unwrap_or_else(|| EffectRow::Var(self.fresh_effect_row_var())));
@@ -3152,9 +3885,15 @@ impl Unifier {
                 let saved_abs_state = reduce
                     .as_ref()
                     .map(|r| (r.abstracted.len(), r.used_abstracted));
-                let mut sub_dicts = Vec::with_capacity(constraints.len());
+                let saved_dict_nodes = eq_ctx.dict_nodes;
+                let saved_cycles = if eq_ctx.cycle_targets.is_empty() {
+                    None
+                } else {
+                    Some(eq_ctx.cycle_targets.clone())
+                };
+                let mut sub_dicts = Vec::with_capacity(imp_arc.constraints.len());
                 let mut all_ok = true;
-                for (sub_trait, p_idxs, sub_eff_spec) in &constraints {
+                for (sub_trait, p_idxs, sub_eff_spec, sub_eq_sig_filter) in &imp_arc.constraints {
                     let sub_eff = match sub_eff_spec {
                         ConstraintEffect::None => None,
                         ConstraintEffect::Pure => Some(EffectRow::Empty),
@@ -3168,7 +3907,9 @@ impl Unifier {
                     } else {
                         Ty::Tuple(p_idxs.iter().map(|&i| bindings[i].clone()).collect())
                     };
-                    if let Some((sub_dict, sub_sink)) = self.solve_constraint_inner(
+                    let prev_filter = eq_ctx.eq_sig_filter;
+                    eq_ctx.eq_sig_filter = *sub_eq_sig_filter;
+                    let sub_res = self.solve_constraint_inner(
                         sub_trait,
                         &sub_target,
                         sub_eff.as_ref(),
@@ -3176,15 +3917,55 @@ impl Unifier {
                         reduce.as_deref_mut(),
                         span,
                         depth + 1,
-                    )? {
+                        eq_ctx,
+                    );
+                    eq_ctx.eq_sig_filter = prev_filter;
+                    if let Some((sub_dict, sub_sink)) = sub_res? {
                         uses_sink = uses_sink.join(sub_sink);
                         sub_dicts.push(sub_dict);
                     } else {
+                        if trait_name == "Eq"
+                            && eq_ctx.eq_sig_filter == EqSigFilter::CanonicalOnly
+                            && self.traits.last_eq_rejection_hint.is_none()
+                        {
+                            let formatted_sub = if sub_trait == "Eq"
+                                && *sub_eq_sig_filter == EqSigFilter::CanonicalOnly
+                            {
+                                format!("{}", sub_target)
+                            } else {
+                                self.format_impl_target_for_trait(sub_trait, &sub_target)
+                            };
+                            self.traits.last_eq_rejection_hint = Some(format!(
+                                "required by `impl Eq` sub-constraint: No `impl` of trait `{}` for `{}`",
+                                sub_trait, formatted_sub
+                            ));
+                        }
                         all_ok = false;
                         break;
                     }
                 }
                 if all_ok {
+                    let is_canonical_collapse = eq_ctx.eq_sig_filter == EqSigFilter::CanonicalOnly
+                        && imp_arc.is_canonical_eq
+                        && sub_dicts.iter().all(|d| matches!(d, DictExpr::CanonicalEq));
+                    if is_canonical_collapse {
+                        eq_ctx.dict_nodes = saved_dict_nodes;
+                    } else if trait_name == "Eq"
+                        && !sub_dicts.is_empty()
+                        && !eq_ctx.charge_dict_nodes(1usize.saturating_add(sub_dicts.len()))
+                    {
+                        if let (Some(r), Some((saved_len, saved_used))) =
+                            (reduce.as_deref_mut(), saved_abs_state)
+                        {
+                            r.abstracted.truncate(saved_len);
+                            r.used_abstracted = saved_used;
+                        }
+                        self.traits.last_eq_rejection_hint = Some(format!(
+                            "structural `Eq` expansion exceeded maximum dictionary size ({} nodes); write an explicit `impl Eq` for the enclosing type",
+                            MAX_EQ_DICT_NODES
+                        ));
+                        return Ok(None);
+                    }
                     if capture_deps {
                         if self.traits.session_use_impl_indices.contains(&idx) {
                             self.mark_session_dep_capture_overflow();
@@ -3197,12 +3978,14 @@ impl Unifier {
                             );
                         }
                         self.record_session_ty_deps(target);
-                        for tag in &eff_tags {
+                        for tag in &imp_arc.effect_tags {
                             self.record_session_effect_tag_lookup(tag);
                         }
                         if is_local_origin {
-                            if let Some(captured) =
-                                self.scopes.session_impl_deps.get(&dict_field_name)
+                            if let Some(captured) = self
+                                .scopes
+                                .session_impl_deps
+                                .get(&imp_arc.dict_field_name)
                             {
                                 Self::record_session_captured_deps_on(
                                     &mut self.scopes.session_dep_capture_stack,
@@ -3213,16 +3996,25 @@ impl Unifier {
                     }
                     if let Some(w_eff) = wanted_eff {
                         let impl_eff = combine_impl_effect_row(
-                            eff_tags,
-                            eff_tail_var.map(|i| &eff_rows[i]),
+                            imp_arc.effect_tags.clone(),
+                            imp_arc.effect_tail_var.map(|i| &eff_rows[i]),
                             self,
                         );
                         self.check_effect_subtype(&impl_eff, w_eff, span)?;
+                    } else if !imp_arc.effect_tags.is_empty() || imp_arc.effect_tail_var.is_some() {
+                        let impl_eff = combine_impl_effect_row(
+                            imp_arc.effect_tags.clone(),
+                            imp_arc.effect_tail_var.map(|i| &eff_rows[i]),
+                            self,
+                        );
+                        self.check_effect_subtype(&impl_eff, &EffectRow::Empty, span)?;
                     }
-                    let expr = if sub_dicts.is_empty() {
-                        DictExpr::ImplRef(access)
+                    let expr = if is_canonical_collapse {
+                        DictExpr::CanonicalEq
+                    } else if sub_dicts.is_empty() {
+                        DictExpr::ImplRef(imp_arc.access.clone())
                     } else {
-                        DictExpr::ImplApp(access, sub_dicts)
+                        DictExpr::ImplApp(imp_arc.access.clone(), sub_dicts)
                     };
                     return Ok(Some((expr, uses_sink)));
                 }
@@ -3232,10 +4024,3885 @@ impl Unifier {
                     r.abstracted.truncate(saved_len);
                     r.used_abstracted = saved_used;
                 }
+                if eq_ctx.dict_limit_exceeded {
+                    return Ok(None);
+                }
+                eq_ctx.dict_nodes = saved_dict_nodes;
+                match saved_cycles {
+                    Some(prev) => eq_ctx.cycle_targets = prev,
+                    None => eq_ctx.cycle_targets.clear(),
+                }
+            }
+            if is_non_prelude_canon_eq {
+                saw_non_prelude_canonical_eq_later = true;
             }
         }
 
+        // 5. Priority 2 structural fallback for canonical `trait Eq` (ONLY when
+        //    no explicit in-scope canonical `impl Eq` head matched above and no
+        //    in-scope non-prelude canonical `impl Eq` overlaps `target`,
+        //    preserving lexically scoped non-orphan coherence).
+        if trait_name == "Eq"
+            && eq_ctx.eq_sig_filter == EqSigFilter::CanonicalOnly
+            && !matched_canonical_eq_impl_head
+        {
+            if !matches!(
+                target,
+                Ty::Function { .. }
+                    | Ty::EffectHandle { .. }
+                    | Ty::Regex
+                    | Ty::FloatArray
+                    | Ty::Skolem(_, _)
+                    | Ty::Var(_)
+                    | Ty::Never
+            ) {
+                if let Some(overlapping_imp) =
+                    self.find_overlapping_canonical_eq_impl_from(target, 0, span)?
+                {
+                    if self.traits.last_eq_rejection_hint.is_none() {
+                        self.traits.last_eq_rejection_hint = Some(format!(
+                            "structural `Eq` for `{}` is blocked by overlapping specialized `impl Eq for {}` in scope; write an explicit `impl Eq` or add a concrete type annotation",
+                            target, overlapping_imp.target_template
+                        ));
+                    }
+                    return Ok(None);
+                }
+            }
+            return self.solve_eq_structural(target, reduce, span, depth, eq_ctx);
+        }
+
         Ok(None)
+    }
+
+    /// Post-expansion check rejecting forbidden set-theoretic and singleton
+    /// target types inside `impl` headers, sharing a single bounded
+    /// [`RepWalkCtx`] across all recursive alias and contract expansions.
+    fn ty_contains_forbidden_impl_type(
+        &self,
+        ty: &Ty,
+        ctx: &mut RepWalkCtx,
+        depth: usize,
+    ) -> bool {
+        if depth > 64 || !ctx.tick() {
+            return true;
+        }
+        match ty {
+            Ty::Union(_)
+            | Ty::Intersection(_)
+            | Ty::Neg(_)
+            | Ty::Never
+            | Ty::Singleton(_) => true,
+            Ty::Tuple(xs) => xs
+                .iter()
+                .any(|x| self.ty_contains_forbidden_impl_type(x, ctx, depth + 1)),
+            Ty::List(inner) | Ty::Set(inner) => {
+                self.ty_contains_forbidden_impl_type(inner, ctx, depth + 1)
+            }
+            Ty::Map(k, v) => {
+                self.ty_contains_forbidden_impl_type(k, ctx, depth + 1)
+                    || self.ty_contains_forbidden_impl_type(v, ctx, depth + 1)
+            }
+            Ty::Named(name, args) => {
+                if super::cost::debit_budget(&mut ctx.budget, super::cost::str_cost(name)).is_err()
+                {
+                    return true;
+                }
+                if args
+                    .iter()
+                    .any(|a| self.ty_contains_forbidden_impl_type(a, ctx, depth + 1))
+                {
+                    return true;
+                }
+                if let Some(
+                    super::TypeDef::Alias {
+                        qualified_name,
+                        param_count,
+                        target: pte,
+                        ..
+                    }
+                    | super::TypeDef::Contract {
+                        qualified_name,
+                        param_count,
+                        base: pte,
+                        ..
+                    },
+                ) = self.lookup_canonical_type_def(name)
+                {
+                    if *param_count == args.len() {
+                        let qname: &str = qualified_name.as_str();
+                        if super::cost::debit_budget(&mut ctx.budget, super::cost::str_cost(qname))
+                            .is_err()
+                        {
+                            return true;
+                        }
+                        if !ctx.visited.insert(qname.to_string()) {
+                            return true;
+                        }
+                        let forbidden = match self.resolve_portable_ty_pure(pte, args, 0, ctx) {
+                            Some(exp) => self.ty_contains_forbidden_impl_type(&exp, ctx, depth + 1),
+                            None => true,
+                        };
+                        ctx.visited.remove(qname);
+                        return forbidden;
+                    }
+                }
+                false
+            }
+            Ty::Record(row) | Ty::Variant(row) => {
+                let mut cur = row;
+                while let FieldRow::Extend { ty: fty, tail, .. } = cur {
+                    if !ctx.tick() {
+                        return true;
+                    }
+                    if self.ty_contains_forbidden_impl_type(fty, ctx, depth + 1) {
+                        return true;
+                    }
+                    cur = tail;
+                }
+                false
+            }
+            Ty::Function { arg, ret, .. } | Ty::EffectHandle { arg, ret, .. } => {
+                self.ty_contains_forbidden_impl_type(arg, ctx, depth + 1)
+                    || self.ty_contains_forbidden_impl_type(ret, ctx, depth + 1)
+            }
+            Ty::Unit
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::Bool
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::FloatArray
+            | Ty::Regex
+            | Ty::Var(_)
+            | Ty::Skolem(_, _) => false,
+            _ => true,
+        }
+    }
+
+    /// Computes the string-weighted scan cost of examining the top-level heads
+    /// `(a, b)`, charging `1` plus [`super::cost::str_cost`] for any
+    /// `Ty::Named` head or `Ty::EffectHandle` tag on either side.
+    pub(super) fn eq_head_scan_cost(a: &Ty, b: &Ty) -> usize {
+        #[inline]
+        fn head_str_cost(ty: &Ty) -> usize {
+            match ty {
+                Ty::Named(n, _) => super::cost::str_cost(n),
+                Ty::EffectHandle { tag, .. } => super::cost::str_cost(&tag.name),
+                _ => 0,
+            }
+        }
+        1usize
+            .saturating_add(head_str_cost(a))
+            .saturating_add(head_str_cost(b))
+    }
+
+    #[inline]
+    fn is_transparent_named(&self, name: &str) -> bool {
+        matches!(
+            self.lookup_canonical_type_def(name),
+            Some(super::TypeDef::Alias { .. } | super::TypeDef::Contract { .. })
+        )
+    }
+
+    /// Cheap `O(1)` top-level head-compatibility pre-check for canonical `Eq`
+    /// overlap testing so disjoint concrete `impl Eq` targets fail without
+    /// allocating substitution tables or cloning target subtrees.
+    fn eq_overlap_heads_may_match(&self, a: &Ty, b: &Ty) -> bool {
+        let a_base;
+        let a = match a {
+            Ty::Singleton(s) => {
+                a_base = s.base_ty();
+                &a_base
+            }
+            other => other,
+        };
+        let b_base;
+        let b = match b {
+            Ty::Singleton(s) => {
+                b_base = s.base_ty();
+                &b_base
+            }
+            other => other,
+        };
+        match (a, b) {
+            (
+                Ty::Var(_)
+                | Ty::Skolem(_, _)
+                | Ty::Never
+                | Ty::Union(_)
+                | Ty::Intersection(_)
+                | Ty::Neg(_),
+                _,
+            )
+            | (
+                _,
+                Ty::Var(_)
+                | Ty::Skolem(_, _)
+                | Ty::Never
+                | Ty::Union(_)
+                | Ty::Intersection(_)
+                | Ty::Neg(_),
+            ) => true,
+            (Ty::Named(n, _), _) if self.is_transparent_named(n) => true,
+            (_, Ty::Named(n, _)) if self.is_transparent_named(n) => true,
+            (Ty::Unit, Ty::Unit)
+            | (Ty::Int, Ty::Int)
+            | (Ty::Float, Ty::Float)
+            | (Ty::Rat, Ty::Rat)
+            | (Ty::Bool, Ty::Bool)
+            | (Ty::String, Ty::String)
+            | (Ty::Keyword, Ty::Keyword)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::FloatArray, Ty::FloatArray)
+            | (Ty::Regex, Ty::Regex)
+            | (Ty::List(_), Ty::List(_))
+            | (Ty::Set(_), Ty::Set(_))
+            | (Ty::Map(_, _), Ty::Map(_, _))
+            | (Ty::Record(_), Ty::Record(_))
+            | (Ty::Variant(_), Ty::Variant(_))
+            | (Ty::Function { .. }, Ty::Function { .. })
+            | (
+                Ty::Function { .. },
+                Ty::Set(_) | Ty::Keyword | Ty::Regex | Ty::EffectHandle { .. } | Ty::Variant(_),
+            )
+            | (
+                Ty::Set(_) | Ty::Keyword | Ty::Regex | Ty::EffectHandle { .. } | Ty::Variant(_),
+                Ty::Function { .. },
+            ) => true,
+            (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() == ys.len(),
+            (Ty::Named(n1, a1), Ty::Named(n2, a2)) => {
+                a1.len() == a2.len() && self.named_types_match(n1, n2)
+            }
+            (Ty::Record(_), Ty::Named(n, _)) | (Ty::Named(n, _), Ty::Record(_)) => {
+                matches!(
+                    self.lookup_canonical_type_def(n),
+                    Some(super::TypeDef::Record(rdef)) if !(rdef.is_opaque && rdef.sealed)
+                )
+            }
+            (Ty::Variant(_), Ty::Named(n, _)) | (Ty::Named(n, _), Ty::Variant(_)) => {
+                match self.lookup_canonical_type_def(n) {
+                    Some(super::TypeDef::Adt(adt)) => !(adt.is_opaque && adt.sealed),
+                    Some(_) => false,
+                    None => true,
+                }
+            }
+            (Ty::Function { .. }, Ty::Named(n, _))
+            | (Ty::Named(n, _), Ty::Function { .. }) => match self.lookup_canonical_type_def(n) {
+                Some(super::TypeDef::Adt(_)) => true,
+                Some(_) => false,
+                None => !matches!(
+                    crate::common::nominal_display_name(n),
+                    "Secret-Bytes" | "UserData"
+                ),
+            },
+            (Ty::EffectHandle { tag: t1, .. }, Ty::EffectHandle { tag: t2, .. }) => t1 == t2,
+            _ => false,
+        }
+    }
+
+    /// Checks whether any in-scope non-prelude canonical `impl Eq` at bucket
+    /// index `>= min_pos` overlaps `target` (treating unbound `Ty::Var`, rigid
+    /// `Ty::Skolem`, and `Ty::Never` conservatively, widening singletons,
+    /// peeling aliases, and checking union members soundly). Returns the first
+    /// overlapping `impl` (`Arc<ImplDef>`) if found so older generic `impl Eq`
+    /// matches (Step 4) and structural `Eq` fallback (Step 5) are blocked
+    /// without cloning `target_template`.
+    fn find_overlapping_canonical_eq_impl_from(
+        &mut self,
+        target: &Ty,
+        min_pos: usize,
+        span: &Span,
+    ) -> Result<Option<Arc<ImplDef>>, Syntax> {
+        if self.traits.custom_canonical_eq_count == 0 {
+            return Ok(None);
+        }
+        let bucket_len = self
+            .traits
+            .impl_by_trait
+            .get("Eq")
+            .map_or(0, Vec::len);
+        if min_pos >= bucket_len {
+            return Ok(None);
+        }
+
+        let (norm_target, _) = self.normalize_target_for_eq_overlap(target, span)?;
+        for pos in (min_pos..bucket_len).rev() {
+            let idx = self.traits.impl_by_trait.get("Eq").unwrap()[pos];
+            let (check_imp, scan_cost) = {
+                let imp = &self.traits.impl_defs[idx];
+                if !imp.has_canonical_eq_sig || imp.is_canonical_eq {
+                    (false, 1usize)
+                } else {
+                    (
+                        true,
+                        Self::eq_head_scan_cost(&imp.target_template, &norm_target),
+                    )
+                }
+            };
+            super::cost::charge_unify_steps(
+                &mut self.limits.unify_steps,
+                scan_cost,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if !check_imp {
+                continue;
+            }
+            let may_overlap = {
+                let imp = &self.traits.impl_defs[idx];
+                self.eq_overlap_heads_may_match(&imp.target_template, &norm_target)
+            };
+            if !may_overlap {
+                continue;
+            }
+            let imp_arc = Arc::clone(&self.traits.impl_defs[idx]);
+            if self.canonical_eq_impl_overlaps_target(
+                &imp_arc.target_template,
+                &norm_target,
+                span,
+            )? {
+                return Ok(Some(imp_arc));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Normalizes `target` into `(norm_ty, param_count)` for canonical `Eq`
+    /// overlap checking: maps each distinct unbound `Ty::Var` and rigid
+    /// `Ty::Skolem` to a distinct contiguous `Ty::Var(0..param_count)`, widens
+    /// singletons to their base types, peels double negations, and expands
+    /// aliases/contracts with cycle and budget guards (failing closed to a
+    /// fresh wildcard on cycles or budget exhaustion).
+    fn normalize_target_for_eq_overlap(
+        &mut self,
+        target: &Ty,
+        span: &Span,
+    ) -> Result<(Ty, usize), Syntax> {
+        struct NormState {
+            var_map: HashMap<TyVarId, usize>,
+            skolem_map: HashMap<u64, usize>,
+            next_param: usize,
+            visiting_aliases: HashSet<String>,
+            rep_budget: usize,
+        }
+        impl NormState {
+            fn fresh_wildcard(&mut self) -> Ty {
+                let id = self.next_param;
+                self.next_param += 1;
+                Ty::Var(TyVarId(id))
+            }
+        }
+        type FlatFieldRowRefs<'a> = (BTreeMap<&'a str, &'a Ty>, Option<RowVarId>);
+        fn flatten_field_row_refs_live<'a>(
+            u: &'a Unifier,
+            row: &'a FieldRow,
+            st: &mut NormState,
+            unify_steps: &mut usize,
+            span: &Span,
+        ) -> Result<Option<FlatFieldRowRefs<'a>>, Syntax> {
+            let mut fields: BTreeMap<&'a str, &'a Ty> = BTreeMap::new();
+            let mut seen_vars: HashSet<RowVarId> = HashSet::new();
+            let mut cur = row;
+            loop {
+                match cur {
+                    FieldRow::Empty => return Ok(Some((fields, None))),
+                    FieldRow::Var(id) => match u.arena.row_vars.get(id.0) {
+                        Some(super::RowVarState::LinkField(next)) => {
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                1,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut st.rep_budget, 1).is_err() {
+                                return Ok(None);
+                            }
+                            if !seen_vars.insert(*id) {
+                                return Ok(None);
+                            }
+                            cur = next;
+                        }
+                        Some(
+                            super::RowVarState::UnboundField { .. }
+                            | super::RowVarState::SkolemField { .. },
+                        )
+                        | None => return Ok(Some((fields, Some(*id)))),
+                        _ => return Ok(None),
+                    },
+                    FieldRow::Extend { label, ty, tail } => {
+                        let step = super::cost::str_cost(label);
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            step,
+                            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                            span,
+                        )?;
+                        if super::cost::debit_budget(&mut st.rep_budget, step).is_err() {
+                            return Ok(None);
+                        }
+                        fields.entry(label.as_str()).or_insert(ty.as_ref());
+                        cur = tail;
+                    }
+                }
+            }
+        }
+        fn go(
+            u: &Unifier,
+            ty: &Ty,
+            st: &mut NormState,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<Ty, Syntax> {
+            super::cost::charge_unify_steps(
+                unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if depth > 32 || st.rep_budget == 0 {
+                return Ok(st.fresh_wildcard());
+            }
+            st.rep_budget -= 1;
+            match u.prune_ty_ref(ty) {
+                Ty::Var(id) => {
+                    let mapped = *st.var_map.entry(*id).or_insert_with(|| {
+                        let k = st.next_param;
+                        st.next_param += 1;
+                        k
+                    });
+                    Ok(Ty::Var(TyVarId(mapped)))
+                }
+                Ty::Skolem(id, _) => {
+                    let mapped = *st.skolem_map.entry(*id).or_insert_with(|| {
+                        let k = st.next_param;
+                        st.next_param += 1;
+                        k
+                    });
+                    Ok(Ty::Var(TyVarId(mapped)))
+                }
+                Ty::Singleton(s) => Ok(s.base_ty()),
+                Ty::Neg(inner) => {
+                    if let Ty::Neg(pos) = u.prune_ty_ref(inner) {
+                        go(u, pos, st, unify_steps, span, depth + 1)
+                    } else {
+                        Ok(Ty::Neg(Box::new(go(
+                            u,
+                            inner,
+                            st,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )?)))
+                    }
+                }
+                Ty::List(e) => Ok(Ty::List(Box::new(go(
+                    u,
+                    e,
+                    st,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                )?))),
+                Ty::Set(e) => Ok(Ty::Set(Box::new(go(
+                    u,
+                    e,
+                    st,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                )?))),
+                Ty::Map(k, v) => Ok(Ty::Map(
+                    Box::new(go(u, k, st, unify_steps, span, depth + 1)?),
+                    Box::new(go(u, v, st, unify_steps, span, depth + 1)?),
+                )),
+                Ty::Tuple(xs) => {
+                    let mut out = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        out.push(go(u, x, st, unify_steps, span, depth + 1)?);
+                    }
+                    Ok(Ty::Tuple(out))
+                }
+                Ty::Union(xs) => {
+                    let mut out = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        out.push(go(u, x, st, unify_steps, span, depth + 1)?);
+                    }
+                    Ok(Ty::Union(out))
+                }
+                Ty::Intersection(xs) => {
+                    let mut out = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        out.push(go(u, x, st, unify_steps, span, depth + 1)?);
+                    }
+                    Ok(Ty::Intersection(out))
+                }
+                Ty::Record(row) => {
+                    let Some((fields, tail)) =
+                        flatten_field_row_refs_live(u, row, st, unify_steps, span)?
+                    else {
+                        return Ok(st.fresh_wildcard());
+                    };
+                    let mut mapped = BTreeMap::new();
+                    for (k, v) in fields {
+                        let norm_v = go(u, v, st, unify_steps, span, depth + 1)?;
+                        mapped.insert(k.to_string(), norm_v);
+                    }
+                    Ok(Ty::Record(FieldRow::from_fields(mapped, tail)))
+                }
+                Ty::Variant(row) => {
+                    let Some((fields, tail)) =
+                        flatten_field_row_refs_live(u, row, st, unify_steps, span)?
+                    else {
+                        return Ok(st.fresh_wildcard());
+                    };
+                    let mut mapped = BTreeMap::new();
+                    for (k, v) in fields {
+                        let norm_v = go(u, v, st, unify_steps, span, depth + 1)?;
+                        mapped.insert(k.to_string(), norm_v);
+                    }
+                    Ok(Ty::Variant(FieldRow::from_fields(mapped, tail)))
+                }
+                Ty::Function { arg, ret, .. } => Ok(Ty::Function {
+                    arg: Box::new(go(u, arg, st, unify_steps, span, depth + 1)?),
+                    ret: Box::new(go(u, ret, st, unify_steps, span, depth + 1)?),
+                    effect: EffectRow::Empty,
+                }),
+                Ty::EffectHandle { tag, arg, ret } => {
+                    let tag_cost = super::cost::str_cost(&tag.name);
+                    super::cost::charge_unify_steps(
+                        unify_steps,
+                        tag_cost,
+                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                        span,
+                    )?;
+                    if super::cost::debit_budget(&mut st.rep_budget, tag_cost).is_err() {
+                        return Ok(st.fresh_wildcard());
+                    }
+                    Ok(Ty::EffectHandle {
+                        tag: tag.clone(),
+                        arg: Box::new(go(u, arg, st, unify_steps, span, depth + 1)?),
+                        ret: Box::new(go(u, ret, st, unify_steps, span, depth + 1)?),
+                    })
+                }
+                Ty::Named(name, args) => {
+                    let name_cost = super::cost::str_cost(name);
+                    super::cost::charge_unify_steps(
+                        unify_steps,
+                        name_cost,
+                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                        span,
+                    )?;
+                    if super::cost::debit_budget(&mut st.rep_budget, name_cost).is_err() {
+                        return Ok(st.fresh_wildcard());
+                    }
+                    if let Some(
+                        super::TypeDef::Alias {
+                            qualified_name,
+                            param_count,
+                            target: pte,
+                            ..
+                        }
+                        | super::TypeDef::Contract {
+                            qualified_name,
+                            param_count,
+                            base: pte,
+                            ..
+                        },
+                    ) = u.lookup_canonical_type_def(name)
+                    {
+                        if *param_count == args.len() {
+                            let qname: &str = qualified_name.as_str();
+                            let qcost = super::cost::str_cost(qname);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                qcost,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut st.rep_budget, qcost).is_err() {
+                                return Ok(st.fresh_wildcard());
+                            }
+                            if !st.visiting_aliases.insert(qname.to_string()) {
+                                return Ok(st.fresh_wildcard());
+                            }
+                            let before_budget = st.rep_budget;
+                            let mut rep_ctx = RepWalkCtx::with_budget(before_budget);
+                            let expanded = u.resolve_portable_ty_pure(pte, args, 0, &mut rep_ctx);
+                            let rep_consumed = rep_ctx.consumed_steps(before_budget);
+                            st.rep_budget = rep_ctx.budget;
+                            let charge_res = super::cost::charge_unify_steps(
+                                unify_steps,
+                                rep_consumed,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            );
+                            let res = match charge_res {
+                                Err(err) => Err(err),
+                                Ok(()) => match expanded {
+                                    Some(exp_ty) => {
+                                        go(u, &exp_ty, st, unify_steps, span, depth + 1)
+                                    }
+                                    None => Ok(st.fresh_wildcard()),
+                                },
+                            };
+                            st.visiting_aliases.remove(qname);
+                            return res;
+                        }
+                    }
+                    let mut out_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        out_args.push(go(u, a, st, unify_steps, span, depth + 1)?);
+                    }
+                    Ok(Ty::Named(name.clone(), out_args))
+                }
+                other => Ok(other.clone()),
+            }
+        }
+        let mut st = NormState {
+            var_map: HashMap::new(),
+            skolem_map: HashMap::new(),
+            next_param: 0,
+            visiting_aliases: HashSet::new(),
+            rep_budget: TRAIT_REP_WALK_BUDGET,
+        };
+        let mut steps = self.limits.unify_steps;
+        let res = go(self, target, &mut st, &mut steps, span, 0);
+        self.limits.unify_steps = steps;
+        Ok((res?, st.next_param))
+    }
+
+    /// Returns `true` when canonical `impl Eq` target `lhs` and target/query
+    /// `rhs` may overlap under KikkoScript's set-theoretic union subtyping.
+    /// Every `Ty::Var` is treated as an independent wildcard (stateless linear
+    /// overlap), preventing both Direction A union-upcast escapes and Direction
+    /// B polymorphic bypasses across repeated type variables. Bounded by
+    /// `TRAIT_REP_WALK_BUDGET`, `depth <= 32`, and `self.limits.unify_steps`;
+    /// fails closed (`Ok(true)`) on depth or representation-walk exhaustion.
+    pub(super) fn canonical_eq_impl_overlaps_target(
+        &mut self,
+        lhs: &Ty,
+        rhs: &Ty,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        type FlatFieldRowRefs<'a> = (BTreeMap<&'a str, &'a Ty>, Option<RowVarId>);
+        fn flatten_field_row_refs<'a>(
+            row: &'a FieldRow,
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+        ) -> Result<Option<FlatFieldRowRefs<'a>>, Syntax> {
+            let mut fields: BTreeMap<&'a str, &'a Ty> = BTreeMap::new();
+            let mut cur = row;
+            loop {
+                match cur {
+                    FieldRow::Empty => return Ok(Some((fields, None))),
+                    FieldRow::Var(rv) => return Ok(Some((fields, Some(*rv)))),
+                    FieldRow::Extend { label, ty, tail } => {
+                        let step = super::cost::str_cost(label);
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            step,
+                            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                            span,
+                        )?;
+                        if super::cost::debit_budget(&mut ctx.budget, step).is_err() {
+                            return Ok(None);
+                        }
+                        fields.entry(label.as_str()).or_insert(ty.as_ref());
+                        cur = tail;
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn unify_record_named(
+            u: &Unifier,
+            r1: &FieldRow,
+            n2: &str,
+            a2: &[Ty],
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<bool, Syntax> {
+            let Some((f1, t1)) = flatten_field_row_refs(r1, ctx, unify_steps, span)? else {
+                return Ok(true);
+            };
+            let name_step = super::cost::str_cost(n2);
+            super::cost::charge_unify_steps(
+                unify_steps,
+                name_step,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if super::cost::debit_budget(&mut ctx.budget, name_step).is_err() {
+                return Ok(true);
+            }
+            let Some(super::TypeDef::Record(rdef)) = u.lookup_canonical_type_def(n2) else {
+                return Ok(false);
+            };
+            if (rdef.is_opaque && rdef.sealed) || rdef.param_count != a2.len() {
+                return Ok(false);
+            }
+            if t1.is_none() {
+                if rdef.is_opaque || rdef.contract.is_some() || rdef.fields.len() != f1.len() {
+                    return Ok(false);
+                }
+            } else if rdef.fields.len() < f1.len() {
+                return Ok(false);
+            }
+            if f1.len() <= 1 {
+                for (&k, &v1) in &f1 {
+                    let mut found_fte: Option<&PortableTypeExpr> = None;
+                    for (fk, fte) in &rdef.fields {
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            1,
+                            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                            span,
+                        )?;
+                        if !ctx.tick() {
+                            return Ok(true);
+                        }
+                        if fk.len() == k.len() {
+                            let extra = fk.len() / 64;
+                            if extra > 0 {
+                                super::cost::charge_unify_steps(
+                                    unify_steps,
+                                    extra,
+                                    "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                    span,
+                                )?;
+                                if super::cost::debit_budget(&mut ctx.budget, extra).is_err() {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        if ctx.str_eq(fk.as_str(), k) {
+                            found_fte = Some(fte);
+                            break;
+                        }
+                    }
+                    let Some(fte) = found_fte else {
+                        return Ok(false);
+                    };
+                    let Some(v2) = u.resolve_portable_ty_pure(fte, a2, 0, ctx) else {
+                        return Ok(true);
+                    };
+                    if !types_overlap_eq(u, v1, &v2, ctx, unify_steps, span, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                return Ok(true);
+            }
+            let mut index_cost = 0usize;
+            for (fk, _) in &rdef.fields {
+                let step = super::cost::str_cost(fk);
+                super::cost::charge_unify_steps(
+                    unify_steps,
+                    step,
+                    "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                    span,
+                )?;
+                index_cost = index_cost.saturating_add(step);
+                if index_cost > ctx.budget {
+                    ctx.budget = 0;
+                    return Ok(true);
+                }
+            }
+            ctx.budget -= index_cost;
+            let mut field_index: HashMap<&str, &PortableTypeExpr> = HashMap::new();
+            for (fk, fte) in &rdef.fields {
+                field_index.entry(fk.as_str()).or_insert(fte);
+            }
+            for (&k, &v1) in &f1 {
+                let lookup_step = super::cost::str_cost(k);
+                super::cost::charge_unify_steps(
+                    unify_steps,
+                    lookup_step,
+                    "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                    span,
+                )?;
+                if super::cost::debit_budget(&mut ctx.budget, lookup_step).is_err() {
+                    return Ok(true);
+                }
+                let Some(&fte) = field_index.get(k) else {
+                    return Ok(false);
+                };
+                let Some(v2) = u.resolve_portable_ty_pure(fte, a2, 0, ctx) else {
+                    return Ok(true);
+                };
+                if !types_overlap_eq(u, v1, &v2, ctx, unify_steps, span, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn unify_variant_named(
+            u: &Unifier,
+            row: &FieldRow,
+            n2: &str,
+            a2: &[Ty],
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<bool, Syntax> {
+            let name_step = super::cost::str_cost(n2);
+            super::cost::charge_unify_steps(
+                unify_steps,
+                name_step,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if super::cost::debit_budget(&mut ctx.budget, name_step).is_err() {
+                return Ok(true);
+            }
+            let adt = match u.lookup_canonical_type_def(n2) {
+                Some(super::TypeDef::Adt(adt)) => adt,
+                Some(_) => return Ok(false),
+                None => return Ok(true),
+            };
+            if (adt.is_opaque && adt.sealed) || adt.param_count != a2.len() {
+                return Ok(false);
+            }
+            let Some((fields, tail)) = flatten_field_row_refs(row, ctx, unify_steps, span)? else {
+                return Ok(true);
+            };
+            if fields.is_empty() && tail.is_none() {
+                return Ok(true);
+            }
+            for (ctor_name, payload_opt) in &adt.constructors {
+                let step = super::cost::str_cost(ctor_name);
+                super::cost::charge_unify_steps(
+                    unify_steps,
+                    step,
+                    "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                    span,
+                )?;
+                if super::cost::debit_budget(&mut ctx.budget, step).is_err() {
+                    return Ok(true);
+                }
+                if let Some(&v_payload) = fields.get(ctor_name.as_str()) {
+                    let ctor_payload = match payload_opt {
+                        None => Ty::Unit,
+                        Some(pte) => {
+                            let Some(resolved) = u.resolve_portable_ty_pure(pte, a2, 0, ctx) else {
+                                return Ok(true);
+                            };
+                            resolved
+                        }
+                    };
+                    if types_overlap_eq(
+                        u,
+                        v_payload,
+                        &ctor_payload,
+                        ctx,
+                        unify_steps,
+                        span,
+                        depth + 1,
+                    )? {
+                        return Ok(true);
+                    }
+                } else if tail.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn ty_overlaps_open_singleton_variant(
+            u: &Unifier,
+            tag: &str,
+            fa: &Ty,
+            fr: &Ty,
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<bool, Syntax> {
+            super::cost::charge_unify_steps(
+                unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if depth > 32 || !ctx.tick() {
+                return Ok(true);
+            }
+            match fr {
+                Ty::Var(_) | Ty::Skolem(_, _) | Ty::Never => Ok(true),
+                Ty::Neg(inner) => {
+                    if let Ty::Neg(pos) = inner.as_ref() {
+                        ty_overlaps_open_singleton_variant(
+                            u,
+                            tag,
+                            fa,
+                            pos,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Ty::Union(ms) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if ty_overlaps_open_singleton_variant(
+                            u,
+                            tag,
+                            fa,
+                            m,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                Ty::Intersection(ms) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if !ty_overlaps_open_singleton_variant(
+                            u,
+                            tag,
+                            fa,
+                            m,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                Ty::Variant(r2) => {
+                    let Some((f2, t2)) = flatten_field_row_refs(r2, ctx, unify_steps, span)? else {
+                        return Ok(true);
+                    };
+                    if f2.is_empty() && t2.is_none() {
+                        return Ok(true);
+                    }
+                    let tag_step = super::cost::str_cost(tag);
+                    super::cost::charge_unify_steps(
+                        unify_steps,
+                        tag_step,
+                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                        span,
+                    )?;
+                    if super::cost::debit_budget(&mut ctx.budget, tag_step).is_err() {
+                        return Ok(true);
+                    }
+                    if let Some(&v2) = f2.get(tag) {
+                        types_overlap_eq(u, fa, v2, ctx, unify_steps, span, depth + 1)
+                    } else {
+                        Ok(t2.is_some())
+                    }
+                }
+                Ty::Named(n2, a2) => {
+                    let name_step = super::cost::str_cost(n2);
+                    super::cost::charge_unify_steps(
+                        unify_steps,
+                        name_step,
+                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                        span,
+                    )?;
+                    if super::cost::debit_budget(&mut ctx.budget, name_step).is_err() {
+                        return Ok(true);
+                    }
+                    match u.lookup_canonical_type_def(n2) {
+                        Some(
+                            super::TypeDef::Alias {
+                                qualified_name,
+                                param_count,
+                                target: pte,
+                                ..
+                            }
+                            | super::TypeDef::Contract {
+                                qualified_name,
+                                param_count,
+                                base: pte,
+                                ..
+                            },
+                        ) if *param_count == a2.len() => {
+                            let qname: &str = qualified_name.as_str();
+                            let qstep = super::cost::str_cost(qname);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                qstep,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut ctx.budget, qstep).is_err() {
+                                return Ok(true);
+                            }
+                            if !ctx.visited.insert(qname.to_string()) {
+                                return Ok(true);
+                            }
+                            let res = match u.resolve_portable_ty_pure(pte, a2, 0, ctx) {
+                                Some(exp) => ty_overlaps_open_singleton_variant(
+                                    u,
+                                    tag,
+                                    fa,
+                                    &exp,
+                                    ctx,
+                                    unify_steps,
+                                    span,
+                                    depth + 1,
+                                ),
+                                None => Ok(true),
+                            };
+                            ctx.visited.remove(qname);
+                            res
+                        }
+                        Some(super::TypeDef::Adt(adt)) => {
+                            if (adt.is_opaque && adt.sealed) || adt.param_count != a2.len() {
+                                return Ok(false);
+                            }
+                            let tag_step = super::cost::str_cost(tag);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                tag_step,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut ctx.budget, tag_step).is_err() {
+                                return Ok(true);
+                            }
+                            match adt.constructors.get(tag) {
+                                None => Ok(false),
+                                Some(None) => types_overlap_eq(
+                                    u,
+                                    fa,
+                                    &Ty::Unit,
+                                    ctx,
+                                    unify_steps,
+                                    span,
+                                    depth + 1,
+                                ),
+                                Some(Some(pte)) => {
+                                    let Some(ctor_payload) =
+                                        u.resolve_portable_ty_pure(pte, a2, 0, ctx)
+                                    else {
+                                        return Ok(true);
+                                    };
+                                    types_overlap_eq(
+                                        u,
+                                        fa,
+                                        &ctor_payload,
+                                        ctx,
+                                        unify_steps,
+                                        span,
+                                        depth + 1,
+                                    )
+                                }
+                            }
+                        }
+                        Some(_) => Ok(false),
+                        None => Ok(!matches!(
+                            crate::common::nominal_display_name(n2),
+                            "Secret-Bytes" | "UserData"
+                        )),
+                    }
+                }
+                Ty::Function {
+                    arg: fa2, ret: fr2, ..
+                } => Ok(types_overlap_eq(
+                    u,
+                    fa,
+                    &Ty::Unit,
+                    ctx,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                )? && ty_overlaps_open_singleton_variant(
+                    u,
+                    tag,
+                    fa2,
+                    fr2,
+                    ctx,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                )?),
+                _ => Ok(false),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn ty_overlaps_any_unseen_open_variant(
+            u: &Unifier,
+            seen_tags: &BTreeMap<&str, &Ty>,
+            fa: &Ty,
+            fr: &Ty,
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<bool, Syntax> {
+            super::cost::charge_unify_steps(
+                unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if depth > 32 || !ctx.tick() {
+                return Ok(true);
+            }
+            match fr {
+                Ty::Var(_) | Ty::Skolem(_, _) | Ty::Never => Ok(true),
+                Ty::Neg(inner) => {
+                    if let Ty::Neg(pos) = inner.as_ref() {
+                        ty_overlaps_any_unseen_open_variant(
+                            u,
+                            seen_tags,
+                            fa,
+                            pos,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Ty::Union(ms) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if ty_overlaps_any_unseen_open_variant(
+                            u,
+                            seen_tags,
+                            fa,
+                            m,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                Ty::Intersection(ms) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if !ty_overlaps_any_unseen_open_variant(
+                            u,
+                            seen_tags,
+                            fa,
+                            m,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                Ty::Singleton(s) => {
+                    let base = s.base_ty();
+                    ty_overlaps_any_unseen_open_variant(
+                        u,
+                        seen_tags,
+                        fa,
+                        &base,
+                        ctx,
+                        unify_steps,
+                        span,
+                        depth + 1,
+                    )
+                }
+                Ty::Variant(r2) => {
+                    let Some((f2, t2)) = flatten_field_row_refs(r2, ctx, unify_steps, span)? else {
+                        return Ok(true);
+                    };
+                    if (f2.is_empty() && t2.is_none()) || t2.is_some() {
+                        return Ok(true);
+                    }
+                    for (&k2, &v2) in &f2 {
+                        let tag_step = 1usize.saturating_add(super::cost::str_cost(k2));
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            tag_step,
+                            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                            span,
+                        )?;
+                        if super::cost::debit_budget(&mut ctx.budget, tag_step).is_err() {
+                            return Ok(true);
+                        }
+                        if !seen_tags.contains_key(k2)
+                            && types_overlap_eq(u, v2, fa, ctx, unify_steps, span, depth + 1)?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                Ty::Named(n2, a2) => {
+                    let name_step = super::cost::str_cost(n2);
+                    super::cost::charge_unify_steps(
+                        unify_steps,
+                        name_step,
+                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                        span,
+                    )?;
+                    if super::cost::debit_budget(&mut ctx.budget, name_step).is_err() {
+                        return Ok(true);
+                    }
+                    match u.lookup_canonical_type_def(n2) {
+                        Some(
+                            super::TypeDef::Alias {
+                                qualified_name,
+                                param_count,
+                                target: pte,
+                                ..
+                            }
+                            | super::TypeDef::Contract {
+                                qualified_name,
+                                param_count,
+                                base: pte,
+                                ..
+                            },
+                        ) if *param_count == a2.len() => {
+                            let qname: &str = qualified_name.as_str();
+                            let qstep = super::cost::str_cost(qname);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                qstep,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut ctx.budget, qstep).is_err() {
+                                return Ok(true);
+                            }
+                            if !ctx.visited.insert(qname.to_string()) {
+                                return Ok(true);
+                            }
+                            let res = match u.resolve_portable_ty_pure(pte, a2, 0, ctx) {
+                                Some(exp) => ty_overlaps_any_unseen_open_variant(
+                                    u,
+                                    seen_tags,
+                                    fa,
+                                    &exp,
+                                    ctx,
+                                    unify_steps,
+                                    span,
+                                    depth + 1,
+                                ),
+                                None => Ok(true),
+                            };
+                            ctx.visited.remove(qname);
+                            res
+                        }
+                        Some(super::TypeDef::Adt(adt)) => {
+                            if (adt.is_opaque && adt.sealed) || adt.param_count != a2.len() {
+                                return Ok(false);
+                            }
+                            for (ctor_name, payload_opt) in &adt.constructors {
+                                let ctor_step =
+                                    1usize.saturating_add(super::cost::str_cost(ctor_name));
+                                super::cost::charge_unify_steps(
+                                    unify_steps,
+                                    ctor_step,
+                                    "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                    span,
+                                )?;
+                                if super::cost::debit_budget(&mut ctx.budget, ctor_step).is_err() {
+                                    return Ok(true);
+                                }
+                                if !seen_tags.contains_key(ctor_name.as_str()) {
+                                    let ctor_payload = match payload_opt {
+                                        None => Ty::Unit,
+                                        Some(pte) => {
+                                            let Some(resolved) =
+                                                u.resolve_portable_ty_pure(pte, a2, 0, ctx)
+                                            else {
+                                                return Ok(true);
+                                            };
+                                            resolved
+                                        }
+                                    };
+                                    if types_overlap_eq(
+                                        u,
+                                        &ctor_payload,
+                                        fa,
+                                        ctx,
+                                        unify_steps,
+                                        span,
+                                        depth + 1,
+                                    )? {
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                            Ok(false)
+                        }
+                        Some(_) => Ok(false),
+                        None => Ok(!matches!(
+                            crate::common::nominal_display_name(n2),
+                            "Secret-Bytes" | "UserData"
+                        )),
+                    }
+                }
+                Ty::Function {
+                    arg: fa2, ret: fr2, ..
+                } => Ok(types_overlap_eq(
+                    u,
+                    fa,
+                    &Ty::Unit,
+                    ctx,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                )? && ty_overlaps_any_unseen_open_variant(
+                    u,
+                    seen_tags,
+                    fa2,
+                    fr2,
+                    ctx,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                )?),
+                _ => Ok(false),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn ty_overlaps_sealed_adt_ctor(
+            u: &Unifier,
+            owner_name: &str,
+            ctor_name: Option<&str>,
+            fa: &Ty,
+            fr: &Ty,
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<bool, Syntax> {
+            super::cost::charge_unify_steps(
+                unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if depth > 32 || !ctx.tick() {
+                return Ok(true);
+            }
+            match fr {
+                Ty::Var(_) | Ty::Skolem(_, _) | Ty::Never => Ok(true),
+                Ty::Neg(inner) => {
+                    if let Ty::Neg(pos) = inner.as_ref() {
+                        ty_overlaps_sealed_adt_ctor(
+                            u,
+                            owner_name,
+                            ctor_name,
+                            fa,
+                            pos,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Ty::Union(ms) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if ty_overlaps_sealed_adt_ctor(
+                            u,
+                            owner_name,
+                            ctor_name,
+                            fa,
+                            m,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                Ty::Intersection(ms) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if !ty_overlaps_sealed_adt_ctor(
+                            u,
+                            owner_name,
+                            ctor_name,
+                            fa,
+                            m,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                Ty::Singleton(_) => Ok(false),
+                Ty::Function {
+                    arg: fa2, ret: fr2, ..
+                } => Ok(types_overlap_eq(
+                    u,
+                    fa,
+                    &Ty::Unit,
+                    ctx,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                )? && ty_overlaps_sealed_adt_ctor(
+                    u,
+                    owner_name,
+                    ctor_name,
+                    fa2,
+                    fr2,
+                    ctx,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                )?),
+                Ty::Named(n2, a2) => {
+                    let name_step = super::cost::str_cost(n2);
+                    super::cost::charge_unify_steps(
+                        unify_steps,
+                        name_step,
+                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                        span,
+                    )?;
+                    if super::cost::debit_budget(&mut ctx.budget, name_step).is_err() {
+                        return Ok(true);
+                    }
+                    match u.lookup_canonical_type_def(n2) {
+                        Some(
+                            super::TypeDef::Alias {
+                                qualified_name,
+                                param_count,
+                                target: pte,
+                                ..
+                            }
+                            | super::TypeDef::Contract {
+                                qualified_name,
+                                param_count,
+                                base: pte,
+                                ..
+                            },
+                        ) if *param_count == a2.len() => {
+                            let qname: &str = qualified_name.as_str();
+                            let qstep = super::cost::str_cost(qname);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                qstep,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut ctx.budget, qstep).is_err() {
+                                return Ok(true);
+                            }
+                            if !ctx.visited.insert(qname.to_string()) {
+                                return Ok(true);
+                            }
+                            let res = match u.resolve_portable_ty_pure(pte, a2, 0, ctx) {
+                                Some(exp) => ty_overlaps_sealed_adt_ctor(
+                                    u,
+                                    owner_name,
+                                    ctor_name,
+                                    fa,
+                                    &exp,
+                                    ctx,
+                                    unify_steps,
+                                    span,
+                                    depth + 1,
+                                ),
+                                None => Ok(true),
+                            };
+                            ctx.visited.remove(qname);
+                            res
+                        }
+                        Some(super::TypeDef::Adt(adt)) if adt.param_count == a2.len() => {
+                            let owner_step = super::cost::str_cost(owner_name);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                owner_step,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut ctx.budget, owner_step).is_err() {
+                                return Ok(true);
+                            }
+                            if !u.named_types_match(owner_name, n2) {
+                                return Ok(false);
+                            }
+                            let Some(tag) = ctor_name else {
+                                return Ok(true);
+                            };
+                            if adt.constructors.is_empty() {
+                                return Ok(true);
+                            }
+                            let tag_step = super::cost::str_cost(tag);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                tag_step,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut ctx.budget, tag_step).is_err() {
+                                return Ok(true);
+                            }
+                            match adt.constructors.get(tag) {
+                                Some(Some(pte)) => {
+                                    let Some(ctor_payload) =
+                                        u.resolve_portable_ty_pure(pte, a2, 0, ctx)
+                                    else {
+                                        return Ok(true);
+                                    };
+                                    types_overlap_eq(
+                                        u,
+                                        fa,
+                                        &ctor_payload,
+                                        ctx,
+                                        unify_steps,
+                                        span,
+                                        depth + 1,
+                                    )
+                                }
+                                _ => Ok(false),
+                            }
+                        }
+                        None => {
+                            let owner_step = super::cost::str_cost(owner_name);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                owner_step,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut ctx.budget, owner_step).is_err() {
+                                return Ok(true);
+                            }
+                            Ok(u.named_types_match(owner_name, n2))
+                        }
+                        Some(_) => Ok(false),
+                    }
+                }
+                _ => Ok(false),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn pte_is_provably_uninhabited(
+            u: &Unifier,
+            pte: &PortableTypeExpr,
+            never_mask: u64,
+            never_overflow: &[usize],
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<bool, Syntax> {
+            super::cost::charge_unify_steps(
+                unify_steps,
+                1,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if depth > 16 || !ctx.tick() {
+                return Ok(false);
+            }
+            match pte {
+                PortableTypeExpr::Never => Ok(true),
+                PortableTypeExpr::Var(idx) => {
+                    let j = *idx as usize;
+                    Ok(if j < 64 {
+                        (never_mask & (1u64 << j)) != 0
+                    } else {
+                        never_overflow.binary_search(&j).is_ok()
+                    })
+                }
+                PortableTypeExpr::Tuple(xs) => {
+                    for x in xs {
+                        if pte_is_provably_uninhabited(
+                            u,
+                            x,
+                            never_mask,
+                            never_overflow,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                PortableTypeExpr::Record { fields, .. } => {
+                    for (_, ft) in fields {
+                        if pte_is_provably_uninhabited(
+                            u,
+                            ft,
+                            never_mask,
+                            never_overflow,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                PortableTypeExpr::Union(ms) => {
+                    if ms.is_empty() {
+                        return Ok(false);
+                    }
+                    for m in ms {
+                        if !pte_is_provably_uninhabited(
+                            u,
+                            m,
+                            never_mask,
+                            never_overflow,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                PortableTypeExpr::Intersection(ms) => {
+                    for m in ms {
+                        if pte_is_provably_uninhabited(
+                            u,
+                            m,
+                            never_mask,
+                            never_overflow,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                PortableTypeExpr::Constrained { ty, .. } => pte_is_provably_uninhabited(
+                    u,
+                    ty,
+                    never_mask,
+                    never_overflow,
+                    ctx,
+                    unify_steps,
+                    span,
+                    depth + 1,
+                ),
+                PortableTypeExpr::Named(inner_name, inner_args) => {
+                    if crate::common::builtin_type_arity(inner_name).is_some() {
+                        return Ok(false);
+                    }
+                    let mut child_mask: u64 = 0;
+                    let mut child_overflow: Vec<usize> = Vec::new();
+                    for (k, arg) in inner_args.iter().enumerate() {
+                        if pte_is_provably_uninhabited(
+                            u,
+                            arg,
+                            never_mask,
+                            never_overflow,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            if k < 64 {
+                                child_mask |= 1u64 << k;
+                            } else {
+                                child_overflow.push(k);
+                            }
+                        }
+                    }
+                    named_is_provably_uninhabited(
+                        u,
+                        inner_name,
+                        inner_args.len(),
+                        child_mask,
+                        &child_overflow,
+                        ctx,
+                        unify_steps,
+                        span,
+                        depth + 1,
+                    )
+                }
+                PortableTypeExpr::Unit
+                | PortableTypeExpr::Int
+                | PortableTypeExpr::Float
+                | PortableTypeExpr::Bool
+                | PortableTypeExpr::String
+                | PortableTypeExpr::Wildcard
+                | PortableTypeExpr::List(_)
+                | PortableTypeExpr::Function { .. }
+                | PortableTypeExpr::LitBool(_)
+                | PortableTypeExpr::LitInt(_)
+                | PortableTypeExpr::LitString(_)
+                | PortableTypeExpr::LitKeyword(_)
+                | PortableTypeExpr::Neg(_) => Ok(false),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn named_is_provably_uninhabited(
+            u: &Unifier,
+            name: &str,
+            arg_count: usize,
+            never_mask: u64,
+            never_overflow: &[usize],
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<bool, Syntax> {
+            let name_step = super::cost::str_cost(name);
+            super::cost::charge_unify_steps(
+                unify_steps,
+                name_step,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if depth > 16 || super::cost::debit_budget(&mut ctx.budget, name_step).is_err() {
+                return Ok(false);
+            }
+            let Some(def) = u.lookup_canonical_type_def(name) else {
+                return Ok(false);
+            };
+            let qname: &str = def.qualified_name();
+            let qstep = super::cost::str_cost(qname);
+            super::cost::charge_unify_steps(
+                unify_steps,
+                qstep,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if super::cost::debit_budget(&mut ctx.budget, qstep).is_err() {
+                return Ok(false);
+            }
+            if !ctx.visited.insert(qname.to_string()) {
+                return Ok(false);
+            }
+            let res = match def {
+                super::TypeDef::Alias {
+                    param_count,
+                    target,
+                    ..
+                }
+                | super::TypeDef::Contract {
+                    param_count,
+                    base: target,
+                    ..
+                } => {
+                    if *param_count != arg_count {
+                        Ok(false)
+                    } else {
+                        pte_is_provably_uninhabited(
+                            u,
+                            target,
+                            never_mask,
+                            never_overflow,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )
+                    }
+                }
+                super::TypeDef::Record(rdef) => {
+                    if rdef.param_count != arg_count {
+                        Ok(false)
+                    } else {
+                        let mut uninhabited = false;
+                        for (_, ft) in &rdef.fields {
+                            if pte_is_provably_uninhabited(
+                                u,
+                                ft,
+                                never_mask,
+                                never_overflow,
+                                ctx,
+                                unify_steps,
+                                span,
+                                depth + 1,
+                            )? {
+                                uninhabited = true;
+                                break;
+                            }
+                        }
+                        Ok(uninhabited)
+                    }
+                }
+                super::TypeDef::Adt(adt) => {
+                    if adt.param_count != arg_count || adt.constructors.is_empty() {
+                        Ok(false)
+                    } else {
+                        let mut all_uninhabited = true;
+                        for payload_opt in adt.constructors.values() {
+                            match payload_opt {
+                                None => {
+                                    all_uninhabited = false;
+                                    break;
+                                }
+                                Some(pte) => {
+                                    if !pte_is_provably_uninhabited(
+                                        u,
+                                        pte,
+                                        never_mask,
+                                        never_overflow,
+                                        ctx,
+                                        unify_steps,
+                                        span,
+                                        depth + 1,
+                                    )? {
+                                        all_uninhabited = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(all_uninhabited)
+                    }
+                }
+            };
+            ctx.visited.remove(qname);
+            res
+        }
+
+        fn types_overlap_eq(
+            u: &Unifier,
+            t1: &Ty,
+            t2: &Ty,
+            ctx: &mut RepWalkCtx,
+            unify_steps: &mut usize,
+            span: &Span,
+            depth: usize,
+        ) -> Result<bool, Syntax> {
+            let head_cost = Unifier::eq_head_scan_cost(t1, t2);
+            super::cost::charge_unify_steps(
+                unify_steps,
+                head_cost,
+                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                span,
+            )?;
+            if depth > 32 || super::cost::debit_budget(&mut ctx.budget, head_cost).is_err() {
+                return Ok(true);
+            }
+            match (t1, t2) {
+                (Ty::Var(_), _)
+                | (_, Ty::Var(_))
+                | (Ty::Skolem(_, _), _)
+                | (_, Ty::Skolem(_, _))
+                | (Ty::Never, _)
+                | (_, Ty::Never) => return Ok(true),
+                (Ty::Neg(inner), other) if matches!(inner.as_ref(), Ty::Neg(_)) => {
+                    if let Ty::Neg(pos) = inner.as_ref() {
+                        return types_overlap_eq(u, pos, other, ctx, unify_steps, span, depth + 1);
+                    }
+                    unreachable!()
+                }
+                (other, Ty::Neg(inner)) if matches!(inner.as_ref(), Ty::Neg(_)) => {
+                    if let Ty::Neg(pos) = inner.as_ref() {
+                        return types_overlap_eq(u, other, pos, ctx, unify_steps, span, depth + 1);
+                    }
+                    unreachable!()
+                }
+                (Ty::Union(ms), other) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if types_overlap_eq(u, m, other, ctx, unify_steps, span, depth + 1)? {
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                (other, Ty::Union(ms)) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if types_overlap_eq(u, other, m, ctx, unify_steps, span, depth + 1)? {
+                            return Ok(true);
+                        }
+                    }
+                    return Ok(false);
+                }
+                (Ty::Intersection(ms), other) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if !types_overlap_eq(u, m, other, ctx, unify_steps, span, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                (other, Ty::Intersection(ms)) => {
+                    if ms.is_empty() {
+                        return Ok(true);
+                    }
+                    for m in ms {
+                        if !types_overlap_eq(u, other, m, ctx, unify_steps, span, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                }
+                (Ty::Neg(_), _) | (_, Ty::Neg(_)) => return Ok(true),
+                (Ty::Singleton(s), other) => {
+                    let base = s.base_ty();
+                    return types_overlap_eq(u, &base, other, ctx, unify_steps, span, depth + 1);
+                }
+                (other, Ty::Singleton(s)) => {
+                    let base = s.base_ty();
+                    return types_overlap_eq(u, other, &base, ctx, unify_steps, span, depth + 1);
+                }
+                _ => {}
+            }
+            let def1 = if let Ty::Named(n1, a1) = t1 {
+                let d = u.lookup_canonical_type_def(n1);
+                if let Some(
+                    super::TypeDef::Alias {
+                        qualified_name,
+                        param_count,
+                        target: pte,
+                        ..
+                    }
+                    | super::TypeDef::Contract {
+                        qualified_name,
+                        param_count,
+                        base: pte,
+                        ..
+                    },
+                ) = d
+                {
+                    if *param_count == a1.len() {
+                        let qname: &str = qualified_name.as_str();
+                        let qstep = super::cost::str_cost(qname);
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            qstep,
+                            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                            span,
+                        )?;
+                        if super::cost::debit_budget(&mut ctx.budget, qstep).is_err() {
+                            return Ok(true);
+                        }
+                        if !ctx.visited.insert(qname.to_string()) {
+                            return Ok(true);
+                        }
+                        let res = match u.resolve_portable_ty_pure(pte, a1, 0, ctx) {
+                            Some(exp) => {
+                                types_overlap_eq(u, &exp, t2, ctx, unify_steps, span, depth + 1)
+                            }
+                            None => Ok(true),
+                        };
+                        ctx.visited.remove(qname);
+                        return res;
+                    }
+                }
+                d
+            } else {
+                None
+            };
+            let def2 = if let Ty::Named(n2, a2) = t2 {
+                let d = u.lookup_canonical_type_def(n2);
+                if let Some(
+                    super::TypeDef::Alias {
+                        qualified_name,
+                        param_count,
+                        target: pte,
+                        ..
+                    }
+                    | super::TypeDef::Contract {
+                        qualified_name,
+                        param_count,
+                        base: pte,
+                        ..
+                    },
+                ) = d
+                {
+                    if *param_count == a2.len() {
+                        let qname: &str = qualified_name.as_str();
+                        let qstep = super::cost::str_cost(qname);
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            qstep,
+                            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                            span,
+                        )?;
+                        if super::cost::debit_budget(&mut ctx.budget, qstep).is_err() {
+                            return Ok(true);
+                        }
+                        if !ctx.visited.insert(qname.to_string()) {
+                            return Ok(true);
+                        }
+                        let res = match u.resolve_portable_ty_pure(pte, a2, 0, ctx) {
+                            Some(exp) => {
+                                types_overlap_eq(u, t1, &exp, ctx, unify_steps, span, depth + 1)
+                            }
+                            None => Ok(true),
+                        };
+                        ctx.visited.remove(qname);
+                        return res;
+                    }
+                }
+                d
+            } else {
+                None
+            };
+            match (t1, t2) {
+                (Ty::Unit, Ty::Unit)
+                | (Ty::Int, Ty::Int)
+                | (Ty::Float, Ty::Float)
+                | (Ty::Rat, Ty::Rat)
+                | (Ty::Bool, Ty::Bool)
+                | (Ty::String, Ty::String)
+                | (Ty::Keyword, Ty::Keyword)
+                | (Ty::Bytes, Ty::Bytes)
+                | (Ty::FloatArray, Ty::FloatArray)
+                | (Ty::Regex, Ty::Regex) => Ok(true),
+                // Empty `[]`, `#{}`, and `{}` inhabit `List[Never]`, `Set[Never]`,
+                // and `Map[Never, Never]`, which subtype every instantiation.
+                (Ty::List(_), Ty::List(_))
+                | (Ty::Set(_), Ty::Set(_))
+                | (Ty::Map(_, _), Ty::Map(_, _)) => Ok(true),
+                (Ty::Tuple(xs), Ty::Tuple(ys)) if xs.len() == ys.len() => {
+                    for (x, y) in xs.iter().zip(ys.iter()) {
+                        if !types_overlap_eq(u, x, y, ctx, unify_steps, span, depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                (Ty::Named(n1, a1), Ty::Named(n2, a2))
+                    if u.named_types_match(n1, n2) && a1.len() == a2.len() =>
+                {
+                    if a1.is_empty() {
+                        return Ok(true);
+                    }
+                    let variances = u
+                        .adt_param_variances_cached_ref(n1)
+                        .filter(|v| v.len() == a1.len())
+                        .or_else(|| {
+                            u.adt_param_variances_cached_ref(n2)
+                                .filter(|v| v.len() == a1.len())
+                        });
+                    let Some(variances) = variances else {
+                        return Ok(true);
+                    };
+                    let param_steps = a1.len();
+                    super::cost::charge_unify_steps(
+                        unify_steps,
+                        param_steps,
+                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                        span,
+                    )?;
+                    if super::cost::debit_budget(&mut ctx.budget, param_steps).is_err() {
+                        return Ok(true);
+                    }
+                    let mut disjoint_covariant_mask: u64 = 0;
+                    let mut disjoint_covariant_overflow: Vec<usize> = Vec::new();
+                    for (i, ((x, y), &var)) in
+                        a1.iter().zip(a2.iter()).zip(variances).enumerate()
+                    {
+                        match var {
+                            Variance::Contravariant | Variance::Bivariant => {
+                                // `F[T1 | T2] <: F[T1]` and `F[T1 | T2] <: F[T2]`, so
+                                // contravariant/bivariant positions always overlap.
+                            }
+                            Variance::Invariant => {
+                                if !types_overlap_eq(u, x, y, ctx, unify_steps, span, depth + 1)? {
+                                    return Ok(false);
+                                }
+                            }
+                            Variance::Covariant => {
+                                if !types_overlap_eq(u, x, y, ctx, unify_steps, span, depth + 1)? {
+                                    if i < 64 {
+                                        disjoint_covariant_mask |= 1u64 << i;
+                                    } else {
+                                        disjoint_covariant_overflow.push(i);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if disjoint_covariant_mask != 0 || !disjoint_covariant_overflow.is_empty() {
+                        let target_name = if def1.is_some() { n1 } else { n2 };
+                        if named_is_provably_uninhabited(
+                            u,
+                            target_name,
+                            a1.len(),
+                            disjoint_covariant_mask,
+                            &disjoint_covariant_overflow,
+                            ctx,
+                            unify_steps,
+                            span,
+                            0,
+                        )? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                }
+                (Ty::Record(r1), Ty::Named(n2, a2)) => {
+                    unify_record_named(u, r1, n2, a2, ctx, unify_steps, span, depth)
+                }
+                (Ty::Named(n1, a1), Ty::Record(r2)) => {
+                    unify_record_named(u, r2, n1, a1, ctx, unify_steps, span, depth)
+                }
+                (Ty::Variant(r1), Ty::Named(n2, a2)) => {
+                    unify_variant_named(u, r1, n2, a2, ctx, unify_steps, span, depth)
+                }
+                (Ty::Named(n1, a1), Ty::Variant(r2)) => {
+                    unify_variant_named(u, r2, n1, a1, ctx, unify_steps, span, depth)
+                }
+                (Ty::Record(r1), Ty::Record(r2)) => {
+                    let Some((f1, t1)) = flatten_field_row_refs(r1, ctx, unify_steps, span)?
+                    else {
+                        return Ok(true);
+                    };
+                    let Some((f2, t2)) = flatten_field_row_refs(r2, ctx, unify_steps, span)?
+                    else {
+                        return Ok(true);
+                    };
+                    if t1.is_none() && t2.is_none() && f1.len() != f2.len() {
+                        return Ok(false);
+                    }
+                    for (&k, &v1) in &f1 {
+                        if let Some(&v2) = f2.get(k) {
+                            if !types_overlap_eq(u, v1, v2, ctx, unify_steps, span, depth + 1)? {
+                                return Ok(false);
+                            }
+                        } else if t2.is_none() {
+                            return Ok(false);
+                        }
+                    }
+                    if t1.is_none() {
+                        for &k in f2.keys() {
+                            if !f1.contains_key(k) {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    Ok(true)
+                }
+                // Sum/width subtyping for structural polymorphic variants: two
+                // variant rows overlap whenever they share any tag with
+                // overlapping payloads, either is an empty closed bottom row,
+                // or an open tail can instantiate to a tag present on the other.
+                (Ty::Variant(r1), Ty::Variant(r2)) => {
+                    let Some((f1, t1)) = flatten_field_row_refs(r1, ctx, unify_steps, span)?
+                    else {
+                        return Ok(true);
+                    };
+                    let Some((f2, t2)) = flatten_field_row_refs(r2, ctx, unify_steps, span)?
+                    else {
+                        return Ok(true);
+                    };
+                    if (f1.is_empty() && t1.is_none()) || (f2.is_empty() && t2.is_none()) {
+                        return Ok(true);
+                    }
+                    if t1.is_some() && t2.is_some() {
+                        return Ok(true);
+                    }
+                    for (&k, &v1) in &f1 {
+                        let step = super::cost::str_cost(k);
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            step,
+                            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                            span,
+                        )?;
+                        if super::cost::debit_budget(&mut ctx.budget, step).is_err() {
+                            return Ok(true);
+                        }
+                        if let Some(&v2) = f2.get(k) {
+                            if types_overlap_eq(u, v1, v2, ctx, unify_steps, span, depth + 1)? {
+                                return Ok(true);
+                            }
+                        } else if t2.is_some() {
+                            return Ok(true);
+                        }
+                    }
+                    if t1.is_some() {
+                        for &k in f2.keys() {
+                            let step = super::cost::str_cost(k);
+                            super::cost::charge_unify_steps(
+                                unify_steps,
+                                step,
+                                "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                span,
+                            )?;
+                            if super::cost::debit_budget(&mut ctx.budget, step).is_err() {
+                                return Ok(true);
+                            }
+                            if !f1.contains_key(k) {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Ok(false)
+                }
+                // Two function types are never provably disjoint under Castagna
+                // intersection subtyping (`(A -> B) & (C -> D)` inhabits both).
+                (Ty::Function { .. }, Ty::Function { .. }) => Ok(true),
+                // Callable set subtyping (`Set[t1] <: Set[t1 | t2] <: (t1 | t2) -> Bool <: t2 -> Bool`),
+                // callable keyword subtyping (`Keyword <: Map[Keyword, v] -> Option[v]`),
+                // callable regex subtyping (`Regex <: String -> Bool`),
+                // callable effect handles (`EffectHandle <: arg -> ret`), and
+                // bare-label variant/ADT constructors (`[Tag ()] <: a -> [Tag a | r']`).
+                (Ty::Set(_), Ty::Function { ret, .. })
+                | (Ty::Function { ret, .. }, Ty::Set(_)) => {
+                    types_overlap_eq(u, &Ty::Bool, ret, ctx, unify_steps, span, depth + 1)
+                }
+                (Ty::Regex, Ty::Function { arg, ret, .. })
+                | (Ty::Function { arg, ret, .. }, Ty::Regex) => Ok(
+                    types_overlap_eq(u, &Ty::String, arg, ctx, unify_steps, span, depth + 1)?
+                        && types_overlap_eq(u, &Ty::Bool, ret, ctx, unify_steps, span, depth + 1)?,
+                ),
+                (
+                    Ty::EffectHandle {
+                        arg: ea, ret: er, ..
+                    },
+                    Ty::Function {
+                        arg: fa, ret: fr, ..
+                    },
+                )
+                | (
+                    Ty::Function {
+                        arg: fa, ret: fr, ..
+                    },
+                    Ty::EffectHandle {
+                        arg: ea, ret: er, ..
+                    },
+                ) => Ok(
+                    types_overlap_eq(u, ea, fa, ctx, unify_steps, span, depth + 1)?
+                        && types_overlap_eq(u, er, fr, ctx, unify_steps, span, depth + 1)?,
+                ),
+                (
+                    Ty::Variant(row),
+                    Ty::Function {
+                        arg: fa, ret: fr, ..
+                    },
+                )
+                | (
+                    Ty::Function {
+                        arg: fa, ret: fr, ..
+                    },
+                    Ty::Variant(row),
+                ) => {
+                    let Some((fields, tail)) = flatten_field_row_refs(row, ctx, unify_steps, span)?
+                    else {
+                        return Ok(true);
+                    };
+                    if fields.is_empty() && tail.is_none() {
+                        return Ok(true);
+                    }
+                    for (&tag, &payload_ty) in &fields {
+                        let tag_step = 1usize.saturating_add(super::cost::str_cost(tag));
+                        super::cost::charge_unify_steps(
+                            unify_steps,
+                            tag_step,
+                            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                            span,
+                        )?;
+                        if super::cost::debit_budget(&mut ctx.budget, tag_step).is_err() {
+                            return Ok(true);
+                        }
+                        if types_overlap_eq(
+                            u,
+                            payload_ty,
+                            &Ty::Unit,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? && ty_overlaps_open_singleton_variant(
+                            u,
+                            tag,
+                            fa,
+                            fr,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                    if tail.is_some() {
+                        ty_overlaps_any_unseen_open_variant(
+                            u,
+                            &fields,
+                            fa,
+                            fr,
+                            ctx,
+                            unify_steps,
+                            span,
+                            depth + 1,
+                        )
+                    } else {
+                        Ok(false)
+                    }
+                }
+                (
+                    Ty::Named(n, a),
+                    Ty::Function {
+                        arg: fa, ret: fr, ..
+                    },
+                )
+                | (
+                    Ty::Function {
+                        arg: fa, ret: fr, ..
+                    },
+                    Ty::Named(n, a),
+                ) => {
+                    let named_def = if matches!(t1, Ty::Named(..)) {
+                        def1
+                    } else {
+                        def2
+                    };
+                    match named_def {
+                        Some(super::TypeDef::Adt(adt)) if adt.param_count == a.len() => {
+                            if !(adt.is_opaque && adt.sealed) {
+                                for (ctor_name, payload_opt) in &adt.constructors {
+                                    let ctor_step =
+                                        1usize.saturating_add(super::cost::str_cost(ctor_name));
+                                    super::cost::charge_unify_steps(
+                                        unify_steps,
+                                        ctor_step,
+                                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                        span,
+                                    )?;
+                                    if super::cost::debit_budget(&mut ctx.budget, ctor_step)
+                                        .is_err()
+                                    {
+                                        return Ok(true);
+                                    }
+                                    let unit_compatible = match payload_opt {
+                                        None => true,
+                                        Some(pte) => {
+                                            let Some(payload_ty) =
+                                                u.resolve_portable_ty_pure(pte, a, 0, ctx)
+                                            else {
+                                                return Ok(true);
+                                            };
+                                            types_overlap_eq(
+                                                u,
+                                                &payload_ty,
+                                                &Ty::Unit,
+                                                ctx,
+                                                unify_steps,
+                                                span,
+                                                depth + 1,
+                                            )?
+                                        }
+                                    };
+                                    if unit_compatible
+                                        && ty_overlaps_open_singleton_variant(
+                                            u,
+                                            ctor_name,
+                                            fa,
+                                            fr,
+                                            ctx,
+                                            unify_steps,
+                                            span,
+                                            depth + 1,
+                                        )?
+                                    {
+                                        return Ok(true);
+                                    }
+                                }
+                                Ok(false)
+                            } else if adt.constructors.is_empty() {
+                                ty_overlaps_sealed_adt_ctor(
+                                    u,
+                                    n,
+                                    None,
+                                    fa,
+                                    fr,
+                                    ctx,
+                                    unify_steps,
+                                    span,
+                                    depth + 1,
+                                )
+                            } else {
+                                for (ctor_name, payload_opt) in &adt.constructors {
+                                    let ctor_step =
+                                        1usize.saturating_add(super::cost::str_cost(ctor_name));
+                                    super::cost::charge_unify_steps(
+                                        unify_steps,
+                                        ctor_step,
+                                        "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+                                        span,
+                                    )?;
+                                    if super::cost::debit_budget(&mut ctx.budget, ctor_step)
+                                        .is_err()
+                                    {
+                                        return Ok(true);
+                                    }
+                                    let Some(pte) = payload_opt else {
+                                        continue;
+                                    };
+                                    let Some(payload_ty) =
+                                        u.resolve_portable_ty_pure(pte, a, 0, ctx)
+                                    else {
+                                        return Ok(true);
+                                    };
+                                    if types_overlap_eq(
+                                        u,
+                                        &payload_ty,
+                                        &Ty::Unit,
+                                        ctx,
+                                        unify_steps,
+                                        span,
+                                        depth + 1,
+                                    )? && ty_overlaps_sealed_adt_ctor(
+                                        u,
+                                        n,
+                                        Some(ctor_name),
+                                        fa,
+                                        fr,
+                                        ctx,
+                                        unify_steps,
+                                        span,
+                                        depth + 1,
+                                    )? {
+                                        return Ok(true);
+                                    }
+                                }
+                                Ok(false)
+                            }
+                        }
+                        None => Ok(!matches!(
+                            crate::common::nominal_display_name(n),
+                            "Secret-Bytes" | "UserData"
+                        )),
+                        Some(_) => Ok(false),
+                    }
+                }
+                (Ty::Keyword, Ty::Function { arg, ret, .. })
+                | (Ty::Function { arg, ret, .. }, Ty::Keyword) => {
+                    let map_kw = Ty::Map(Box::new(Ty::Keyword), Box::new(Ty::Var(TyVarId(0))));
+                    if !types_overlap_eq(u, &map_kw, arg, ctx, unify_steps, span, depth + 1)? {
+                        return Ok(false);
+                    }
+                    let opt_named = Ty::Named("Option".to_string(), vec![Ty::Var(TyVarId(0))]);
+                    if types_overlap_eq(u, &opt_named, ret, ctx, unify_steps, span, depth + 1)? {
+                        return Ok(true);
+                    }
+                    let mut opt_fields = BTreeMap::new();
+                    opt_fields.insert("Some".to_string(), Ty::Var(TyVarId(0)));
+                    opt_fields.insert("None".to_string(), Ty::Unit);
+                    let opt_variant =
+                        Ty::Variant(FieldRow::from_fields(opt_fields, Some(RowVarId(0))));
+                    types_overlap_eq(u, &opt_variant, ret, ctx, unify_steps, span, depth + 1)
+                }
+                (
+                    Ty::EffectHandle {
+                        tag: t1,
+                        arg: a1,
+                        ret: r1,
+                    },
+                    Ty::EffectHandle {
+                        tag: t2,
+                        arg: a2,
+                        ret: r2,
+                    },
+                ) => Ok(t1 == t2
+                    && types_overlap_eq(u, a1, a2, ctx, unify_steps, span, depth + 1)?
+                    && types_overlap_eq(u, r1, r2, ctx, unify_steps, span, depth + 1)?),
+                _ => Ok(false),
+            }
+        }
+
+        if !self.eq_overlap_heads_may_match(lhs, rhs) {
+            return Ok(false);
+        }
+        if self.ensure_variance_table().is_err() {
+            return Err(Syntax::error(
+                "Type inference exceeded unification complexity limit while computing type variance",
+                span,
+            ));
+        }
+        let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
+        let mut steps = self.limits.unify_steps;
+        let res = types_overlap_eq(self, lhs, rhs, &mut ctx, &mut steps, span, 0);
+        self.limits.unify_steps = steps;
+        let overlapped = res?;
+        let rep_consumed = ctx.consumed_steps(TRAIT_REP_WALK_BUDGET);
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            rep_consumed,
+            "Type inference exceeded unification complexity limit while checking `Eq` overlap",
+            span,
+        )?;
+        Ok(overlapped)
+    }
+
+    /// Returns `true` when `target` is one of `prelude.kk`'s canonical built-in
+    /// `Eq` targets whose semantics match raw `Opcode::Equal` (`__prim-eq`).
+    /// Semantic `std.*` `impl Eq`s (such as `std.queue`'s `impl Eq for Queue[a]`,
+    /// which compares canonical FIFO order rather than raw record fields) must
+    /// stay `false` so `==` / `!=` dispatches through their dictionary method.
+    fn is_canonical_prelude_eq_target(target: &Ty) -> bool {
+        match target {
+            Ty::Unit
+            | Ty::Bool
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes
+            | Ty::List(_)
+            | Ty::Set(_)
+            | Ty::Map(_, _) => true,
+            Ty::Named(name, _) => matches!(name.as_str(), "Ordering" | "Option" | "Result"),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when the in-scope `trait Eq` definition has the canonical
+    /// single-parameter pure signature `trait Eq[a] = do eq :: a -> a -> Bool end`.
+    pub(super) fn has_canonical_eq_trait(&self) -> bool {
+        let Some(td) = self.traits.lookup_any("Eq") else {
+            return false;
+        };
+        Self::is_canonical_eq_trait_def(td)
+    }
+
+    pub(super) fn is_canonical_eq_trait_def(td: &TraitDef) -> bool {
+        use crate::compiler::interface::{PortableEffectRow, PortableEffectTail};
+        if td.param_count != 1 || td.has_effect_param || td.methods.len() != 1 {
+            return false;
+        }
+        let (mname, mty) = &td.methods[0];
+        if mname != "eq" {
+            return false;
+        }
+        let is_pure_eff = |eff: &Option<PortableEffectRow>| match eff {
+            None => true,
+            Some(row) => {
+                row.tags.is_empty()
+                    && row.resolved_tags.as_deref().unwrap_or_default().is_empty()
+                    && matches!(row.tail, PortableEffectTail::Closed)
+            }
+        };
+        let is_bool = |t: &PortableTypeExpr| {
+            matches!(t, PortableTypeExpr::Bool)
+                || matches!(t, PortableTypeExpr::Named(n, a) if n == "Bool" && a.is_empty())
+        };
+        match mty {
+            PortableTypeExpr::Function {
+                arg: a1,
+                ret: r1,
+                effects: e1,
+            } if matches!(a1.as_ref(), PortableTypeExpr::Var(0)) && is_pure_eff(e1) => {
+                match r1.as_ref() {
+                    PortableTypeExpr::Function {
+                        arg: a2,
+                        ret: r2,
+                        effects: e2,
+                    } => {
+                        matches!(a2.as_ref(), PortableTypeExpr::Var(0))
+                            && is_bool(r2.as_ref())
+                            && is_pure_eff(e2)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if `lit_ty` (a singleton or unit literal type) uses canonical
+    /// built-in `Eq` in the current lexical scope, making occurrence narrowing on
+    /// `x == <lit>` / `x != <lit>` sound.
+    pub(super) fn is_canonical_eq_literal_ty(&self, lit_ty: &Ty) -> bool {
+        let base = self.widen_singleton_or_refinement(lit_ty);
+        if self.traits.given_dicts.iter().any(|g| {
+            g.trait_name == "Eq"
+                && g.has_canonical_eq_sig
+                && self.resolve_ty(&g.target_ty) == base
+        }) {
+            return false;
+        }
+        if let Some(bucket) = self.traits.impl_by_trait.get("Eq") {
+            for &idx in bucket.iter().rev() {
+                let imp = &self.traits.impl_defs[idx];
+                if !imp.has_canonical_eq_sig {
+                    continue;
+                }
+                if self
+                    .match_impl_target_inner(
+                        &imp.target_template,
+                        imp.param_count,
+                        imp.effect_param_count,
+                        &base,
+                        None,
+                    )
+                    .is_some()
+                {
+                    return imp.is_canonical_eq;
+                }
+            }
+        }
+        true
+    }
+
+    fn ty_has_unbound_var_or_field_row(&self, ty: &Ty) -> bool {
+        let opts = super::walk::TyDagWalkOpts::default_depth().with_record_constraints(false);
+        self.ty_dag_any(ty, opts, true, |ev| {
+            matches!(
+                ev,
+                super::walk::TyDagEvent::UnboundTyVar(_, _)
+                    | super::walk::TyDagEvent::FieldRowTail(
+                        _,
+                        Some(super::RowVarState::UnboundField { .. })
+                    )
+            )
+        })
+    }
+
+    fn ty_has_unbound_field_row_at_or_below(&self, ty: &Ty, max_level: usize) -> bool {
+        let opts = super::walk::TyDagWalkOpts::default_depth().with_record_constraints(false);
+        self.ty_dag_any(ty, opts, true, |ev| {
+            matches!(
+                ev,
+                super::walk::TyDagEvent::FieldRowTail(
+                    _,
+                    Some(super::RowVarState::UnboundField { level, .. })
+                ) if *level <= max_level
+            )
+        })
+    }
+
+    fn eq_visit_key(qname: &str, args: &[Ty]) -> String {
+        if args.is_empty() {
+            qname.to_string()
+        } else {
+            format!("{}<{:?}>", qname, args)
+        }
+    }
+
+    /// Type-checks `left == right`, `left != right`, or value-equality `left ~~ right`,
+    /// enforcing `trait Eq` on the unified/widened operand type (never skipping `Top`)
+    /// and recording the resolved [`DictExpr`] in `trait_plan.eq_sites`.
+    pub(super) fn check_eq_binop(
+        &mut self,
+        lt: &Ty,
+        rt: &Ty,
+        span: &Span,
+        metered: bool,
+    ) -> Result<DictExpr, Syntax> {
+        self.check_eq_binop_into_wanted(lt, rt, span, metered, None, None)
+    }
+
+    /// Like [`Self::check_eq_binop`], routing any deferred `Eq` wanted constraint
+    /// into `wanted_out` when supplied (used by post-frame-pop smartmatch drains).
+    pub(super) fn check_eq_binop_into_wanted(
+        &mut self,
+        lt: &Ty,
+        rt: &Ty,
+        span: &Span,
+        metered: bool,
+        origin_id: Option<usize>,
+        wanted_out: Option<&mut Vec<WantedConstraint>>,
+    ) -> Result<DictExpr, Syntax> {
+        let (w_lt, w_rt) = if metered {
+            (
+                self.widen_singleton_or_refinement_metered(lt, span)?,
+                self.widen_singleton_or_refinement_metered(rt, span)?,
+            )
+        } else {
+            (
+                self.widen_singleton_or_refinement(lt),
+                self.widen_singleton_or_refinement(rt),
+            )
+        };
+        let eq_ty = if self.is_top_ty(&w_lt) {
+            w_lt
+        } else if self.is_top_ty(&w_rt) {
+            w_rt
+        } else {
+            self.unify(&w_lt, &w_rt, span)?;
+            w_lt
+        };
+        self.drain_active_tuple_indices(span)?;
+
+        let resolved_eq_ty = self.resolve_ty_metered(&eq_ty, span)?;
+
+        if !self.ty_has_unbound_var_or_field_row(&resolved_eq_ty) {
+            let mut eq_ctx = EqSolveCtx {
+                eq_sig_filter: EqSigFilter::CanonicalOnly,
+                ..EqSolveCtx::default()
+            };
+            self.traits.last_eq_rejection_hint = None;
+            let solved = self.solve_constraint_inner(
+                "Eq",
+                &resolved_eq_ty,
+                None,
+                Some("eq"),
+                None,
+                span,
+                0,
+                &mut eq_ctx,
+            )?;
+            if let Some((dict, uses_sink)) = solved {
+                if uses_sink.triggers_local_note() {
+                    if uses_sink.propagates_to_impl() {
+                        self.note_effect_escape_payload(&resolved_eq_ty);
+                    } else {
+                        self.note_effect_escape_payload_local_only(&resolved_eq_ty);
+                    }
+                    self.note_ty_escape_sink_vars(&resolved_eq_ty, span)?;
+                }
+                self.record_eq_site(span.key(), dict.clone());
+                return Ok(dict);
+            }
+            return Err(self.make_eq_rejection_error(&resolved_eq_ty, span));
+        }
+
+        let cid = self.push_wanted_constraint_full(
+            "Eq".to_string(),
+            eq_ty,
+            None,
+            span.clone(),
+            Some("eq".to_string()),
+            None,
+            origin_id,
+            wanted_out,
+            EqSigFilter::CanonicalOnly,
+        );
+        let dict = DictExpr::Deferred(cid);
+        self.record_eq_site(span.key(), dict.clone());
+        Ok(dict)
+    }
+
+    /// Priority 2 structural fallback for `trait Eq`: solves non-opaque
+    /// records, ADTs, closed structural records, tuples, unions of `Eq` types,
+    /// and prelude-free built-in primitives while strictly rejecting closures,
+    /// `Secret-Bytes`, `UserData`, `EffectHandle`, sealed opaques without
+    /// exported `impl Eq`, `Top` / negative types, open rows, `Regex`, and
+    /// `F64Array`.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_eq_structural(
+        &mut self,
+        target: &Ty,
+        mut reduce: Option<&mut ReduceCtx<'_>>,
+        span: &Span,
+        depth: usize,
+        eq_ctx: &mut EqSolveCtx,
+    ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
+        if eq_ctx.dict_limit_exceeded || depth > 32 {
+            return Ok(None);
+        }
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            1,
+            "Type inference exceeded unification complexity limit while checking `Eq`",
+            span,
+        )?;
+
+        match target {
+            Ty::Never
+            | Ty::Unit
+            | Ty::Bool
+            | Ty::Int
+            | Ty::Float
+            | Ty::Rat
+            | Ty::String
+            | Ty::Keyword
+            | Ty::Bytes => Ok(Some((DictExpr::CanonicalEq, SolveSinkKind::None))),
+
+            Ty::Function { .. }
+            | Ty::EffectHandle { .. }
+            | Ty::Regex
+            | Ty::FloatArray
+            | Ty::Skolem(_, _)
+            | Ty::Var(_) => Ok(None),
+
+            Ty::Neg(inner) => {
+                if let Ty::Neg(pos) = self.prune_ty_ref(inner) {
+                    let pos = pos.clone();
+                    self.solve_constraint_inner(
+                        "Eq",
+                        &pos,
+                        None,
+                        None,
+                        reduce,
+                        span,
+                        depth + 1,
+                        eq_ctx,
+                    )
+                } else {
+                    Ok(None)
+                }
+            }
+
+            Ty::Singleton(s) => {
+                let base = s.base_ty();
+                self.solve_constraint_inner(
+                    "Eq",
+                    &base,
+                    None,
+                    None,
+                    reduce,
+                    span,
+                    depth + 1,
+                    eq_ctx,
+                )
+            }
+
+            Ty::Intersection(members) => {
+                let mut positives: Vec<Ty> = Vec::new();
+                for m in members {
+                    match self.peel_double_neg(m) {
+                        Ty::Neg(_) => {}
+                        pos => positives.push(pos.clone()),
+                    }
+                }
+                if positives.is_empty() {
+                    return Ok(None);
+                }
+                if positives.len() == 1 {
+                    return self.solve_constraint_inner(
+                        "Eq",
+                        &positives[0],
+                        None,
+                        None,
+                        reduce,
+                        span,
+                        depth + 1,
+                        eq_ctx,
+                    );
+                }
+                let saved_abs = reduce
+                    .as_ref()
+                    .map(|r| (r.abstracted.len(), r.used_abstracted));
+                let mut uses_sink = SolveSinkKind::None;
+                for pos in &positives {
+                    match self.solve_constraint_inner(
+                        "Eq",
+                        pos,
+                        None,
+                        None,
+                        reduce.as_deref_mut(),
+                        span,
+                        depth + 1,
+                        eq_ctx,
+                    )? {
+                        Some((DictExpr::CanonicalEq, sk)) => {
+                            uses_sink = uses_sink.join(sk);
+                        }
+                        Some((_, _)) => {
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            self.traits.last_eq_rejection_hint = Some(
+                                "intersection member uses a custom or generic `Eq` implementation; narrow the type or write an explicit `impl Eq`".to_string(),
+                            );
+                            return Ok(None);
+                        }
+                        None => {
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+                Ok(Some((DictExpr::CanonicalEq, uses_sink)))
+            }
+
+            Ty::Union(members) => {
+                if members.is_empty() {
+                    return Ok(Some((DictExpr::CanonicalEq, SolveSinkKind::None)));
+                }
+                let saved_abs = reduce
+                    .as_ref()
+                    .map(|r| (r.abstracted.len(), r.used_abstracted));
+                let mut uses_sink = SolveSinkKind::None;
+                for m in members {
+                    match self.solve_constraint_inner(
+                        "Eq",
+                        m,
+                        None,
+                        None,
+                        reduce.as_deref_mut(),
+                        span,
+                        depth + 1,
+                        eq_ctx,
+                    )? {
+                        Some((DictExpr::CanonicalEq, sk)) => {
+                            uses_sink = uses_sink.join(sk);
+                        }
+                        Some((_, _)) => {
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            self.traits.last_eq_rejection_hint = Some(
+                                "union member uses a custom or generic `Eq` implementation; match on the union variants or wrap it in a nominal type with an explicit `impl Eq`".to_string(),
+                            );
+                            return Ok(None);
+                        }
+                        None => {
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+                Ok(Some((DictExpr::CanonicalEq, uses_sink)))
+            }
+
+            Ty::Tuple(elems) => {
+                let saved_abs = reduce
+                    .as_ref()
+                    .map(|r| (r.abstracted.len(), r.used_abstracted));
+                let prev_dict_nodes = eq_ctx.dict_nodes;
+                let mut elem_dicts = Vec::with_capacity(elems.len());
+                let mut uses_sink = SolveSinkKind::None;
+                for e in elems {
+                    if let Some((ed, sk)) = self.solve_constraint_inner(
+                        "Eq",
+                        e,
+                        None,
+                        None,
+                        reduce.as_deref_mut(),
+                        span,
+                        depth + 1,
+                        eq_ctx,
+                    )? {
+                        uses_sink = uses_sink.join(sk);
+                        elem_dicts.push(ed);
+                    } else {
+                        if let (Some(r), Some((sl, su))) = (reduce.as_deref_mut(), saved_abs) {
+                            r.abstracted.truncate(sl);
+                            r.used_abstracted = su;
+                        }
+                        return Ok(None);
+                    }
+                }
+                if elem_dicts.iter().all(|d| matches!(d, DictExpr::CanonicalEq)) {
+                    eq_ctx.dict_nodes = prev_dict_nodes;
+                    Ok(Some((DictExpr::CanonicalEq, uses_sink)))
+                } else {
+                    if !eq_ctx.charge_dict_nodes(1usize.saturating_add(elem_dicts.len())) {
+                        if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                            r.abstracted.truncate(sl);
+                            r.used_abstracted = su;
+                        }
+                        self.traits.last_eq_rejection_hint = Some(format!(
+                            "structural `Eq` expansion exceeded maximum dictionary size ({} nodes); write an explicit `impl Eq` for the enclosing type",
+                            MAX_EQ_DICT_NODES
+                        ));
+                        return Ok(None);
+                    }
+                    Ok(Some((DictExpr::TupleEq(elem_dicts), uses_sink)))
+                }
+            }
+
+            Ty::List(elem) | Ty::Set(elem) => {
+                // Reached only in prelude-free mode (when `impl Eq for List/Set` is absent).
+                let saved_abs = reduce
+                    .as_ref()
+                    .map(|r| (r.abstracted.len(), r.used_abstracted));
+                match self.solve_constraint_inner(
+                    "Eq",
+                    elem,
+                    None,
+                    None,
+                    reduce.as_deref_mut(),
+                    span,
+                    depth + 1,
+                    eq_ctx,
+                )? {
+                    Some((DictExpr::CanonicalEq, sk)) => Ok(Some((DictExpr::CanonicalEq, sk))),
+                    Some((_, _)) => {
+                        if let (Some(r), Some((sl, su))) = (reduce.as_deref_mut(), saved_abs) {
+                            r.abstracted.truncate(sl);
+                            r.used_abstracted = su;
+                        }
+                        self.traits.last_eq_rejection_hint = Some(
+                            "collection element uses a custom or generic `Eq` implementation without prelude container `impl Eq` in scope".to_string(),
+                        );
+                        Ok(None)
+                    }
+                    None => {
+                        if let (Some(r), Some((sl, su))) = (reduce.as_deref_mut(), saved_abs) {
+                            r.abstracted.truncate(sl);
+                            r.used_abstracted = su;
+                        }
+                        Ok(None)
+                    }
+                }
+            }
+
+            Ty::Map(k, v) => {
+                // Reached only in prelude-free mode (when `impl Eq for Map` is absent).
+                let saved_abs = reduce
+                    .as_ref()
+                    .map(|r| (r.abstracted.len(), r.used_abstracted));
+                let k_res = self.solve_constraint_inner(
+                    "Eq",
+                    k,
+                    None,
+                    None,
+                    reduce.as_deref_mut(),
+                    span,
+                    depth + 1,
+                    eq_ctx,
+                )?;
+                let v_res = match k_res {
+                    Some((DictExpr::CanonicalEq, sk1)) => {
+                        match self.solve_constraint_inner(
+                            "Eq",
+                            v,
+                            None,
+                            None,
+                            reduce.as_deref_mut(),
+                            span,
+                            depth + 1,
+                            eq_ctx,
+                        )? {
+                            Some((DictExpr::CanonicalEq, sk2)) => Some(sk1.join(sk2)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(sk) = v_res {
+                    Ok(Some((DictExpr::CanonicalEq, sk)))
+                } else {
+                    if let (Some(r), Some((sl, su))) = (reduce.as_deref_mut(), saved_abs) {
+                        r.abstracted.truncate(sl);
+                        r.used_abstracted = su;
+                    }
+                    Ok(None)
+                }
+            }
+
+            Ty::Record(row) => {
+                let Some(fields) = self.flatten_closed_field_row_cow(row) else {
+                    return Ok(None);
+                };
+                let saved_abs = reduce
+                    .as_ref()
+                    .map(|r| (r.abstracted.len(), r.used_abstracted));
+                let prev_dict_nodes = eq_ctx.dict_nodes;
+                let mut field_dicts = Vec::with_capacity(fields.len());
+                let mut uses_sink = SolveSinkKind::None;
+                for (fname, fty) in fields {
+                    if let Some((fd, sk)) = self.solve_constraint_inner(
+                        "Eq",
+                        &fty,
+                        None,
+                        None,
+                        reduce.as_deref_mut(),
+                        span,
+                        depth + 1,
+                        eq_ctx,
+                    )? {
+                        uses_sink = uses_sink.join(sk);
+                        field_dicts.push((fname, fd));
+                    } else {
+                        if let (Some(r), Some((sl, su))) = (reduce.as_deref_mut(), saved_abs) {
+                            r.abstracted.truncate(sl);
+                            r.used_abstracted = su;
+                        }
+                        return Ok(None);
+                    }
+                }
+                if field_dicts
+                    .iter()
+                    .all(|(_, d)| matches!(d, DictExpr::CanonicalEq))
+                {
+                    eq_ctx.dict_nodes = prev_dict_nodes;
+                    Ok(Some((DictExpr::CanonicalEq, uses_sink)))
+                } else {
+                    if !eq_ctx.charge_dict_nodes(1usize.saturating_add(field_dicts.len())) {
+                        if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                            r.abstracted.truncate(sl);
+                            r.used_abstracted = su;
+                        }
+                        self.traits.last_eq_rejection_hint = Some(format!(
+                            "structural `Eq` expansion exceeded maximum dictionary size ({} nodes); write an explicit `impl Eq` for the enclosing type",
+                            MAX_EQ_DICT_NODES
+                        ));
+                        return Ok(None);
+                    }
+                    let owned_field_dicts = field_dicts
+                        .into_iter()
+                        .map(|(fname, fd)| (fname.into_owned(), fd))
+                        .collect();
+                    Ok(Some((DictExpr::RecordEq(owned_field_dicts), uses_sink)))
+                }
+            }
+
+            Ty::Variant(row) => {
+                let Some(fields) = self.flatten_closed_field_row_cow(row) else {
+                    return Ok(None);
+                };
+                let saved_abs = reduce
+                    .as_ref()
+                    .map(|r| (r.abstracted.len(), r.used_abstracted));
+                let mut uses_sink = SolveSinkKind::None;
+                for (vname, pty) in fields {
+                    match self.solve_constraint_inner(
+                        "Eq",
+                        &pty,
+                        None,
+                        None,
+                        reduce.as_deref_mut(),
+                        span,
+                        depth + 1,
+                        eq_ctx,
+                    )? {
+                        Some((DictExpr::CanonicalEq, sk)) => {
+                            uses_sink = uses_sink.join(sk);
+                        }
+                        Some((_, _)) => {
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            self.traits.last_eq_rejection_hint = Some(format!(
+                                "variant `{}` payload uses a custom or generic `Eq` implementation; define a nominal type with an explicit `impl Eq`",
+                                vname
+                            ));
+                            return Ok(None);
+                        }
+                        None => {
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            return Ok(None);
+                        }
+                    }
+                }
+                Ok(Some((DictExpr::CanonicalEq, uses_sink)))
+            }
+
+            Ty::Named(name, args) => {
+                let display_name = crate::common::nominal_display_name(name);
+                if matches!(display_name, "Secret-Bytes" | "UserData") {
+                    return Ok(None);
+                }
+                enum EqNamedKind {
+                    Record {
+                        name: String,
+                        qualified_name: String,
+                    },
+                    Adt {
+                        name: String,
+                        qualified_name: String,
+                    },
+                    Expand {
+                        qualified_name: String,
+                    },
+                    Builtin,
+                }
+                let kind = match self.lookup_canonical_type_def(name) {
+                    Some(super::TypeDef::Record(rdef)) => {
+                        if (rdef.is_opaque && rdef.sealed) || rdef.param_count != args.len() {
+                            return Ok(None);
+                        }
+                        EqNamedKind::Record {
+                            name: rdef.name.clone(),
+                            qualified_name: rdef.qualified_name.clone(),
+                        }
+                    }
+                    Some(super::TypeDef::Adt(adt)) => {
+                        if (adt.is_opaque && adt.sealed) || adt.param_count != args.len() {
+                            return Ok(None);
+                        }
+                        EqNamedKind::Adt {
+                            name: adt.name.clone(),
+                            qualified_name: adt.qualified_name.clone(),
+                        }
+                    }
+                    Some(
+                        super::TypeDef::Alias {
+                            qualified_name,
+                            param_count,
+                            ..
+                        }
+                        | super::TypeDef::Contract {
+                            qualified_name,
+                            param_count,
+                            ..
+                        },
+                    ) => {
+                        if *param_count != args.len() {
+                            return Ok(None);
+                        }
+                        EqNamedKind::Expand {
+                            qualified_name: qualified_name.clone(),
+                        }
+                    }
+                    None => EqNamedKind::Builtin,
+                };
+                match kind {
+                    EqNamedKind::Record {
+                        name: rdef_name,
+                        qualified_name,
+                    } => {
+                        if !self.scopes.session_dep_capture_stack.is_empty() {
+                            self.record_session_ty_deps(target);
+                        }
+                        let mut resolved_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            resolved_args.push(self.resolve_ty_metered(a, span)?);
+                        }
+                        let visit_key = Self::eq_visit_key(&qualified_name, &resolved_args);
+                        if eq_ctx.visiting.contains(&visit_key) {
+                            eq_ctx.cycle_targets.insert(visit_key);
+                            return Ok(Some((DictExpr::CanonicalEq, SolveSinkKind::None)));
+                        }
+                        let clone_cost = match self.lookup_canonical_type_def(name) {
+                            Some(super::TypeDef::Record(rdef)) => {
+                                let rem =
+                                    super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                                super::cost::record_fields_cost_capped(
+                                    &rdef.fields,
+                                    rem.saturating_add(1),
+                                )
+                            }
+                            _ => return Ok(None),
+                        };
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            clone_cost,
+                            "Type inference exceeded unification complexity limit while checking structural `Eq`",
+                            span,
+                        )?;
+                        let rdef_fields = match self.lookup_canonical_type_def(name) {
+                            Some(super::TypeDef::Record(rdef)) => rdef.fields.clone(),
+                            _ => return Ok(None),
+                        };
+                        eq_ctx.visiting.insert(visit_key.clone());
+                        let saved_abs = reduce
+                            .as_ref()
+                            .map(|r| (r.abstracted.len(), r.used_abstracted));
+                        let prev_dict_nodes = eq_ctx.dict_nodes;
+                        let mut field_dicts = Vec::with_capacity(rdef_fields.len());
+                        let mut uses_sink = SolveSinkKind::None;
+                        let mut failed = false;
+                        for (fname, fte) in &rdef_fields {
+                            let prev_open = self.limits.resolve_open_record_as_row;
+                            self.limits.resolve_open_record_as_row = true;
+                            let fty_res =
+                                self.resolve_portable_type_expr(fte, &resolved_args, None, span);
+                            self.limits.resolve_open_record_as_row = prev_open;
+                            let fty = match fty_res {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    eq_ctx.visiting.remove(&visit_key);
+                                    eq_ctx.cycle_targets.remove(&visit_key);
+                                    return Err(err);
+                                }
+                            };
+                            let solved = self.solve_constraint_inner(
+                                "Eq",
+                                &fty,
+                                None,
+                                None,
+                                reduce.as_deref_mut(),
+                                span,
+                                depth + 1,
+                                eq_ctx,
+                            );
+                            match solved {
+                                Ok(Some((fd, sk))) => {
+                                    uses_sink = uses_sink.join(sk);
+                                    field_dicts.push((fname.clone(), fd));
+                                }
+                                Ok(None) => {
+                                    failed = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    eq_ctx.visiting.remove(&visit_key);
+                                    eq_ctx.cycle_targets.remove(&visit_key);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        eq_ctx.visiting.remove(&visit_key);
+                        let hit_self_cycle = eq_ctx.cycle_targets.remove(&visit_key);
+                        if failed {
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            return Ok(None);
+                        }
+                        let all_canonical = field_dicts
+                            .iter()
+                            .all(|(_, d)| matches!(d, DictExpr::CanonicalEq));
+                        if all_canonical {
+                            eq_ctx.dict_nodes = prev_dict_nodes;
+                            Ok(Some((DictExpr::CanonicalEq, uses_sink)))
+                        } else if hit_self_cycle {
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            self.traits.last_eq_rejection_hint = Some(format!(
+                                "recursive record `{}` contains a field using a custom or generic `Eq` implementation; write an explicit `impl Eq for {}`",
+                                rdef_name, rdef_name
+                            ));
+                            Ok(None)
+                        } else {
+                            if !eq_ctx.charge_dict_nodes(1usize.saturating_add(field_dicts.len())) {
+                                if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                    r.abstracted.truncate(sl);
+                                    r.used_abstracted = su;
+                                }
+                                self.traits.last_eq_rejection_hint = Some(format!(
+                                    "structural `Eq` expansion exceeded maximum dictionary size ({} nodes); write an explicit `impl Eq for {}`",
+                                    MAX_EQ_DICT_NODES, rdef_name
+                                ));
+                                return Ok(None);
+                            }
+                            Ok(Some((DictExpr::RecordEq(field_dicts), uses_sink)))
+                        }
+                    }
+
+                    EqNamedKind::Adt {
+                        name: adt_name,
+                        qualified_name,
+                    } => {
+                        if !self.scopes.session_dep_capture_stack.is_empty() {
+                            self.record_session_ty_deps(target);
+                        }
+                        let mut resolved_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            resolved_args.push(self.resolve_ty_metered(a, span)?);
+                        }
+                        let visit_key = Self::eq_visit_key(&qualified_name, &resolved_args);
+                        if eq_ctx.visiting.contains(&visit_key) {
+                            eq_ctx.cycle_targets.insert(visit_key);
+                            return Ok(Some((DictExpr::CanonicalEq, SolveSinkKind::None)));
+                        }
+                        let clone_cost = match self.lookup_canonical_type_def(name) {
+                            Some(super::TypeDef::Adt(adt)) => {
+                                let rem =
+                                    super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                                super::cost::adt_constructors_cost_capped(
+                                    &adt.constructors,
+                                    rem.saturating_add(1),
+                                )
+                            }
+                            _ => return Ok(None),
+                        };
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            clone_cost,
+                            "Type inference exceeded unification complexity limit while checking structural `Eq`",
+                            span,
+                        )?;
+                        let adt_constructors = match self.lookup_canonical_type_def(name) {
+                            Some(super::TypeDef::Adt(adt)) => adt.constructors.clone(),
+                            _ => return Ok(None),
+                        };
+                        eq_ctx.visiting.insert(visit_key.clone());
+                        let saved_abs = reduce
+                            .as_ref()
+                            .map(|r| (r.abstracted.len(), r.used_abstracted));
+                        let mut uses_sink = SolveSinkKind::None;
+                        for (ctor_name, payload_opt) in &adt_constructors {
+                            let Some(pte) = payload_opt else {
+                                continue;
+                            };
+                            let prev_open = self.limits.resolve_open_record_as_row;
+                            self.limits.resolve_open_record_as_row = true;
+                            let pty_res =
+                                self.resolve_portable_type_expr(pte, &resolved_args, None, span);
+                            self.limits.resolve_open_record_as_row = prev_open;
+                            let pty = match pty_res {
+                                Ok(t) => t,
+                                Err(err) => {
+                                    eq_ctx.visiting.remove(&visit_key);
+                                    eq_ctx.cycle_targets.remove(&visit_key);
+                                    return Err(err);
+                                }
+                            };
+                            let solved = self.solve_constraint_inner(
+                                "Eq",
+                                &pty,
+                                None,
+                                None,
+                                reduce.as_deref_mut(),
+                                span,
+                                depth + 1,
+                                eq_ctx,
+                            );
+                            match solved {
+                                Ok(Some((DictExpr::CanonicalEq, sk))) => {
+                                    uses_sink = uses_sink.join(sk);
+                                }
+                                Ok(Some((_, _))) => {
+                                    eq_ctx.visiting.remove(&visit_key);
+                                    eq_ctx.cycle_targets.remove(&visit_key);
+                                    if let (Some(r), Some((sl, su))) =
+                                        (reduce.as_deref_mut(), saved_abs)
+                                    {
+                                        r.abstracted.truncate(sl);
+                                        r.used_abstracted = su;
+                                    }
+                                    self.traits.last_eq_rejection_hint = Some(format!(
+                                        "ADT `{}` variant `{}` contains a payload using a custom or generic `Eq` implementation; write an explicit `impl Eq for {}`",
+                                        adt_name, ctor_name, adt_name
+                                    ));
+                                    return Ok(None);
+                                }
+                                Ok(None) => {
+                                    eq_ctx.visiting.remove(&visit_key);
+                                    eq_ctx.cycle_targets.remove(&visit_key);
+                                    if let (Some(r), Some((sl, su))) =
+                                        (reduce.as_deref_mut(), saved_abs)
+                                    {
+                                        r.abstracted.truncate(sl);
+                                        r.used_abstracted = su;
+                                    }
+                                    return Ok(None);
+                                }
+                                Err(err) => {
+                                    eq_ctx.visiting.remove(&visit_key);
+                                    eq_ctx.cycle_targets.remove(&visit_key);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        eq_ctx.visiting.remove(&visit_key);
+                        eq_ctx.cycle_targets.remove(&visit_key);
+                        Ok(Some((DictExpr::CanonicalEq, uses_sink)))
+                    }
+
+                    EqNamedKind::Expand { qualified_name } => {
+                        let mut resolved_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            resolved_args.push(self.resolve_ty_metered(a, span)?);
+                        }
+                        let visit_key = Self::eq_visit_key(&qualified_name, &resolved_args);
+                        if eq_ctx.visiting.contains(&visit_key) {
+                            eq_ctx.cycle_targets.insert(visit_key);
+                            return Ok(Some((DictExpr::CanonicalEq, SolveSinkKind::None)));
+                        }
+                        let clone_cost = match self.lookup_canonical_type_def(name) {
+                            Some(
+                                super::TypeDef::Alias {
+                                    target: target_pte, ..
+                                }
+                                | super::TypeDef::Contract {
+                                    base: target_pte, ..
+                                },
+                            ) => {
+                                let rem =
+                                    super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
+                                super::cost::portable_type_expr_cost_capped(
+                                    target_pte,
+                                    rem.saturating_add(1),
+                                )
+                            }
+                            _ => return Ok(None),
+                        };
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            clone_cost,
+                            "Type inference exceeded unification complexity limit while checking structural `Eq`",
+                            span,
+                        )?;
+                        let target_pte = match self.lookup_canonical_type_def(name) {
+                            Some(
+                                super::TypeDef::Alias {
+                                    target: target_pte, ..
+                                }
+                                | super::TypeDef::Contract {
+                                    base: target_pte, ..
+                                },
+                            ) => target_pte.clone(),
+                            _ => return Ok(None),
+                        };
+                        eq_ctx.visiting.insert(visit_key.clone());
+                        let prev_open = self.limits.resolve_open_record_as_row;
+                        self.limits.resolve_open_record_as_row = true;
+                        let expanded_res =
+                            self.resolve_portable_type_expr(&target_pte, &resolved_args, None, span);
+                        self.limits.resolve_open_record_as_row = prev_open;
+                        let expanded = match expanded_res {
+                            Ok(t) => t,
+                            Err(err) => {
+                                eq_ctx.visiting.remove(&visit_key);
+                                eq_ctx.cycle_targets.remove(&visit_key);
+                                return Err(err);
+                            }
+                        };
+                        let saved_abs = reduce
+                            .as_ref()
+                            .map(|r| (r.abstracted.len(), r.used_abstracted));
+                        let res = self.solve_constraint_inner(
+                            "Eq",
+                            &expanded,
+                            None,
+                            None,
+                            reduce.as_deref_mut(),
+                            span,
+                            depth + 1,
+                            eq_ctx,
+                        );
+                        eq_ctx.visiting.remove(&visit_key);
+                        let hit_self_cycle = eq_ctx.cycle_targets.remove(&visit_key);
+                        if hit_self_cycle
+                            && matches!(
+                                &res,
+                                Ok(Some((d, _))) if !matches!(d, DictExpr::CanonicalEq)
+                            )
+                        {
+                            if let (Some(r), Some((sl, su))) =
+                                (reduce.as_deref_mut(), saved_abs)
+                            {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            self.traits.last_eq_rejection_hint = Some(
+                                "recursive type alias contains a custom or generic `Eq` implementation; write an explicit `impl Eq`".to_string(),
+                            );
+                            return Ok(None);
+                        }
+                        if matches!(&res, Ok(None)) {
+                            if let (Some(r), Some((sl, su))) =
+                                (reduce.as_deref_mut(), saved_abs)
+                            {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                        }
+                        res
+                    }
+
+                    EqNamedKind::Builtin => match display_name {
+                        "Ordering" if args.is_empty() => {
+                            Ok(Some((DictExpr::CanonicalEq, SolveSinkKind::None)))
+                        }
+                        "Option" if args.len() == 1 => {
+                            let saved_abs = reduce
+                                .as_ref()
+                                .map(|r| (r.abstracted.len(), r.used_abstracted));
+                            match self.solve_constraint_inner(
+                                "Eq",
+                                &args[0],
+                                None,
+                                None,
+                                reduce.as_deref_mut(),
+                                span,
+                                depth + 1,
+                                eq_ctx,
+                            )? {
+                                Some((DictExpr::CanonicalEq, sk)) => {
+                                    Ok(Some((DictExpr::CanonicalEq, sk)))
+                                }
+                                _ => {
+                                    if let (Some(r), Some((sl, su))) =
+                                        (reduce.as_deref_mut(), saved_abs)
+                                    {
+                                        r.abstracted.truncate(sl);
+                                        r.used_abstracted = su;
+                                    }
+                                    Ok(None)
+                                }
+                            }
+                        }
+                        "Result" if args.len() == 2 => {
+                            let saved_abs = reduce
+                                .as_ref()
+                                .map(|r| (r.abstracted.len(), r.used_abstracted));
+                            let r1 = self.solve_constraint_inner(
+                                "Eq",
+                                &args[0],
+                                None,
+                                None,
+                                reduce.as_deref_mut(),
+                                span,
+                                depth + 1,
+                                eq_ctx,
+                            )?;
+                            if let Some((DictExpr::CanonicalEq, sk1)) = r1 {
+                                let r2 = self.solve_constraint_inner(
+                                    "Eq",
+                                    &args[1],
+                                    None,
+                                    None,
+                                    reduce.as_deref_mut(),
+                                    span,
+                                    depth + 1,
+                                    eq_ctx,
+                                )?;
+                                if let Some((DictExpr::CanonicalEq, sk2)) = r2 {
+                                    return Ok(Some((DictExpr::CanonicalEq, sk1.join(sk2))));
+                                }
+                            }
+                            if let (Some(r), Some((sl, su))) = (reduce, saved_abs) {
+                                r.abstracted.truncate(sl);
+                                r.used_abstracted = su;
+                            }
+                            Ok(None)
+                        }
+                        _ => Ok(None),
+                    },
+                }
+            }
+
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns `true` if `row` terminates in an open row tail (unbound or skolem
+    /// `RowVarId`, or a cyclic/malformed `LinkField` chain), following
+    /// `RowVarState::LinkField` links iteratively with zero field cloning.
+    fn field_row_is_open(&self, row: &FieldRow) -> bool {
+        let mut cur = row;
+        let mut visited: HashSet<RowVarId> = HashSet::new();
+        loop {
+            match cur {
+                FieldRow::Empty => return false,
+                FieldRow::Extend { tail, .. } => cur = tail,
+                FieldRow::Var(id) => {
+                    if !visited.insert(*id) {
+                        return true;
+                    }
+                    match self.arena.row_vars.get(id.0) {
+                        Some(super::RowVarState::LinkField(next)) => cur = next,
+                        Some(
+                            super::RowVarState::UnboundField { .. }
+                            | super::RowVarState::SkolemField { .. },
+                        )
+                        | None => return true,
+                        _ => return true,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flattens a closed `FieldRow` into borrowed `(&str, &Ty)` entries
+    /// preserving outermost-wins shadowing with zero cloning, returning `None`
+    /// immediately before inserting any field entries if `row` is open.
+    fn flatten_closed_field_row_refs<'a>(
+        &'a self,
+        row: &'a FieldRow,
+    ) -> Option<BTreeMap<&'a str, &'a Ty>> {
+        if self.field_row_is_open(row) {
+            return None;
+        }
+        let mut fields: BTreeMap<&'a str, &'a Ty> = BTreeMap::new();
+        let mut cur = row;
+        let mut visited: HashSet<RowVarId> = HashSet::new();
+        loop {
+            match cur {
+                FieldRow::Empty => return Some(fields),
+                FieldRow::Var(id) => {
+                    if !visited.insert(*id) {
+                        return None;
+                    }
+                    match self.arena.row_vars.get(id.0) {
+                        Some(super::RowVarState::LinkField(next)) => cur = next,
+                        _ => return None,
+                    }
+                }
+                FieldRow::Extend { label, ty, tail } => {
+                    fields.entry(label.as_str()).or_insert(ty.as_ref());
+                    cur = tail;
+                }
+            }
+        }
+    }
+
+    /// Flattens a closed `FieldRow` for `&mut self` callers with zero cloning
+    /// on all direct `FieldRow::Extend` nodes (`Cow::Borrowed`), falling back
+    /// to `Cow::Owned` only for non-shadowed entries behind a
+    /// `RowVarState::LinkField` indirection. Returns `None` with zero cloning
+    /// when `row` is open.
+    fn flatten_closed_field_row_cow<'a>(
+        &self,
+        row: &'a FieldRow,
+    ) -> Option<BTreeMap<alloc::borrow::Cow<'a, str>, alloc::borrow::Cow<'a, Ty>>> {
+        if self.field_row_is_open(row) {
+            return None;
+        }
+        let mut fields: BTreeMap<alloc::borrow::Cow<'a, str>, alloc::borrow::Cow<'a, Ty>> =
+            BTreeMap::new();
+        let mut cur = row;
+        while let FieldRow::Extend { label, ty, tail } = cur {
+            fields
+                .entry(alloc::borrow::Cow::Borrowed(label.as_str()))
+                .or_insert(alloc::borrow::Cow::Borrowed(ty.as_ref()));
+            cur = tail;
+        }
+        let mut visited: HashSet<RowVarId> = HashSet::new();
+        let mut linked_cur: Option<&FieldRow> = match cur {
+            FieldRow::Empty => None,
+            FieldRow::Var(id) => {
+                visited.insert(*id);
+                match self.arena.row_vars.get(id.0) {
+                    Some(super::RowVarState::LinkField(next)) => Some(next),
+                    _ => return None,
+                }
+            }
+            FieldRow::Extend { .. } => unreachable!(),
+        };
+        while let Some(node) = linked_cur {
+            match node {
+                FieldRow::Empty => break,
+                FieldRow::Var(id) => {
+                    if !visited.insert(*id) {
+                        return None;
+                    }
+                    match self.arena.row_vars.get(id.0) {
+                        Some(super::RowVarState::LinkField(next)) => linked_cur = Some(next),
+                        _ => return None,
+                    }
+                }
+                FieldRow::Extend { label, ty, tail } => {
+                    if !fields.contains_key(label.as_str()) {
+                        fields.insert(
+                            alloc::borrow::Cow::Owned(label.clone()),
+                            alloc::borrow::Cow::Owned((**ty).clone()),
+                        );
+                    }
+                    linked_cur = Some(tail);
+                }
+            }
+        }
+        Some(fields)
+    }
+
+    fn make_eq_rejection_error(&mut self, target: &Ty, span: &Span) -> Syntax {
+        let mut err = Syntax::error(&format!("No `impl` of trait `Eq` for `{}`", target), span);
+        if let Some(hint) = self.traits.last_eq_rejection_hint.take() {
+            return err.with_hint(hint);
+        }
+        match target {
+            Ty::Function { .. } => {
+                err = err.with_hint("functions and closures do not support equality comparison");
+            }
+            Ty::EffectHandle { .. } => {
+                err = err.with_hint("effect handles do not support equality comparison");
+            }
+            Ty::Regex => {
+                err = err.with_hint("compiled `Regex` values do not support equality comparison");
+            }
+            Ty::FloatArray => {
+                err = err.with_hint("`F64Array` does not implement `Eq`; convert with `f64-to-list` or define `impl Eq`");
+            }
+            Ty::Neg(inner) if matches!(self.prune_ty_ref(inner), Ty::Never) => {
+                err = err.with_hint(
+                    "narrow `Top` with `is-...` or `match` before comparing with `==` / `!=`",
+                );
+            }
+            Ty::Neg(_) => {
+                err = err.with_hint(
+                    "narrow negated types to a concrete `Eq` type before comparing with `==` / `!=`",
+                );
+            }
+            Ty::Record(row) if self.field_row_is_open(row) => {
+                err = err.with_hint(
+                    "open record rows cannot be compared with `==` / `!=`; close the row or add an `Eq` constraint",
+                );
+            }
+            Ty::Variant(row) if self.field_row_is_open(row) => {
+                err = err.with_hint(
+                    "open variant rows cannot be compared with `==` / `!=`; close the row or use a nominal `type`",
+                );
+            }
+            Ty::Named(n, _) => {
+                let dname = crate::common::nominal_display_name(n);
+                if dname == "Secret-Bytes" {
+                    err = err.with_hint(
+                        "use `secret-ct-eq` for constant-time `Secret-Bytes` comparison",
+                    );
+                } else if dname == "UserData" {
+                    err = err.with_hint(
+                        "opaque host handles (`UserData`) do not support equality comparison",
+                    );
+                } else if let Some(super::TypeDef::Record(rdef)) =
+                    self.lookup_canonical_type_def(n)
+                {
+                    if rdef.is_opaque && rdef.sealed {
+                        err = err.with_hint(format!(
+                            "sealed opaque type `{}` does not export `impl Eq`; implement and export `impl Eq for {}` inside its defining module",
+                            rdef.name, rdef.name
+                        ));
+                    }
+                } else if let Some(super::TypeDef::Adt(adt)) = self.lookup_canonical_type_def(n) {
+                    if adt.is_opaque && adt.sealed {
+                        err = err.with_hint(format!(
+                            "sealed opaque type `{}` does not export `impl Eq`; implement and export `impl Eq for {}` inside its defining module",
+                            adt.name, adt.name
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        err
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3245,6 +7912,7 @@ impl Unifier {
         ty: &Ty,
         wanted_eff: Option<&EffectRow>,
         method_name: Option<&str>,
+        eq_sig_filter: EqSigFilter,
         gen_set: &HashSet<TyVarId>,
         gen_row_set: &HashSet<RowVarId>,
         allow_abstract: bool,
@@ -3261,6 +7929,10 @@ impl Unifier {
             abstracted,
             used_abstracted: false,
         };
+        let mut eq_ctx = EqSolveCtx {
+            eq_sig_filter,
+            ..EqSolveCtx::default()
+        };
         let res = self.solve_constraint_inner(
             trait_name,
             ty,
@@ -3269,6 +7941,7 @@ impl Unifier {
             Some(&mut ctx),
             span,
             depth,
+            &mut eq_ctx,
         )?;
         Ok((res, ctx.used_abstracted))
     }
@@ -3277,16 +7950,31 @@ impl Unifier {
     /// using local givens, active self-impls, and in-scope `impl` declarations.
     /// Returns `(dict, sink_kind)` so callers propagate dynamic escape sinks
     /// across concrete, transitive, self-impl, and given selections.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn solve_constraint(
         &mut self,
         trait_name: &str,
         ty: &Ty,
         wanted_eff: Option<&EffectRow>,
         method_name: Option<&str>,
+        eq_sig_filter: EqSigFilter,
         span: &Span,
         depth: usize,
     ) -> Result<Option<(DictExpr, SolveSinkKind)>, Syntax> {
-        self.solve_constraint_inner(trait_name, ty, wanted_eff, method_name, None, span, depth)
+        let mut eq_ctx = EqSolveCtx {
+            eq_sig_filter,
+            ..EqSolveCtx::default()
+        };
+        self.solve_constraint_inner(
+            trait_name,
+            ty,
+            wanted_eff,
+            method_name,
+            None,
+            span,
+            depth,
+            &mut eq_ctx,
+        )
     }
 
     /// Attempts to resolve a `lhs ~~ rhs` smartmatch expression via an in-scope
@@ -3295,19 +7983,15 @@ impl Unifier {
     /// still an unbound type variable.
     pub(super) fn try_resolve_smartmatch_accepts_into_wanted(
         &mut self,
-        lhs_ty: &Ty,
-        rhs_ty: &Ty,
-        eff: &EffectRow,
-        _lhs_span: &Span,
-        span: &Span,
+        sm: &DeferredSmartMatch,
         wanted_out: Option<&mut Vec<WantedConstraint>>,
     ) -> Result<bool, Syntax> {
         let Some((_, accepts_has_eff)) = self.accepts_trait_arity_and_eff() else {
             return Ok(false);
         };
 
-        let mut pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
-        let mut val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
+        let mut pat = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.rhs_ty));
+        let mut val = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.lhs_ty));
 
         // 1. Check local `GivenDict`s (`Accepts p v => ...`) first.
         let has_given = self.traits.given_dicts.iter().any(|g| {
@@ -3321,16 +8005,18 @@ impl Unifier {
             }
         });
         if has_given {
-            let wanted_eff = accepts_has_eff.then(|| eff.clone());
+            let wanted_eff = accepts_has_eff.then(|| sm.eff.clone());
             let cid = self.push_wanted_constraint_to(
                 "Accepts".to_string(),
                 Ty::Tuple(vec![pat, val]),
                 wanted_eff,
-                span.clone(),
+                sm.span.clone(),
                 Some("accepts".to_string()),
+                Some(sm.id),
                 wanted_out,
+                EqSigFilter::Any,
             );
-            self.record_smartmatch_site(span.key(), DictExpr::Deferred(cid));
+            self.record_smartmatch_site(sm.span.key(), DictExpr::Deferred(cid));
             return Ok(true);
         }
 
@@ -3341,30 +8027,34 @@ impl Unifier {
         //    instantiated template with `(pat, val)`.
         let target_pre = Ty::Tuple(vec![pat.clone(), val.clone()]);
         if !matches!(pat, Ty::Var(_))
-            && self.try_improve_unique_multi_param_impl("Accepts", &target_pre, span)?
+            && self.try_improve_unique_multi_param_impl("Accepts", &target_pre, &sm.span)?
         {
-            pat = self.resolve_ty(&self.widen_singleton_or_refinement(rhs_ty));
-            val = self.resolve_ty(&self.widen_singleton_or_refinement(lhs_ty));
+            pat = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.rhs_ty));
+            val = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.lhs_ty));
         }
 
         // 3. Check whether any in-scope `impl Accepts` matches `(pat, val)`.
         let target_tuple = Ty::Tuple(vec![pat.clone(), val.clone()]);
         let mut matched_canon_deps = Vec::new();
         let capture_deps = !self.scopes.session_dep_capture_stack.is_empty();
-        let matches_any_impl = self.traits.impl_defs.iter().any(|imp| {
-            if imp.trait_name != "Accepts" {
-                return false;
-            }
-            matched_canon_deps.clear();
-            self.match_impl_target_inner(
-                &imp.target_template,
-                imp.param_count,
-                imp.effect_param_count,
-                &target_tuple,
-                capture_deps.then_some(&mut matched_canon_deps),
-            )
-            .is_some()
-        });
+        let matches_any_impl = self
+            .traits
+            .impl_by_trait
+            .get("Accepts")
+            .is_some_and(|bucket| {
+                bucket.iter().any(|&idx| {
+                    let imp = &self.traits.impl_defs[idx];
+                    matched_canon_deps.clear();
+                    self.match_impl_target_inner(
+                        &imp.target_template,
+                        imp.param_count,
+                        imp.effect_param_count,
+                        &target_tuple,
+                        capture_deps.then_some(&mut matched_canon_deps),
+                    )
+                    .is_some()
+                })
+            });
         if !matches_any_impl {
             return Ok(false);
         }
@@ -3379,16 +8069,18 @@ impl Unifier {
             self.record_session_ty_deps(&target_tuple);
         }
 
-        let wanted_eff = accepts_has_eff.then(|| eff.clone());
+        let wanted_eff = accepts_has_eff.then(|| sm.eff.clone());
         let cid = self.push_wanted_constraint_to(
             "Accepts".to_string(),
             target_tuple,
             wanted_eff,
-            span.clone(),
+            sm.span.clone(),
             Some("accepts".to_string()),
+            Some(sm.id),
             wanted_out,
+            EqSigFilter::Any,
         );
-        self.record_smartmatch_site(span.key(), DictExpr::Deferred(cid));
+        self.record_smartmatch_site(sm.span.key(), DictExpr::Deferred(cid));
         Ok(true)
     }
 
@@ -3399,7 +8091,7 @@ impl Unifier {
     pub(super) fn resolve_concrete_smartmatch_into_wanted(
         &mut self,
         sm: &DeferredSmartMatch,
-        wanted_out: Option<&mut Vec<WantedConstraint>>,
+        mut wanted_out: Option<&mut Vec<WantedConstraint>>,
         allow_defer_compound: bool,
     ) -> Result<bool, Syntax> {
         let pruned_rt = self.prune_ty(&sm.rhs_ty);
@@ -3448,12 +8140,8 @@ impl Unifier {
             }
             other => {
                 if self.try_resolve_smartmatch_accepts_into_wanted(
-                    &sm.lhs_ty,
-                    &sm.rhs_ty,
-                    &sm.eff,
-                    &sm.lhs_span,
-                    &sm.span,
-                    wanted_out,
+                    sm,
+                    wanted_out.as_deref_mut(),
                 )? {
                     return Ok(true);
                 }
@@ -3462,37 +8150,52 @@ impl Unifier {
                 {
                     let pat = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.rhs_ty));
                     let val = self.resolve_ty(&self.widen_singleton_or_refinement(&sm.lhs_ty));
-                    if self.has_potential_impl_for("Accepts", &Ty::Tuple(vec![pat, val]), 0) {
+                    if self.has_potential_impl_for(
+                        "Accepts",
+                        &Ty::Tuple(vec![pat, val]),
+                        0,
+                        EqSigFilter::Any,
+                    ) {
                         return Ok(false);
                     }
                 }
                 self.clear_smartmatch_site(sm.span.key());
                 let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
                 let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
-                if let Err(err) = self.unify(&w_lt, &w_rt, &sm.span) {
-                    let pat_res = self.resolve_ty(&w_rt);
-                    let val_res = self.resolve_ty(&w_lt);
-                    let accepted_vals = self.accepted_val_tys_for_pattern(&pat_res);
-                    if !accepted_vals.is_empty() {
-                        let expected_str = accepted_vals
-                            .iter()
-                            .map(|t| format!("`{}`", t))
-                            .collect::<Vec<_>>()
-                            .join(" or ");
-                        return Err(Syntax::error(
-                            &format!(
-                                "Type mismatch in `~~`: `{}` accepts {}, not `{}`",
-                                pat_res, expected_str, val_res
-                            ),
-                            &sm.span,
-                        )
-                        .with_hint(format!(
-                            "pass a value of type {} on the left of `~~`, or define `impl Accepts for [{}, {}]`",
-                            expected_str, pat_res, val_res
-                        )));
+                if !self.is_top_ty(&w_lt) && !self.is_top_ty(&w_rt) {
+                    if let Err(err) = self.unify(&w_lt, &w_rt, &sm.span) {
+                        let pat_res = self.resolve_ty(&w_rt);
+                        let val_res = self.resolve_ty(&w_lt);
+                        let accepted_vals = self.accepted_val_tys_for_pattern(&pat_res);
+                        if !accepted_vals.is_empty() {
+                            let expected_str = accepted_vals
+                                .iter()
+                                .map(|t| format!("`{}`", t))
+                                .collect::<Vec<_>>()
+                                .join(" or ");
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Type mismatch in `~~`: `{}` accepts {}, not `{}`",
+                                    pat_res, expected_str, val_res
+                                ),
+                                &sm.span,
+                            )
+                            .with_hint(format!(
+                                "pass a value of type {} on the left of `~~`, or define `impl Accepts for [{}, {}]`",
+                                expected_str, pat_res, val_res
+                            )));
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
                 }
+                self.check_eq_binop_into_wanted(
+                    &sm.lhs_ty,
+                    &sm.rhs_ty,
+                    &sm.span,
+                    false,
+                    Some(sm.id),
+                    wanted_out,
+                )?;
                 Ok(true)
             }
         }
@@ -3505,11 +8208,13 @@ impl Unifier {
     fn accepted_val_tys_for_pattern(&mut self, pat_res: &Ty) -> Vec<String> {
         let mut out = Vec::new();
         let dummy_span = Span::point(&crate::common::Source::source(""), 0);
-        let impl_count = self.traits.impl_defs.len();
-        for idx in 0..impl_count {
-            if self.traits.impl_defs[idx].trait_name != "Accepts" {
-                continue;
-            }
+        let bucket_len = self
+            .traits
+            .impl_by_trait
+            .get("Accepts")
+            .map_or(0, Vec::len);
+        for pos in 0..bucket_len {
+            let idx = self.traits.impl_by_trait.get("Accepts").unwrap()[pos];
             let (tmpl, pcount, ecount) = {
                 let imp = &self.traits.impl_defs[idx];
                 (
@@ -3544,20 +8249,35 @@ impl Unifier {
     /// any entries that remain unresolved `Ty::Var`s.
     pub(super) fn drain_resolved_smartmatches(
         &mut self,
-        mut pending: Vec<DeferredSmartMatch>,
+        pending: Vec<DeferredSmartMatch>,
         wanted: &mut Vec<WantedConstraint>,
         allow_defer_compound: bool,
     ) -> Result<Vec<DeferredSmartMatch>, Syntax> {
+        self.drain_resolved_smartmatches_progress(pending, wanted, allow_defer_compound)
+            .map(|(rem, _)| rem)
+    }
+
+    /// Like [`Self::drain_resolved_smartmatches`], also returning whether any
+    /// smartmatch or wanted-constraint improvement made progress.
+    pub(super) fn drain_resolved_smartmatches_progress(
+        &mut self,
+        mut pending: Vec<DeferredSmartMatch>,
+        wanted: &mut Vec<WantedConstraint>,
+        allow_defer_compound: bool,
+    ) -> Result<(Vec<DeferredSmartMatch>, bool), Syntax> {
         if pending.is_empty() {
-            return Ok(pending);
+            return Ok((pending, false));
         }
         let has_accepts_given = self
             .traits
             .given_dicts
             .iter()
             .any(|g| g.trait_name == "Accepts");
-        for _ in 0..8 {
-            self.improve_wanted_slice(wanted)?;
+        let mut made_progress = false;
+        loop {
+            if self.improve_wanted_slice_progress(wanted)? {
+                made_progress = true;
+            }
             let mut any_changed = false;
             let mut next_pending = Vec::with_capacity(pending.len());
             let mut resolved_accepts_givens: Option<Vec<(Ty, Ty)>> = None;
@@ -3569,7 +8289,18 @@ impl Unifier {
                         &sm.span,
                     ));
                 }
-                let is_var_rhs = matches!(self.prune_ty_ref(&sm.rhs_ty), Ty::Var(_));
+                let pruned_rhs = self.prune_ty_ref(&sm.rhs_ty);
+                let is_builtin_non_trait_rhs = matches!(
+                    pruned_rhs,
+                    Ty::Regex | Ty::Function { .. } | Ty::Set(_) | Ty::Map(_, _)
+                );
+                if !is_builtin_non_trait_rhs
+                    && self.is_smartmatch_blocked_by_active_decl_scopes(sm.id)
+                {
+                    next_pending.push(sm);
+                    continue;
+                }
+                let is_var_rhs = matches!(pruned_rhs, Ty::Var(_));
                 if !is_var_rhs {
                     if self.resolve_concrete_smartmatch_into_wanted(
                         &sm,
@@ -3674,7 +8405,9 @@ impl Unifier {
                             wanted_eff,
                             sm.span.clone(),
                             Some("accepts".to_string()),
+                            Some(sm.id),
                             Some(wanted),
+                            EqSigFilter::Any,
                         );
                         self.record_smartmatch_site(sm.span.key(), DictExpr::Deferred(cid));
                         any_changed = true;
@@ -3684,37 +8417,46 @@ impl Unifier {
                 }
             }
             pending = next_pending;
+            if any_changed {
+                made_progress = true;
+            }
             if !any_changed || pending.is_empty() {
                 break;
             }
         }
-        Ok(pending)
+        Ok((pending, made_progress))
     }
 
     /// Finalizes all deferred `~~` smartmatches and tuple-index projections at
     /// program top-level: resolves concrete tuple indices and RHSs, defaults
-    /// unconstrained `Fractional` variables to `Rat`, re-runs resolution, falls
-    /// back to value-equality unification for any still-unconstrained `~~` RHS,
-    /// and rejects any remaining unresolved tuple-index constraint.
+    /// unconstrained `Fractional` variables to `Rat`, re-runs fixed-point
+    /// resolution, falls back to value-equality unification for any
+    /// still-unconstrained `~~` RHS, and rejects any remaining unresolved
+    /// tuple-index constraint.
     pub(super) fn finalize_top_level_deferred(
         &mut self,
-        smartmatches: Vec<DeferredSmartMatch>,
-        tuple_indices: Vec<DeferredTupleIndex>,
+        pending_sm: Vec<DeferredSmartMatch>,
+        pending_ti: Vec<DeferredTupleIndex>,
         wanted: &mut Vec<WantedConstraint>,
     ) -> Result<(), Syntax> {
-        let mut pending_ti = self.drain_resolved_tuple_indices(tuple_indices)?;
-        let pending_sm = self.drain_resolved_smartmatches(smartmatches, wanted, false)?;
-        pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+        let (pending_ti, pending_sm) =
+            self.drain_deferred_ti_and_sm_fixed_point(pending_ti, pending_sm, wanted, false)?;
         self.default_fractional_vars_above(0);
-        let remaining_sm = self.drain_resolved_smartmatches(pending_sm, wanted, false)?;
+        let (pending_ti, remaining_sm) =
+            self.drain_deferred_ti_and_sm_fixed_point(pending_ti, pending_sm, wanted, false)?;
         for sm in remaining_sm {
             self.clear_smartmatch_site(sm.span.key());
-            let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
-            let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
-            self.unify(&w_lt, &w_rt, &sm.span)?;
+            self.check_eq_binop_into_wanted(
+                &sm.lhs_ty,
+                &sm.rhs_ty,
+                &sm.span,
+                false,
+                Some(sm.id),
+                Some(wanted),
+            )?;
         }
-        self.improve_wanted_slice(wanted)?;
-        pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+        let (pending_ti, _) =
+            self.drain_deferred_ti_and_sm_fixed_point(pending_ti, Vec::new(), wanted, false)?;
         self.finalize_unresolved_tuple_indices(&pending_ti)?;
         Ok(())
     }
@@ -3742,6 +8484,7 @@ impl Unifier {
                     span.clone(),
                     Some(method_name.clone()),
                     Some(inst_ty.clone()),
+                    bound.eq_sig_filter,
                 );
                 self.traits.trait_plan
                     .method_sites
@@ -3758,6 +8501,7 @@ impl Unifier {
                         span.clone(),
                         None,
                         Some(inst_ty.clone()),
+                        bound.eq_sig_filter,
                     );
                     args.push(DictExpr::Deferred(cid));
                 }
@@ -3801,6 +8545,10 @@ impl Unifier {
                 )
             })?;
             Ok(Some(row))
+        } else if bound.trait_name == "Eq"
+            && bound.eq_sig_filter == EqSigFilter::CanonicalOnly
+        {
+            Ok(None)
         } else if self
             .lookup_trait_def_any(&bound.trait_name)
             .is_some_and(|td| td.has_effect_param)
@@ -3818,12 +8566,14 @@ impl Unifier {
     /// Resolves a potentially constrained surface type annotation
     /// (`Describe a => a -> String`, `r has { val :: a } => r -> r`,
     /// or `Render a can e => [a] -> [String] can e`), returning the resolved
-    /// `Ty`, any explicit [`TraitBound`]s in order, and any `TyVarId`s explicitly
-    /// named on the LHS of `r has { ... }` constraints.
+    /// `Ty`, any explicit [`TraitBound`]s in order (each carrying its
+    /// [`EqSigFilter`]), and any `TyVarId`s explicitly named on the LHS of
+    /// `r has { ... }` constraints.
     ///
     /// Iteratively peels nested `TypeExpr::Constrained` layers in O(1) native
     /// stack frames while enforcing the cumulative `MAX_CONSTRAINTS_PER_DECL`
     /// cap across all layers.
+    #[allow(clippy::type_complexity)]
     pub(super) fn resolve_maybe_constrained_type(
         &mut self,
         te: &Spanned<TypeExpr>,
@@ -3850,16 +8600,21 @@ impl Unifier {
             }
             bounds.reserve(constraints.len());
             for c in constraints {
-                let Some((t_param_count, t_has_effect_param, t_canonical_name, t_unpersisted)) =
-                    self.traits.trait_defs.get(&c.trait_name).map(|td| {
-                        (
-                            td.param_count,
-                            td.has_effect_param,
-                            td.name.clone(),
-                            td.is_unpersisted_session_trait(),
-                        )
-                    })
-                else {
+                let Some((
+                    t_param_count,
+                    t_has_effect_param,
+                    t_canonical_name,
+                    t_unpersisted,
+                    t_has_canonical_eq_sig,
+                )) = self.traits.trait_defs.get(&c.trait_name).map(|td| {
+                    (
+                        td.param_count,
+                        td.has_effect_param,
+                        td.name.clone(),
+                        td.is_unpersisted_session_trait(),
+                        td.name == "Eq" && Self::is_canonical_eq_trait_def(td),
+                    )
+                }) else {
                     return Err(Syntax::error(
                         &format!("Unknown trait `{}` in type constraint", c.trait_name),
                         &c.span,
@@ -3932,10 +8687,20 @@ impl Unifier {
                         }
                     },
                 };
+                let eq_sig_filter = if t_canonical_name == "Eq" {
+                    if t_has_canonical_eq_sig {
+                        EqSigFilter::CanonicalOnly
+                    } else {
+                        EqSigFilter::NonCanonicalOnly
+                    }
+                } else {
+                    EqSigFilter::Any
+                };
                 bounds.push(TraitBound {
                     trait_name: t_canonical_name,
                     ty_vars: v_ids,
                     eff_var,
+                    eq_sig_filter,
                 });
             }
             for hf in has_fields {
@@ -4028,6 +8793,22 @@ impl Unifier {
         let opts = super::walk::TyDagWalkOpts::default_depth().with_record_constraints(false);
         self.ty_dag_any(ty, opts, true, |ev| {
             matches!(ev, super::walk::TyDagEvent::UnboundTyVar(_, _))
+        })
+    }
+
+    fn ty_has_unbound_var_or_effect_row(&self, ty: &Ty) -> bool {
+        let opts = super::walk::TyDagWalkOpts::default_depth()
+            .with_record_constraints(false)
+            .with_effect_rows(true);
+        self.ty_dag_any(ty, opts, true, |ev| {
+            matches!(
+                ev,
+                super::walk::TyDagEvent::UnboundTyVar(_, _)
+                    | super::walk::TyDagEvent::EffectRowTail(
+                        _,
+                        Some(super::RowVarState::UnboundEffect { .. })
+                    )
+            )
         })
     }
 
@@ -4239,7 +9020,8 @@ fn collect_type_expr_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
         | TypeExpr::LitInt(_)
         | TypeExpr::LitString(_)
         | TypeExpr::LitKeyword(_)
-        | TypeExpr::Wildcard => {}
+        | TypeExpr::Wildcard
+        | TypeExpr::InferIntersection => {}
     }
 }
 
@@ -4308,7 +9090,8 @@ fn collect_type_expr_eff_vars(te: &TypeExpr, out: &mut Vec<SharedSymbol>) {
         | TypeExpr::LitString(_)
         | TypeExpr::LitKeyword(_)
         | TypeExpr::Wildcard
-        | TypeExpr::Var(_) => {}
+        | TypeExpr::Var(_)
+        | TypeExpr::InferIntersection => {}
     }
 }
 
@@ -4913,28 +9696,48 @@ impl Unifier {
     /// Returns `false` for unimplementable shapes such as `a -> a` under
     /// `To-String` or `Arith` so diagnostics report `No impl` instead of a
     /// misleading `Ambiguous type` hint.
-    pub(super) fn has_potential_impl_for(&self, trait_name: &str, target: &Ty, depth: usize) -> bool {
+    pub(super) fn has_potential_impl_for(
+        &self,
+        trait_name: &str,
+        target: &Ty,
+        depth: usize,
+        eq_sig_filter: EqSigFilter,
+    ) -> bool {
         let resolved = self.resolve_ty(target);
-        self.has_potential_impl_resolved(trait_name, &resolved, depth)
+        self.has_potential_impl_resolved(trait_name, &resolved, depth, eq_sig_filter)
     }
 
     /// Operates strictly on an already-resolved type tree where every remaining
     /// `Ty::Var(_)` is an unbound wildcard and is NEVER looked up in `arena.ty_vars`.
-    fn has_potential_impl_resolved(&self, trait_name: &str, resolved: &Ty, depth: usize) -> bool {
+    fn has_potential_impl_resolved(
+        &self,
+        trait_name: &str,
+        resolved: &Ty,
+        depth: usize,
+        eq_sig_filter: EqSigFilter,
+    ) -> bool {
         if depth > MAX_IMPL_SEARCH_DEPTH {
             return true;
         }
         if matches!(resolved, Ty::Var(_)) {
-            return self
+            if trait_name == "Eq" && eq_sig_filter == EqSigFilter::CanonicalOnly {
+                return true;
+            }
+            return self.traits.given_dicts.iter().any(|g| {
+                g.trait_name == trait_name
+                    && (trait_name != "Eq"
+                        || eq_sig_filter.matches_candidate(g.has_canonical_eq_sig))
+            }) || self
                 .traits
-                .given_dicts
-                .iter()
-                .any(|g| g.trait_name == trait_name)
-                || self
-                    .traits
-                    .impl_defs
-                    .iter()
-                    .any(|imp| imp.trait_name == trait_name);
+                .impl_by_trait
+                .get(trait_name)
+                .is_some_and(|indices| {
+                    indices.iter().any(|&idx| {
+                        trait_name != "Eq"
+                            || eq_sig_filter
+                                .matches_candidate(self.traits.impl_defs[idx].has_canonical_eq_sig)
+                    })
+                });
         }
 
         fn tys_compat_approx(
@@ -5148,7 +9951,10 @@ impl Unifier {
         }
 
         for given in &self.traits.given_dicts {
-            if given.trait_name == trait_name {
+            if given.trait_name == trait_name
+                && (trait_name != "Eq"
+                    || eq_sig_filter.matches_candidate(given.has_canonical_eq_sig))
+            {
                 let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
                 let g_ty = self.resolve_ty_bounded(&given.target_ty, &mut ctx.budget);
                 if ctx.budget == 0 {
@@ -5161,40 +9967,180 @@ impl Unifier {
             }
         }
 
-        for imp in &self.traits.impl_defs {
-            if imp.trait_name != trait_name {
-                continue;
-            }
-            let mut bindings: Vec<Option<Ty>> = vec![None; imp.param_count];
-            let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
-            if compat_with_vars(
-                self,
-                &imp.target_template,
-                resolved,
-                imp.param_count,
-                &mut bindings,
-                &mut ctx,
-            ) {
-                let sub_ok = imp.constraints.iter().all(|(sub_trait, p_idxs, _)| {
-                    // Safe: `has_potential_impl_resolved` never looks up `Ty::Var` in
-                    // `self.arena.ty_vars`, treating every `Ty::Var` purely as a wildcard.
-                    let wildcard = Ty::Var(TyVarId(usize::MAX));
-                    let sub_target = if p_idxs.len() == 1 {
-                        bindings[p_idxs[0]].clone().unwrap_or(wildcard)
-                    } else {
-                        Ty::Tuple(
-                            p_idxs
-                                .iter()
-                                .map(|&i| bindings[i].clone().unwrap_or_else(|| wildcard.clone()))
-                                .collect(),
-                        )
-                    };
-                    self.has_potential_impl_resolved(sub_trait, &sub_target, depth + 1)
-                });
-                if sub_ok {
-                    return true;
+        let mut matched_canonical_eq_impl_head = false;
+        if let Some(bucket) = self.traits.impl_by_trait.get(trait_name) {
+            for &idx in bucket {
+                let imp = &self.traits.impl_defs[idx];
+                if trait_name == "Eq" && !eq_sig_filter.matches_candidate(imp.has_canonical_eq_sig)
+                {
+                    continue;
+                }
+                let mut bindings: Vec<Option<Ty>> = vec![None; imp.param_count];
+                let mut ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
+                if compat_with_vars(
+                    self,
+                    &imp.target_template,
+                    resolved,
+                    imp.param_count,
+                    &mut bindings,
+                    &mut ctx,
+                ) {
+                    if trait_name == "Eq"
+                        && eq_sig_filter == EqSigFilter::CanonicalOnly
+                        && self
+                            .match_impl_target(
+                                &imp.target_template,
+                                imp.param_count,
+                                imp.effect_param_count,
+                                resolved,
+                            )
+                            .is_some()
+                    {
+                        matched_canonical_eq_impl_head = true;
+                    }
+                    let sub_ok = imp.constraints.iter().all(
+                        |(sub_trait, p_idxs, _, sub_eq_sig_filter)| {
+                            // Safe: `has_potential_impl_resolved` never looks up `Ty::Var` in
+                            // `self.arena.ty_vars`, treating every `Ty::Var` purely as a wildcard.
+                            let wildcard = Ty::Var(TyVarId(usize::MAX));
+                            let sub_target = if p_idxs.len() == 1 {
+                                bindings[p_idxs[0]].clone().unwrap_or(wildcard)
+                            } else {
+                                Ty::Tuple(
+                                    p_idxs
+                                        .iter()
+                                        .map(|&i| {
+                                            bindings[i].clone().unwrap_or_else(|| wildcard.clone())
+                                        })
+                                        .collect(),
+                                )
+                            };
+                            self.has_potential_impl_resolved(
+                                sub_trait,
+                                &sub_target,
+                                depth + 1,
+                                *sub_eq_sig_filter,
+                            )
+                        },
+                    );
+                    if sub_ok {
+                        return true;
+                    }
                 }
             }
+        }
+
+        if trait_name == "Eq"
+            && eq_sig_filter == EqSigFilter::CanonicalOnly
+            && !matched_canonical_eq_impl_head
+        {
+            return match resolved {
+                Ty::Never
+                | Ty::Unit
+                | Ty::Bool
+                | Ty::Int
+                | Ty::Float
+                | Ty::Rat
+                | Ty::String
+                | Ty::Keyword
+                | Ty::Bytes
+                | Ty::Singleton(_) => true,
+                Ty::Tuple(elems) => elems.iter().all(|e| {
+                    self.has_potential_impl_resolved("Eq", e, depth + 1, EqSigFilter::CanonicalOnly)
+                }),
+                Ty::List(e) | Ty::Set(e) => {
+                    self.has_potential_impl_resolved("Eq", e, depth + 1, EqSigFilter::CanonicalOnly)
+                }
+                Ty::Map(k, v) => {
+                    self.has_potential_impl_resolved("Eq", k, depth + 1, EqSigFilter::CanonicalOnly)
+                        && self.has_potential_impl_resolved(
+                            "Eq",
+                            v,
+                            depth + 1,
+                            EqSigFilter::CanonicalOnly,
+                        )
+                }
+                Ty::Record(row) | Ty::Variant(row) => {
+                    let Some(fields) = self.flatten_closed_field_row_refs(row) else {
+                        return false;
+                    };
+                    fields.values().all(|f| {
+                        self.has_potential_impl_resolved(
+                            "Eq",
+                            f,
+                            depth + 1,
+                            EqSigFilter::CanonicalOnly,
+                        )
+                    })
+                }
+                Ty::Union(ms) => ms.iter().all(|m| {
+                    self.has_potential_impl_resolved("Eq", m, depth + 1, EqSigFilter::CanonicalOnly)
+                }),
+                Ty::Intersection(ms) => {
+                    let mut saw_pos = false;
+                    for m in ms {
+                        if !matches!(m, Ty::Neg(_)) {
+                            saw_pos = true;
+                            if !self.has_potential_impl_resolved(
+                                "Eq",
+                                m,
+                                depth + 1,
+                                EqSigFilter::CanonicalOnly,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                    saw_pos
+                }
+                Ty::Named(n, args) => {
+                    let dname = crate::common::nominal_display_name(n);
+                    if matches!(dname, "Secret-Bytes" | "UserData") {
+                        return false;
+                    }
+                    match self.lookup_canonical_type_def(n) {
+                        Some(super::TypeDef::Record(rdef)) => !(rdef.is_opaque && rdef.sealed),
+                        Some(super::TypeDef::Adt(adt)) => !(adt.is_opaque && adt.sealed),
+                        Some(super::TypeDef::Alias { .. } | super::TypeDef::Contract { .. }) => true,
+                        None => match dname {
+                            "Ordering" => args.is_empty(),
+                            "Option" => {
+                                args.len() == 1
+                                    && self.has_potential_impl_resolved(
+                                        "Eq",
+                                        &args[0],
+                                        depth + 1,
+                                        EqSigFilter::CanonicalOnly,
+                                    )
+                            }
+                            "Result" => {
+                                args.len() == 2
+                                    && self.has_potential_impl_resolved(
+                                        "Eq",
+                                        &args[0],
+                                        depth + 1,
+                                        EqSigFilter::CanonicalOnly,
+                                    )
+                                    && self.has_potential_impl_resolved(
+                                        "Eq",
+                                        &args[1],
+                                        depth + 1,
+                                        EqSigFilter::CanonicalOnly,
+                                    )
+                            }
+                            _ => false,
+                        },
+                    }
+                }
+                Ty::Function { .. }
+                | Ty::EffectHandle { .. }
+                | Ty::Regex
+                | Ty::FloatArray
+                | Ty::Neg(_)
+                | Ty::Skolem(_, _)
+                | Ty::Var(_)
+                | _ => false,
+            };
         }
 
         false
@@ -5366,20 +10312,29 @@ impl Unifier {
             return Ok(false);
         }
         let resolved = self.resolve_ty_metered(target, span)?;
-        self.try_improve_unique_multi_param_impl_resolved(trait_name, &resolved, span)
+        self.try_improve_unique_multi_param_impl_resolved(
+            trait_name,
+            &resolved,
+            EqSigFilter::Any,
+            span,
+        )
     }
 
     fn try_improve_unique_multi_param_impl_resolved(
         &mut self,
         trait_name: &str,
         resolved: &Ty,
+        eq_sig_filter: EqSigFilter,
         span: &Span,
     ) -> Result<bool, Syntax> {
+        if trait_name == "Eq" && eq_sig_filter == EqSigFilter::CanonicalOnly {
+            return Ok(false);
+        }
         let Ty::Tuple(ref elems) = resolved else {
             return Ok(false);
         };
         if elems.len() < 2
-            || !self.ty_has_unbound_var(resolved)
+            || !self.ty_has_unbound_var_or_effect_row(resolved)
             || elems.iter().all(|e| matches!(e, Ty::Var(_)))
         {
             return Ok(false);
@@ -5396,7 +10351,11 @@ impl Unifier {
                     span,
                 ));
             }
-            if self.traits.given_dicts[idx].trait_name != trait_name {
+            if self.traits.given_dicts[idx].trait_name != trait_name
+                || (trait_name == "Eq"
+                    && !eq_sig_filter
+                        .matches_candidate(self.traits.given_dicts[idx].has_canonical_eq_sig))
+            {
                 continue;
             }
             let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
@@ -5425,17 +10384,25 @@ impl Unifier {
         }
 
         let mut matching_idx: Option<usize> = None;
-        let impl_count = self.traits.impl_defs.len();
-        for idx in 0..impl_count {
+        let bucket_len = self
+            .traits
+            .impl_by_trait
+            .get(trait_name)
+            .map_or(0, Vec::len);
+        for pos in 0..bucket_len {
+            let idx = self.traits.impl_by_trait.get(trait_name).unwrap()[pos];
+            if trait_name == "Eq"
+                && !eq_sig_filter
+                    .matches_candidate(self.traits.impl_defs[idx].has_canonical_eq_sig)
+            {
+                continue;
+            }
             self.limits.unify_steps = self.limits.unify_steps.saturating_add(1);
             if self.limits.unify_steps > super::MAX_UNIFY_STEPS {
                 return Err(Syntax::error(
                     "Type inference exceeded unification complexity limit while improving trait constraints",
                     span,
                 ));
-            }
-            if self.traits.impl_defs[idx].trait_name != trait_name {
-                continue;
             }
             let rem = super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps);
             let tmpl_cost = Self::ty_instantiate_cost_capped(
@@ -5493,9 +10460,21 @@ impl Unifier {
         &mut self,
         wanted: &[WantedConstraint],
     ) -> Result<(), Syntax> {
+        self.improve_wanted_slice_progress(wanted).map(|_| ())
+    }
+
+    /// Like [`Self::improve_wanted_slice`], returning `Ok(true)` when at least
+    /// one wanted constraint grounded a type variable, skipping any outer
+    /// constraint blocked by an active inner lexical declaration scope or
+    /// `module` body.
+    pub(super) fn improve_wanted_slice_progress(
+        &mut self,
+        wanted: &[WantedConstraint],
+    ) -> Result<bool, Syntax> {
         if wanted.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut made_progress = false;
         for _ in 0..8 {
             let mut any_changed = false;
             for wc in wanted {
@@ -5505,6 +10484,12 @@ impl Unifier {
                         "Type inference exceeded unification complexity limit while improving trait constraints",
                         &wc.span,
                     ));
+                }
+                if self.is_constraint_blocked_by_active_decl_scopes(wc.origin_id, &wc.trait_name) {
+                    continue;
+                }
+                if wc.trait_name == "Eq" && wc.eq_sig_filter == EqSigFilter::CanonicalOnly {
+                    continue;
                 }
                 if !self.is_multi_param_trait(&wc.trait_name) {
                     continue;
@@ -5516,16 +10501,20 @@ impl Unifier {
                 if self.try_improve_unique_multi_param_impl_resolved(
                     &wc.trait_name,
                     &target,
+                    wc.eq_sig_filter,
                     &wc.span,
                 )? {
                     any_changed = true;
                 }
             }
+            if any_changed {
+                made_progress = true;
+            }
             if !any_changed {
                 break;
             }
         }
-        Ok(())
+        Ok(made_progress)
     }
 
     /// Returns `true` if `ty` mentions any `Condition` (`raise`) or `Warning`
@@ -5603,6 +10592,7 @@ impl Unifier {
         for payload in &self.effects.escape_payloads[pre_payloads_len..] {
             match payload {
                 super::EscapePayload::Ty(ty) => ty_stack.push(ty),
+                super::EscapePayload::LocalOnlyTy(_) => {}
                 super::EscapePayload::EffectRow(er) => eff_stack.push(er),
                 super::EscapePayload::FieldRow(fr) => field_stack.push(fr),
             }
@@ -5754,12 +10744,7 @@ impl Unifier {
         // If no `impl` currently exists for `wc.trait_name`, no finalized
         // non-sink `impl` can conclusively cover `wc` (a future `impl` could
         // be a sink), so fail closed in O(impls) without resolving `wc.ty`.
-        if !self
-            .traits
-            .impl_defs
-            .iter()
-            .any(|imp| imp.trait_name == wc.trait_name)
-        {
+        if !self.traits.impl_by_trait.contains_key(&wc.trait_name) {
             return true;
         }
         let mut resolve_budget = TRAIT_REP_WALK_BUDGET;
@@ -5769,10 +10754,11 @@ impl Unifier {
         }
         let mut steps = 0usize;
         let mut rep_ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
-        let mut visited_false: HashSet<(String, String)> = HashSet::new();
+        let mut visited_false: HashSet<(String, EqSigFilter, String)> = HashSet::new();
         self.wanted_may_hit_escape_sink_impl_resolved(
             &wc.trait_name,
             &target,
+            wc.eq_sig_filter,
             0,
             &mut steps,
             &mut rep_ctx,
@@ -5780,14 +10766,16 @@ impl Unifier {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wanted_may_hit_escape_sink_impl_resolved(
         &self,
         trait_name: &str,
         resolved: &Ty,
+        eq_sig_filter: EqSigFilter,
         depth: usize,
         steps: &mut usize,
         rep_ctx: &mut RepWalkCtx,
-        visited_false: &mut HashSet<(String, String)>,
+        visited_false: &mut HashSet<(String, EqSigFilter, String)>,
     ) -> bool {
         *steps = steps.saturating_add(1);
         if *steps > MAX_SINK_SEARCH_STEPS
@@ -5900,7 +10888,7 @@ impl Unifier {
 
         let mut key_buf = String::new();
         let memo_key = if sink_target_memo_key(resolved, 0, &mut key_buf) {
-            if visited_false.contains(&(trait_name.to_string(), key_buf.clone())) {
+            if visited_false.contains(&(trait_name.to_string(), eq_sig_filter, key_buf.clone())) {
                 return false;
             }
             Some(key_buf)
@@ -6038,7 +11026,10 @@ impl Unifier {
             if *steps > MAX_SINK_SEARCH_STEPS || rep_ctx.budget == 0 {
                 return true;
             }
-            if active.trait_name == trait_name {
+            if active.trait_name == trait_name
+                && (trait_name != "Eq"
+                    || eq_sig_filter.matches_candidate(active.has_canonical_eq_sig))
+            {
                 let mut none_bindings = [];
                 if sink_compat_with_vars(
                     self,
@@ -6058,7 +11049,10 @@ impl Unifier {
             if *steps > MAX_SINK_SEARCH_STEPS || rep_ctx.budget == 0 {
                 return true;
             }
-            if given.trait_name == trait_name {
+            if given.trait_name == trait_name
+                && (trait_name != "Eq"
+                    || eq_sig_filter.matches_candidate(given.has_canonical_eq_sig))
+            {
                 let g_ty = self.resolve_ty_bounded(&given.target_ty, &mut rep_ctx.budget);
                 if rep_ctx.budget == 0 {
                     return true;
@@ -6078,63 +11072,72 @@ impl Unifier {
         }
 
         let mut matched_conclusive_impl = false;
-        for (idx, imp) in self.traits.impl_defs.iter().enumerate() {
-            *steps = steps.saturating_add(1);
-            if *steps > MAX_SINK_SEARCH_STEPS || rep_ctx.budget == 0 {
-                return true;
-            }
-            if imp.trait_name != trait_name {
-                continue;
-            }
-            let mut bindings: Vec<Option<Ty>> = vec![None; imp.param_count];
-            if sink_compat_with_vars(
-                self,
-                &imp.target_template,
-                resolved,
-                imp.param_count,
-                &mut bindings,
-                rep_ctx,
-            ) {
-                if rep_ctx.budget == 0
-                    || imp.has_escape_sink
-                    || self.traits.active_impl_indices.contains(&idx)
+        if let Some(bucket) = self.traits.impl_by_trait.get(trait_name) {
+            for &idx in bucket {
+                let imp = &self.traits.impl_defs[idx];
+                if trait_name == "Eq" && !eq_sig_filter.matches_candidate(imp.has_canonical_eq_sig)
                 {
+                    continue;
+                }
+                *steps = steps.saturating_add(1);
+                if *steps > MAX_SINK_SEARCH_STEPS || rep_ctx.budget == 0 {
                     return true;
                 }
-                let sub_hits_sink = imp.constraints.iter().any(|(sub_trait, p_idxs, _)| {
-                    let wildcard = Ty::Var(TyVarId(usize::MAX));
-                    let sub_target = if p_idxs.len() == 1 {
-                        bindings[p_idxs[0]].clone().unwrap_or(wildcard)
-                    } else {
-                        Ty::Tuple(
-                            p_idxs
-                                .iter()
-                                .map(|&i| bindings[i].clone().unwrap_or_else(|| wildcard.clone()))
-                                .collect(),
+                let mut bindings: Vec<Option<Ty>> = vec![None; imp.param_count];
+                if sink_compat_with_vars(
+                    self,
+                    &imp.target_template,
+                    resolved,
+                    imp.param_count,
+                    &mut bindings,
+                    rep_ctx,
+                ) {
+                    if rep_ctx.budget == 0
+                        || imp.has_escape_sink
+                        || self.traits.active_impl_indices.contains(&idx)
+                    {
+                        return true;
+                    }
+                    let sub_hits_sink = imp.constraints.iter().any(
+                        |(sub_trait, p_idxs, _, sub_eq_sig_filter)| {
+                            let wildcard = Ty::Var(TyVarId(usize::MAX));
+                            let sub_target = if p_idxs.len() == 1 {
+                                bindings[p_idxs[0]].clone().unwrap_or(wildcard)
+                            } else {
+                                Ty::Tuple(
+                                    p_idxs
+                                        .iter()
+                                        .map(|&i| {
+                                            bindings[i].clone().unwrap_or_else(|| wildcard.clone())
+                                        })
+                                        .collect(),
+                                )
+                            };
+                            self.wanted_may_hit_escape_sink_impl_resolved(
+                                sub_trait,
+                                &sub_target,
+                                *sub_eq_sig_filter,
+                                depth + 1,
+                                steps,
+                                rep_ctx,
+                                visited_false,
+                            )
+                        },
+                    );
+                    if sub_hits_sink {
+                        return true;
+                    }
+                    if self
+                        .match_impl_target(
+                            &imp.target_template,
+                            imp.param_count,
+                            imp.effect_param_count,
+                            resolved,
                         )
-                    };
-                    self.wanted_may_hit_escape_sink_impl_resolved(
-                        sub_trait,
-                        &sub_target,
-                        depth + 1,
-                        steps,
-                        rep_ctx,
-                        visited_false,
-                    )
-                });
-                if sub_hits_sink {
-                    return true;
-                }
-                if self
-                    .match_impl_target(
-                        &imp.target_template,
-                        imp.param_count,
-                        imp.effect_param_count,
-                        resolved,
-                    )
-                    .is_some()
-                {
-                    matched_conclusive_impl = true;
+                        .is_some()
+                    {
+                        matched_conclusive_impl = true;
+                    }
                 }
             }
         }
@@ -6146,8 +11149,9 @@ impl Unifier {
             return true;
         }
         if let Some(k) = memo_key {
-            visited_false.insert((trait_name.to_string(), k));
+            visited_false.insert((trait_name.to_string(), eq_sig_filter, k));
         }
+
         false
     }
 }
@@ -7033,5 +12037,3187 @@ mod tests {
             Some(false)
         );
         assert_eq!(arity_o_budget, 63);
+    }
+
+    #[test]
+    fn audit_r2_recursive_alias_eq_rolls_back_reduce_ctx() {
+        use crate::common::{Source, Span, TyVarId};
+        use crate::compiler::interface::PortableTypeExpr;
+        use crate::compiler::unify::{AdtDef, RecordDef, TypeDef};
+
+        let meta = crate::compiler::hoist::HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+
+        let mut opt_ctors = BTreeMap::new();
+        opt_ctors.insert("Some".to_string(), Some(PortableTypeExpr::Var(0)));
+        opt_ctors.insert("None".to_string(), None);
+        let opt_def = TypeDef::Adt(AdtDef {
+            name: "Option".to_string(),
+            qualified_name: "Option".to_string(),
+            param_count: 1,
+            constructors: opt_ctors,
+            ctor_order: vec!["Some".to_string(), "None".to_string()],
+            is_opaque: false,
+            sealed: false,
+        });
+        u.scopes
+            .canonical_type_defs
+            .insert("Option".to_string(), opt_def.clone());
+        u.scopes
+            .type_defs
+            .insert("Option".to_string(), opt_def);
+
+        let node_def = TypeDef::Record(RecordDef {
+            name: "Node".to_string(),
+            qualified_name: "Node".to_string(),
+            param_count: 1,
+            fields: vec![
+                ("v".to_string(), PortableTypeExpr::Var(0)),
+                (
+                    "next".to_string(),
+                    PortableTypeExpr::Named(
+                        "Option".to_string(),
+                        vec![PortableTypeExpr::Named(
+                            "Alias".to_string(),
+                            vec![PortableTypeExpr::Var(0)],
+                        )],
+                    ),
+                ),
+            ],
+            defaults: Arc::new(BTreeMap::new()),
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        });
+        let alias_def = TypeDef::Alias {
+            name: "Alias".to_string(),
+            qualified_name: "Alias".to_string(),
+            param_count: 1,
+            target: PortableTypeExpr::Named("Node".to_string(), vec![PortableTypeExpr::Var(0)]),
+        };
+        u.scopes
+            .canonical_type_defs
+            .insert("Node".to_string(), node_def.clone());
+        u.scopes
+            .type_defs
+            .insert("Node".to_string(), node_def);
+        u.scopes
+            .canonical_type_defs
+            .insert("Alias".to_string(), alias_def.clone());
+        u.scopes
+            .type_defs
+            .insert("Alias".to_string(), alias_def);
+
+        let var_ty = u.fresh_ty_var(VarKind::Any);
+        let Ty::Var(tv_id) = var_ty else {
+            panic!("expected fresh type variable");
+        };
+        let mut gen_set: HashSet<TyVarId> = HashSet::new();
+        gen_set.insert(tv_id);
+        let gen_row_set: HashSet<RowVarId> = HashSet::new();
+        let mut abstracted = Vec::new();
+        let mut reduce = ReduceCtx {
+            gen_set: &gen_set,
+            gen_row_set: &gen_row_set,
+            allow_abstract: true,
+            allow_existing_abstract: true,
+            abstracted: &mut abstracted,
+            used_abstracted: false,
+        };
+        let mut eq_ctx = EqSolveCtx {
+            eq_sig_filter: EqSigFilter::CanonicalOnly,
+            ..EqSolveCtx::default()
+        };
+        let target = Ty::Named("Alias".to_string(), vec![var_ty]);
+
+        let solved = u
+            .solve_constraint_inner(
+                "Eq",
+                &target,
+                None,
+                None,
+                Some(&mut reduce),
+                &span,
+                0,
+                &mut eq_ctx,
+            )
+            .expect("recursive alias Eq solve should return Ok(None), not Err");
+        assert!(
+            solved.is_none(),
+            "recursive alias over generic record must not synthesize canonical Eq"
+        );
+        assert!(
+            reduce.abstracted.is_empty(),
+            "ReduceCtx.abstracted must be rolled back on rejected recursive alias cycle"
+        );
+        assert!(
+            !reduce.used_abstracted,
+            "ReduceCtx.used_abstracted must be restored on rejected recursive alias cycle"
+        );
+    }
+
+    #[test]
+    fn audit_r8_closed_variant_has_potential_impl_eq() {
+        use crate::common::{EffectRow, FieldRow, Source, Span};
+
+        let meta = crate::compiler::hoist::HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+
+        let a_var = u.fresh_ty_var(VarKind::Any);
+        let mut closed_poly_fields = BTreeMap::new();
+        closed_poly_fields.insert("Ok".to_string(), a_var);
+        closed_poly_fields.insert("Code".to_string(), Ty::Int);
+        let closed_poly_variant = Ty::Variant(FieldRow::from_fields(closed_poly_fields, None));
+        assert!(
+            u.has_potential_impl_for("Eq", &closed_poly_variant, 0, EqSigFilter::CanonicalOnly),
+            "R8-B-LOW-2: closed Ty::Variant with Eq-compatible and unbound payloads must have potential Eq impl"
+        );
+
+        let mut closed_concrete_fields = BTreeMap::new();
+        closed_concrete_fields.insert("Num".to_string(), Ty::Int);
+        closed_concrete_fields.insert("Tag".to_string(), Ty::String);
+        let closed_concrete_variant =
+            Ty::Variant(FieldRow::from_fields(closed_concrete_fields, None));
+        assert!(
+            u.has_potential_impl_for("Eq", &closed_concrete_variant, 0, EqSigFilter::CanonicalOnly),
+            "R8-B-LOW-2: closed Ty::Variant with Eq payloads must have potential Eq impl"
+        );
+        let solved = u
+            .solve_constraint(
+                "Eq",
+                &closed_concrete_variant,
+                None,
+                None,
+                EqSigFilter::CanonicalOnly,
+                &span,
+                0,
+            )
+            .expect("closed structural variant Eq solve must succeed");
+        assert!(
+            matches!(solved, Some((DictExpr::CanonicalEq, SolveSinkKind::None))),
+            "R8-B-LOW-2: closed structural variant Eq must solve to CanonicalEq, got: {:?}",
+            solved
+        );
+
+        let mut closed_fn_fields = BTreeMap::new();
+        closed_fn_fields.insert("Ok".to_string(), u.fresh_ty_var(VarKind::Any));
+        closed_fn_fields.insert(
+            "Fn".to_string(),
+            Ty::Function {
+                arg: Box::new(Ty::Int),
+                ret: Box::new(Ty::Int),
+                effect: EffectRow::Empty,
+            },
+        );
+        let closed_fn_variant = Ty::Variant(FieldRow::from_fields(closed_fn_fields, None));
+        assert!(
+            !u.has_potential_impl_for("Eq", &closed_fn_variant, 0, EqSigFilter::CanonicalOnly),
+            "R8-B-LOW-2: closed Ty::Variant containing a function payload must not have potential Eq impl"
+        );
+
+        let open_tail = u.fresh_field_row_var();
+        let mut open_fields = BTreeMap::new();
+        open_fields.insert("Num".to_string(), Ty::Int);
+        let open_variant = Ty::Variant(FieldRow::from_fields(open_fields, Some(open_tail)));
+        assert!(
+            !u.has_potential_impl_for("Eq", &open_variant, 0, EqSigFilter::CanonicalOnly),
+            "R8-B-LOW-2: open Ty::Variant row must not have potential Eq impl"
+        );
+    }
+
+    #[test]
+    fn r11_deferred_key_truncation_and_eq_overlap_budget_propagation() {
+        use crate::common::{Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // 1. [R11-A-LOW-1] Oversized deferred types in `dict_expr_dispatch_key_canon`
+        //    stay bounded and append `#trunc:{cid}` so distinct truncated constraints
+        //    fail closed as distinct instead of colliding.
+        let mut big_a_elems = vec![Ty::Int; 300];
+        let mut big_b_elems = vec![Ty::Int; 300];
+        big_a_elems[299] = Ty::Bool;
+        big_b_elems[299] = Ty::String;
+        u.traits.wanted_stack.last_mut().unwrap().push(WantedConstraint {
+            id: 101,
+            origin_id: 101,
+            trait_name: "Eq".to_string(),
+            ty: Ty::Tuple(big_a_elems),
+            effect: None,
+            method_name: None,
+            method_ty: None,
+            eq_sig_filter: EqSigFilter::CanonicalOnly,
+            span: span.clone(),
+        });
+        u.traits.wanted_stack.last_mut().unwrap().push(WantedConstraint {
+            id: 202,
+            origin_id: 202,
+            trait_name: "Eq".to_string(),
+            ty: Ty::Tuple(big_b_elems),
+            effect: None,
+            method_name: None,
+            method_ty: None,
+            eq_sig_filter: EqSigFilter::CanonicalOnly,
+            span: span.clone(),
+        });
+        u.traits.wanted_stack.last_mut().unwrap().push(WantedConstraint {
+            id: 303,
+            origin_id: 303,
+            trait_name: "Eq".to_string(),
+            ty: Ty::Int,
+            effect: None,
+            method_name: None,
+            method_ty: None,
+            eq_sig_filter: EqSigFilter::CanonicalOnly,
+            span: span.clone(),
+        });
+        u.traits.wanted_stack.last_mut().unwrap().push(WantedConstraint {
+            id: 404,
+            origin_id: 404,
+            trait_name: "Eq".to_string(),
+            ty: Ty::Int,
+            effect: None,
+            method_name: None,
+            method_ty: None,
+            eq_sig_filter: EqSigFilter::CanonicalOnly,
+            span: span.clone(),
+        });
+        let param_canon = HashMap::new();
+        let (k1, d1) = u.dict_expr_dispatch_key_canon(&DictExpr::Deferred(101), &param_canon);
+        let (k2, d2) = u.dict_expr_dispatch_key_canon(&DictExpr::Deferred(202), &param_canon);
+        assert!(
+            k1.ends_with("#trunc:101") && k2.ends_with("#trunc:202"),
+            "oversized deferred keys must fail closed with #trunc:cid, got: {} vs {}",
+            k1,
+            k2
+        );
+        assert_ne!(k1, k2, "distinct truncated deferred constraints must not collide");
+        assert!(k1.len() <= 280 && d1.len() <= 280 && d2.len() <= 280);
+
+        let (ks1, _) = u.dict_expr_dispatch_key_canon(&DictExpr::Deferred(303), &param_canon);
+        let (ks2, _) = u.dict_expr_dispatch_key_canon(&DictExpr::Deferred(404), &param_canon);
+        assert_eq!(
+            ks1, ks2,
+            "small identical deferred constraints must still produce identical keys"
+        );
+        assert!(!ks1.contains("#trunc:"));
+
+        // 2. [R11-A-HIGH-3] `canonical_eq_impl_overlaps_target`:
+        //    - disjoint heads reject in O(1) with 0 unify_steps spent,
+        //    - wildcard `Ty::Var` short-circuits in O(1) with zero cloning,
+        //    - matching concrete wide targets propagate `RepWalkCtx` work into `unify_steps`,
+        //    - near `MAX_UNIFY_STEPS` fails closed cleanly with complexity limit error.
+        let box_b_def = crate::compiler::unify::TypeDef::Record(crate::compiler::unify::RecordDef {
+            name: "BoxB".to_string(),
+            qualified_name: "BoxB".to_string(),
+            param_count: 1,
+            fields: vec![("val".to_string(), PortableTypeExpr::Var(0))],
+            defaults: Arc::new(BTreeMap::new()),
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        });
+        u.scopes
+            .canonical_type_defs
+            .insert("BoxB".to_string(), box_b_def.clone());
+        u.scopes.type_defs.insert("BoxB".to_string(), box_b_def);
+        u.scopes.variance_epoch += 1;
+
+        let wide_inner = Ty::Tuple(vec![Ty::Int; 300]);
+        let imp_disjoint = Ty::Named("BoxA".to_string(), vec![Ty::Var(TyVarId(0))]);
+        let norm_target = Ty::Named("BoxB".to_string(), vec![wide_inner.clone()]);
+        let steps_before_disjoint = u.limits.unify_steps;
+        let disjoint_res = u
+            .canonical_eq_impl_overlaps_target(&imp_disjoint, &norm_target, &span)
+            .expect("disjoint head overlap check must succeed");
+        assert!(!disjoint_res);
+        assert_eq!(
+            u.limits.unify_steps, steps_before_disjoint,
+            "O(1) disjoint head pre-check must not walk or clone wide target"
+        );
+
+        let imp_var = Ty::Named("BoxB".to_string(), vec![Ty::Var(TyVarId(0))]);
+        let steps_before_var = u.limits.unify_steps;
+        let var_res = u
+            .canonical_eq_impl_overlaps_target(&imp_var, &norm_target, &span)
+            .expect("wildcard head overlap check must succeed");
+        assert!(var_res);
+        assert!(
+            u.limits.unify_steps - steps_before_var < 20,
+            "stateless wildcard overlap must match in O(1) without walking wide target, spent {}",
+            u.limits.unify_steps - steps_before_var
+        );
+
+        let imp_match = Ty::Named("BoxB".to_string(), vec![wide_inner]);
+        let steps_before_match = u.limits.unify_steps;
+        let match_res = u
+            .canonical_eq_impl_overlaps_target(&imp_match, &norm_target, &span)
+            .expect("matching wide target overlap check within budget must succeed");
+        assert!(match_res);
+        assert!(
+            u.limits.unify_steps - steps_before_match >= 300,
+            "matching head overlap check must propagate consumed steps to unify_steps, spent {}",
+            u.limits.unify_steps - steps_before_match
+        );
+
+        u.limits.unify_steps = crate::compiler::unify::MAX_UNIFY_STEPS - 50;
+        let err = u
+            .canonical_eq_impl_overlaps_target(&imp_match, &norm_target, &span)
+            .expect_err("overlap check exceeding MAX_UNIFY_STEPS must fail closed");
+        assert!(
+            err.reason().contains("complexity limit"),
+            "expected complexity limit error, got: {}",
+            err.reason()
+        );
+    }
+
+    #[test]
+    fn r11_step4_overlap_more_recent_specialized_eq_impls() {
+        use crate::common::{Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::interface::ModuleId;
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // Helper pushing a generic canonical `impl Eq` at an older bucket slot
+        // followed by a specialized non-prelude canonical `impl Eq` at a newer slot.
+        let make_impl = |target_template: Ty,
+                         param_count: usize,
+                         constraints: Vec<(String, Vec<usize>, ConstraintEffect, EqSigFilter)>,
+                         dict_field: &str,
+                         sym_id: usize,
+                         is_canonical_eq: bool| {
+            Arc::new(ImplDef {
+                trait_name: "Eq".to_string(),
+                target_template,
+                param_count,
+                effect_param_count: 0,
+                effect_tags: Vec::new(),
+                effect_tail_var: None,
+                constraints,
+                access: DictAccess::Local(UniqueSymbol(sym_id)),
+                dict_field_name: dict_field.to_string(),
+                origin: (ModuleId::LOCAL, dict_field.to_string()),
+                has_escape_sink: false,
+                is_canonical_eq,
+                has_canonical_eq_sig: true,
+            })
+        };
+
+        let mut u = Unifier::new(&meta);
+        // Register nominal definitions for `Option` (empty-inhabited via `None`),
+        // `Queue` (empty-inhabited via `List[a]` fields), and `Wrap` (provably
+        // uninhabited at `Never`, so `Wrap[String]` is genuinely disjoint from `Wrap[Int]`).
+        let mut opt_ctors = BTreeMap::new();
+        opt_ctors.insert("None".to_string(), None);
+        opt_ctors.insert("Some".to_string(), Some(PortableTypeExpr::Var(0)));
+        let opt_def = crate::compiler::unify::TypeDef::Adt(crate::compiler::unify::AdtDef {
+            name: "Option".to_string(),
+            qualified_name: "Option".to_string(),
+            param_count: 1,
+            constructors: opt_ctors,
+            ctor_order: vec!["None".to_string(), "Some".to_string()],
+            is_opaque: false,
+            sealed: false,
+        });
+        let queue_def = crate::compiler::unify::TypeDef::Record(crate::compiler::unify::RecordDef {
+            name: "Queue".to_string(),
+            qualified_name: "Queue".to_string(),
+            param_count: 1,
+            fields: vec![
+                ("front".to_string(), PortableTypeExpr::List(Box::new(PortableTypeExpr::Var(0)))),
+                ("back".to_string(), PortableTypeExpr::List(Box::new(PortableTypeExpr::Var(0)))),
+            ],
+            defaults: Arc::new(BTreeMap::new()),
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        });
+        let wrap_def = crate::compiler::unify::TypeDef::Record(crate::compiler::unify::RecordDef {
+            name: "Wrap".to_string(),
+            qualified_name: "Wrap".to_string(),
+            param_count: 1,
+            fields: vec![("val".to_string(), PortableTypeExpr::Var(0))],
+            defaults: Arc::new(BTreeMap::new()),
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        });
+        let wrap_sem_def =
+            crate::compiler::unify::TypeDef::Record(crate::compiler::unify::RecordDef {
+                name: "WrapSem".to_string(),
+                qualified_name: "WrapSem".to_string(),
+                param_count: 1,
+                fields: vec![("val".to_string(), PortableTypeExpr::Var(0))],
+                defaults: Arc::new(BTreeMap::new()),
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            });
+        for (name, def) in [
+            ("Option", opt_def),
+            ("Queue", queue_def),
+            ("Wrap", wrap_def),
+            ("WrapSem", wrap_sem_def),
+        ] {
+            u.scopes
+                .canonical_type_defs
+                .insert(name.to_string(), def.clone());
+            u.scopes.type_defs.insert(name.to_string(), def);
+        }
+        u.scopes.variance_epoch += 1;
+
+        // Prelude-style scalar impls so concrete element constraints (`Eq[String]`, `Eq[Int]`) solve.
+        u.push_impl_def(make_impl(Ty::String, 0, Vec::new(), "__eq_str", 1, true));
+        u.push_impl_def(make_impl(Ty::Int, 0, Vec::new(), "__eq_int", 2, true));
+
+        // 1. Generic `List[a]` (prelude `is_canonical_eq = true`) + more-recent `List[Int]`.
+        u.push_impl_def(make_impl(
+            Ty::List(Box::new(Ty::Var(TyVarId(0)))),
+            1,
+            vec![("Eq".to_string(), vec![0], ConstraintEffect::None, EqSigFilter::CanonicalOnly)],
+            "__eq_list_a",
+            10,
+            true,
+        ));
+        u.push_impl_def(make_impl(
+            Ty::List(Box::new(Ty::Int)),
+            0,
+            Vec::new(),
+            "__eq_list_int",
+            11,
+            false,
+        ));
+
+        // 2. Generic `Option[a]` (prelude `is_canonical_eq = true`) + more-recent `Option[Int]`.
+        u.push_impl_def(make_impl(
+            Ty::Named("Option".to_string(), vec![Ty::Var(TyVarId(0))]),
+            1,
+            vec![("Eq".to_string(), vec![0], ConstraintEffect::None, EqSigFilter::CanonicalOnly)],
+            "__eq_opt_a",
+            20,
+            true,
+        ));
+        u.push_impl_def(make_impl(
+            Ty::Named("Option".to_string(), vec![Ty::Int]),
+            0,
+            Vec::new(),
+            "__eq_opt_int",
+            21,
+            false,
+        ));
+
+        // 3. Generic `Queue[a]` (semantic `std.queue`, `is_canonical_eq = false`) + more-recent `Queue[Int]`.
+        u.push_impl_def(make_impl(
+            Ty::Named("Queue".to_string(), vec![Ty::Var(TyVarId(0))]),
+            1,
+            vec![("Eq".to_string(), vec![0], ConstraintEffect::None, EqSigFilter::CanonicalOnly)],
+            "__eq_queue_a",
+            30,
+            false,
+        ));
+        u.push_impl_def(make_impl(
+            Ty::Named("Queue".to_string(), vec![Ty::Int]),
+            0,
+            Vec::new(),
+            "__eq_queue_int",
+            31,
+            false,
+        ));
+
+        // 4. Uninhabited-at-`Never` generic `Wrap[a]` (`is_canonical_eq = true`) + `Wrap[Int]`,
+        //    and semantic `WrapSem[a]` (`is_canonical_eq = false`) + `WrapSem[Int]`.
+        u.push_impl_def(make_impl(
+            Ty::Named("Wrap".to_string(), vec![Ty::Var(TyVarId(0))]),
+            1,
+            vec![("Eq".to_string(), vec![0], ConstraintEffect::None, EqSigFilter::CanonicalOnly)],
+            "__eq_wrap_a",
+            40,
+            true,
+        ));
+        u.push_impl_def(make_impl(
+            Ty::Named("Wrap".to_string(), vec![Ty::Int]),
+            0,
+            Vec::new(),
+            "__eq_wrap_int",
+            41,
+            false,
+        ));
+        u.push_impl_def(make_impl(
+            Ty::Named("WrapSem".to_string(), vec![Ty::Var(TyVarId(0))]),
+            1,
+            vec![("Eq".to_string(), vec![0], ConstraintEffect::None, EqSigFilter::CanonicalOnly)],
+            "__eq_wrap_sem_a",
+            50,
+            false,
+        ));
+        u.push_impl_def(make_impl(
+            Ty::Named("WrapSem".to_string(), vec![Ty::Int]),
+            0,
+            Vec::new(),
+            "__eq_wrap_sem_int",
+            51,
+            false,
+        ));
+
+        // Give rigid skolem `a` an `Eq[a]` dictionary so `List[a]`/`Option[a]`/`Queue[a]`/`Wrap[a]`
+        // WOULD silently satisfy the older generic impl if Step 4 lacked the overlap check.
+        let sk_a = Ty::Skolem(9001, "a".to_string());
+        u.traits.given_dicts.push(GivenDict {
+            trait_name: "Eq".to_string(),
+            target_ty: sk_a.clone(),
+            effect: None,
+            expr: DictExpr::LocalParam(UniqueSymbol(99)),
+            constraint_start_id: 0,
+            has_canonical_eq_sig: true,
+        });
+
+        for (
+            label,
+            poly_ty,
+            union_ty,
+            never_ty,
+            str_ty,
+            str_overlaps_empty,
+            spec_ty,
+            spec_sym,
+            generic_sym,
+            generic_is_canon,
+        ) in [
+            (
+                "List",
+                Ty::List(Box::new(sk_a.clone())),
+                Ty::List(Box::new(Ty::union(vec![Ty::Int, Ty::String]))),
+                Ty::List(Box::new(Ty::Never)),
+                Ty::List(Box::new(Ty::String)),
+                true,
+                Ty::List(Box::new(Ty::Int)),
+                UniqueSymbol(11),
+                UniqueSymbol(10),
+                true,
+            ),
+            (
+                "Option",
+                Ty::Named("Option".to_string(), vec![sk_a.clone()]),
+                Ty::Named(
+                    "Option".to_string(),
+                    vec![Ty::union(vec![Ty::Int, Ty::String])],
+                ),
+                Ty::Named("Option".to_string(), vec![Ty::Never]),
+                Ty::Named("Option".to_string(), vec![Ty::String]),
+                true,
+                Ty::Named("Option".to_string(), vec![Ty::Int]),
+                UniqueSymbol(21),
+                UniqueSymbol(20),
+                true,
+            ),
+            (
+                "Queue",
+                Ty::Named("Queue".to_string(), vec![sk_a.clone()]),
+                Ty::Named(
+                    "Queue".to_string(),
+                    vec![Ty::union(vec![Ty::Int, Ty::String])],
+                ),
+                Ty::Named("Queue".to_string(), vec![Ty::Never]),
+                Ty::Named("Queue".to_string(), vec![Ty::String]),
+                true,
+                Ty::Named("Queue".to_string(), vec![Ty::Int]),
+                UniqueSymbol(31),
+                UniqueSymbol(30),
+                false,
+            ),
+            (
+                "Wrap",
+                Ty::Named("Wrap".to_string(), vec![sk_a.clone()]),
+                Ty::Named(
+                    "Wrap".to_string(),
+                    vec![Ty::union(vec![Ty::Int, Ty::String])],
+                ),
+                Ty::Named("Wrap".to_string(), vec![Ty::Never]),
+                Ty::Named("Wrap".to_string(), vec![Ty::String]),
+                false,
+                Ty::Named("Wrap".to_string(), vec![Ty::Int]),
+                UniqueSymbol(41),
+                UniqueSymbol(40),
+                true,
+            ),
+            (
+                "WrapSem",
+                Ty::Named("WrapSem".to_string(), vec![sk_a.clone()]),
+                Ty::Named(
+                    "WrapSem".to_string(),
+                    vec![Ty::union(vec![Ty::Int, Ty::String])],
+                ),
+                Ty::Named("WrapSem".to_string(), vec![Ty::Never]),
+                Ty::Named("WrapSem".to_string(), vec![Ty::String]),
+                false,
+                Ty::Named("WrapSem".to_string(), vec![Ty::Int]),
+                UniqueSymbol(51),
+                UniqueSymbol(50),
+                false,
+            ),
+        ] {
+            for (kind, target) in [
+                ("polymorphic skolem", &poly_ty),
+                ("overlapping union", &union_ty),
+                ("bottom Never", &never_ty),
+            ] {
+                u.traits.last_eq_rejection_hint = None;
+                let res = u
+                    .solve_constraint(
+                        "Eq",
+                        target,
+                        None,
+                        None,
+                        EqSigFilter::CanonicalOnly,
+                        &span,
+                        0,
+                    )
+                    .expect("Step 4 overlap check must not error");
+                assert!(
+                    res.is_none(),
+                    "R11-A-HIGH-1 {} ({}) must be blocked by more-recent specialized impl Eq, got: {:?}",
+                    label,
+                    kind,
+                    res
+                );
+                assert!(
+                    u.traits
+                        .last_eq_rejection_hint
+                        .as_deref()
+                        .is_some_and(|h| h.contains("overlapping")),
+                    "R11-A-HIGH-1 {} ({}) must record overlapping impl rejection hint, got: {:?}",
+                    label,
+                    kind,
+                    u.traits.last_eq_rejection_hint
+                );
+            }
+
+            // Under R15-B-HIGH-3, `List[String]`/`Option[String]`/`Queue[String]`
+            // are inhabited at `Never` (`[]`, `None`, empty queue) so they overlap
+            // `*[Int]` and are blocked, while genuinely uninhabited-at-`Never`
+            // `Wrap[String]` / `WrapSem[String]` resolve cleanly via older generic impl.
+            let disj = u
+                .solve_constraint(
+                    "Eq",
+                    &str_ty,
+                    None,
+                    None,
+                    EqSigFilter::CanonicalOnly,
+                    &span,
+                    0,
+                )
+                .expect("String concrete Eq solve must not error");
+            if str_overlaps_empty {
+                assert!(
+                    disj.is_none(),
+                    "R15-B-HIGH-3 empty-inhabited {}[String] must be blocked by {}[Int], got: {:?}",
+                    label,
+                    label,
+                    disj
+                );
+            } else if generic_is_canon {
+                assert!(
+                    matches!(disj, Some((DictExpr::CanonicalEq, SolveSinkKind::None))),
+                    "R11-A-HIGH-1 disjoint {}[String] must resolve to prelude CanonicalEq, got: {:?}",
+                    label,
+                    disj
+                );
+            } else {
+                assert!(
+                    matches!(disj, Some((DictExpr::ImplApp(DictAccess::Local(s), _), _)) if s == generic_sym),
+                    "R11-A-HIGH-1 disjoint {}[String] must resolve to older generic impl, got: {:?}",
+                    label,
+                    disj
+                );
+            }
+
+            // Matching `Int` specialization resolves directly to the newer specialized impl.
+            let spec = u
+                .solve_constraint(
+                    "Eq",
+                    &spec_ty,
+                    None,
+                    None,
+                    EqSigFilter::CanonicalOnly,
+                    &span,
+                    0,
+                )
+                .expect("specialized concrete Eq solve must succeed");
+            assert!(
+                matches!(spec, Some((DictExpr::ImplRef(DictAccess::Local(s)), _)) if s == spec_sym),
+                "R11-A-HIGH-1 specialized {}[Int] must resolve directly to specialized impl, got: {:?}",
+                label,
+                spec
+            );
+        }
+    }
+
+    #[test]
+    fn r12_a_high_1_zero_clone_field_row_flatten_and_normalize_bounds() {
+        use crate::common::{FieldRow, Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::unify::{RowVarState, MAX_UNIFY_STEPS};
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // 1. 13-step doubling payload (`2^13 = 8192` leaves, `16,383` nodes) in
+        //    `{ a_tag :: Int, z_payload :: R13 }` checked against `{ a_tag :: String, z_payload :: Int }`:
+        //    `flatten_field_row_refs` must borrow fields without deep-cloning `z_payload`.
+        let mut big_payload = Ty::Int;
+        for _ in 0..13 {
+            big_payload = Ty::Tuple(vec![big_payload.clone(), big_payload]);
+        }
+        let mut imp_fields = BTreeMap::new();
+        imp_fields.insert("a_tag".to_string(), Ty::Int);
+        imp_fields.insert("z_payload".to_string(), big_payload.clone());
+        let imp_rec = Ty::Record(FieldRow::from_fields(imp_fields.clone(), None));
+        let imp_var = Ty::Variant(FieldRow::from_fields(imp_fields, None));
+
+        let mut target_fields = BTreeMap::new();
+        target_fields.insert("a_tag".to_string(), Ty::String);
+        target_fields.insert("z_payload".to_string(), Ty::Int);
+        let norm_rec = Ty::Record(FieldRow::from_fields(target_fields.clone(), None));
+        let norm_var = Ty::Variant(FieldRow::from_fields(target_fields, None));
+
+        for (label, imp_ty, norm_ty) in [
+            ("Record", &imp_rec, &norm_rec),
+            ("Variant", &imp_var, &norm_var),
+        ] {
+            let steps_before = u.limits.unify_steps;
+            let overlapped = u
+                .canonical_eq_impl_overlaps_target(imp_ty, norm_ty, &span)
+                .expect("disjoint 2-field row overlap check must succeed");
+            let spent = u.limits.unify_steps - steps_before;
+            assert!(
+                !overlapped,
+                "R12-A-HIGH-1 {} mismatched a_tag must be disjoint",
+                label
+            );
+            assert!(
+                spent < 50,
+                "R12-A-HIGH-1 {} must not clone or traverse 16k-node z_payload, spent {} steps",
+                label,
+                spent
+            );
+        }
+
+        // 2. Shadowing order: outermost `Extend` must win, matching `FieldRow::flatten()`.
+        let shadowed_row = FieldRow::Extend {
+            label: "x".to_string(),
+            ty: Box::new(Ty::Int),
+            tail: Box::new(FieldRow::Extend {
+                label: "x".to_string(),
+                ty: Box::new(Ty::String),
+                tail: Box::new(FieldRow::Empty),
+            }),
+        };
+        let mut x_str = BTreeMap::new();
+        x_str.insert("x".to_string(), Ty::String);
+        let mut x_int = BTreeMap::new();
+        x_int.insert("x".to_string(), Ty::Int);
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::Record(shadowed_row.clone()),
+                &Ty::Record(FieldRow::from_fields(x_str, None)),
+                &span,
+            )
+            .expect("shadowed row check against String must succeed"),
+            "R12-A-HIGH-1 outermost Extend (Int) must shadow inner Extend (String)"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Record(shadowed_row),
+                &Ty::Record(FieldRow::from_fields(x_int, None)),
+                &span,
+            )
+            .expect("shadowed row check against Int must succeed"),
+            "R12-A-HIGH-1 outermost Extend (Int) must match Int"
+        );
+
+        // 3. Flat row exceeding `TRAIT_REP_WALK_BUDGET` fails closed to `Ok(true)`
+        //    under normal steps and returns complexity-limit `Err` near `MAX_UNIFY_STEPS`.
+        let mut wide_row = FieldRow::Empty;
+        for i in (0..(TRAIT_REP_WALK_BUDGET + 256)).rev() {
+            wide_row = FieldRow::Extend {
+                label: format!("f{}", i),
+                ty: Box::new(Ty::Int),
+                tail: Box::new(wide_row),
+            };
+        }
+        let wide_rec = Ty::Record(wide_row);
+        let mut single_other = BTreeMap::new();
+        single_other.insert("other".to_string(), Ty::String);
+        let small_rec = Ty::Record(FieldRow::from_fields(single_other, None));
+
+        u.limits.unify_steps = 0;
+        let fail_closed = u
+            .canonical_eq_impl_overlaps_target(&wide_rec, &small_rec, &span)
+            .expect("oversized row must fail closed conservatively");
+        assert!(
+            fail_closed,
+            "R12-A-HIGH-1 oversized row exhausting ctx.budget must fail closed to Ok(true)"
+        );
+
+        u.limits.unify_steps = MAX_UNIFY_STEPS - 50;
+        let err = u
+            .canonical_eq_impl_overlaps_target(&wide_rec, &small_rec, &span)
+            .expect_err("oversized row near MAX_UNIFY_STEPS must return complexity error");
+        assert!(
+            err.reason().contains("complexity limit"),
+            "expected complexity limit error, got: {}",
+            err.reason()
+        );
+
+        // 4. `normalize_target_for_eq_overlap` on 13-step nested record rows and
+        //    long `RowVarState::LinkField` chains stays strictly bounded and fails closed.
+        let mut nested_rec = Ty::Int;
+        for _ in 0..13 {
+            let mut pair = BTreeMap::new();
+            pair.insert("a".to_string(), nested_rec.clone());
+            pair.insert("b".to_string(), nested_rec);
+            nested_rec = Ty::Record(FieldRow::from_fields(pair, None));
+        }
+
+        u.limits.unify_steps = 0;
+        let (_, wildcards) = u
+            .normalize_target_for_eq_overlap(&nested_rec, &span)
+            .expect("nested record normalization must fail closed within budget");
+        assert!(
+            wildcards > 0,
+            "R12-A-HIGH-1 13-step nested record must exhaust rep_budget and emit wildcards"
+        );
+        assert!(
+            u.limits.unify_steps <= TRAIT_REP_WALK_BUDGET * 4,
+            "R12-A-HIGH-1 nested record normalization steps must stay bounded, spent {}",
+            u.limits.unify_steps
+        );
+
+        u.limits.unify_steps = MAX_UNIFY_STEPS - 50;
+        let norm_err = u
+            .normalize_target_for_eq_overlap(&nested_rec, &span)
+            .expect_err("nested record normalization near MAX_UNIFY_STEPS must fail with error");
+        assert!(
+            norm_err.reason().contains("complexity limit"),
+            "expected complexity limit error, got: {}",
+            norm_err.reason()
+        );
+
+        // Long `LinkField` chain exceeding `TRAIT_REP_WALK_BUDGET`.
+        let chain_len = TRAIT_REP_WALK_BUDGET + 64;
+        let mut rv = u.fresh_field_row_var();
+        for _ in 0..chain_len {
+            let next_rv = u.fresh_field_row_var();
+            u.arena.row_vars[rv.0] = RowVarState::LinkField(FieldRow::Var(next_rv));
+            rv = next_rv;
+        }
+        let head_rv = RowVarId(rv.0 - chain_len);
+        let linked_rec = Ty::Record(FieldRow::Var(head_rv));
+
+        u.limits.unify_steps = 0;
+        let (norm_linked, linked_params) = u
+            .normalize_target_for_eq_overlap(&linked_rec, &span)
+            .expect("long LinkField chain must fail closed to fresh wildcard");
+        assert!(
+            matches!(norm_linked, Ty::Var(_)) && linked_params == 1,
+            "R12-A-HIGH-1 long LinkField chain must fail closed to fresh wildcard, got: {:?} (params={})",
+            norm_linked,
+            linked_params
+        );
+
+        u.limits.unify_steps = MAX_UNIFY_STEPS - 50;
+        let chain_err = u
+            .normalize_target_for_eq_overlap(&linked_rec, &span)
+            .expect_err("long LinkField chain near MAX_UNIFY_STEPS must error");
+        assert!(
+            chain_err.reason().contains("complexity limit"),
+            "expected complexity limit error, got: {}",
+            chain_err.reason()
+        );
+    }
+
+    #[test]
+    fn r12_a_high_2_unify_record_named_metering_and_budget_bounds() {
+        use crate::common::{FieldRow, Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::interface::PortableTypeExpr;
+        use crate::compiler::unify::{RecordDef, TypeDef, MAX_UNIFY_STEPS};
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        let register_record = |u: &mut Unifier, name: &str, count: usize| {
+            let fields: Vec<(String, PortableTypeExpr)> = (0..count)
+                .map(|i| (format!("f{}", i), PortableTypeExpr::Int))
+                .collect();
+            let def = TypeDef::Record(RecordDef {
+                name: name.to_string(),
+                qualified_name: name.to_string(),
+                param_count: 0,
+                fields,
+                defaults: Arc::new(BTreeMap::new()),
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            });
+            u.scopes
+                .canonical_type_defs
+                .insert(name.to_string(), def.clone());
+            u.scopes.type_defs.insert(name.to_string(), def);
+        };
+
+        register_record(&mut u, "Big", 600);
+        register_record(&mut u, "Huge", TRAIT_REP_WALK_BUDGET + 256);
+
+        let open_tail = RowVarId(0);
+        let big_ty = Ty::Named("Big".to_string(), Vec::new());
+        let huge_ty = Ty::Named("Huge".to_string(), Vec::new());
+
+        // 1. 1-field open record linear scan against `Big` meters every entry.
+        let mut one_missing = BTreeMap::new();
+        one_missing.insert("missing".to_string(), Ty::Int);
+        let open_one_missing = Ty::Record(FieldRow::from_fields(one_missing, Some(open_tail)));
+
+        u.limits.unify_steps = 0;
+        let res_one_missing = u
+            .canonical_eq_impl_overlaps_target(&open_one_missing, &big_ty, &span)
+            .expect("1-field open record check against Big must succeed");
+        assert!(!res_one_missing, "missing field must reject overlap");
+        assert!(
+            u.limits.unify_steps >= 600,
+            "R12-A-HIGH-2 1-field scan must meter all 600 fields of Big, spent {}",
+            u.limits.unify_steps
+        );
+
+        let mut one_match = BTreeMap::new();
+        one_match.insert("f599".to_string(), Ty::Int);
+        let open_one_match = Ty::Record(FieldRow::from_fields(one_match, Some(open_tail)));
+        u.limits.unify_steps = 0;
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&open_one_match, &big_ty, &span)
+                .expect("matching 1-field open record must succeed"),
+            "R12-A-HIGH-2 matching 1-field open record must overlap Big"
+        );
+
+        // 1-field linear scan exhausting `ctx.budget` vs `MAX_UNIFY_STEPS` against `Huge`.
+        u.limits.unify_steps = 0;
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&open_one_missing, &huge_ty, &span)
+                .expect("1-field scan exhausting ctx.budget must fail closed"),
+            "R12-A-HIGH-2 1-field scan exhausting ctx.budget must return conservative Ok(true)"
+        );
+        u.limits.unify_steps = MAX_UNIFY_STEPS - 50;
+        let err_one = u
+            .canonical_eq_impl_overlaps_target(&open_one_missing, &huge_ty, &span)
+            .expect_err("1-field scan near MAX_UNIFY_STEPS must return complexity error");
+        assert!(
+            err_one.reason().contains("complexity limit"),
+            "expected complexity limit error, got: {}",
+            err_one.reason()
+        );
+
+        // 2. Multi-field open record pre-charges `rdef.fields` and uses HashMap index.
+        let mut multi_missing = BTreeMap::new();
+        multi_missing.insert("f0".to_string(), Ty::Int);
+        multi_missing.insert("missing".to_string(), Ty::Int);
+        let open_multi_missing = Ty::Record(FieldRow::from_fields(multi_missing, Some(open_tail)));
+
+        u.limits.unify_steps = 0;
+        let res_multi_missing = u
+            .canonical_eq_impl_overlaps_target(&open_multi_missing, &big_ty, &span)
+            .expect("multi-field open record check against Big must succeed");
+        assert!(!res_multi_missing, "multi-field missing key must reject overlap");
+        assert!(
+            u.limits.unify_steps >= 600,
+            "R12-A-HIGH-2 multi-field index build must pre-charge all 600 fields of Big, spent {}",
+            u.limits.unify_steps
+        );
+
+        let mut multi_match = BTreeMap::new();
+        multi_match.insert("f0".to_string(), Ty::Int);
+        multi_match.insert("f599".to_string(), Ty::Int);
+        let open_multi_match = Ty::Record(FieldRow::from_fields(multi_match, Some(open_tail)));
+        u.limits.unify_steps = 0;
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&open_multi_match, &big_ty, &span)
+                .expect("matching multi-field open record must succeed"),
+            "R12-A-HIGH-2 matching multi-field open record must overlap Big"
+        );
+
+        let mut multi_ty_mismatch = BTreeMap::new();
+        multi_ty_mismatch.insert("f0".to_string(), Ty::Int);
+        multi_ty_mismatch.insert("f599".to_string(), Ty::String);
+        let open_multi_mismatch =
+            Ty::Record(FieldRow::from_fields(multi_ty_mismatch, Some(open_tail)));
+        u.limits.unify_steps = 0;
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&open_multi_mismatch, &big_ty, &span)
+                .expect("type-mismatched multi-field open record must succeed"),
+            "R12-A-HIGH-2 field type mismatch must reject overlap"
+        );
+
+        // Multi-field pre-charge exhausting `ctx.budget` vs `MAX_UNIFY_STEPS` against `Huge`.
+        u.limits.unify_steps = 0;
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&open_multi_missing, &huge_ty, &span)
+                .expect("multi-field pre-charge exhausting ctx.budget must fail closed"),
+            "R12-A-HIGH-2 multi-field pre-charge exhausting ctx.budget must return conservative Ok(true)"
+        );
+        u.limits.unify_steps = MAX_UNIFY_STEPS - 50;
+        let err_multi = u
+            .canonical_eq_impl_overlaps_target(&open_multi_missing, &huge_ty, &span)
+            .expect_err("multi-field pre-charge near MAX_UNIFY_STEPS must return complexity error");
+        assert!(
+            err_multi.reason().contains("complexity limit"),
+            "expected complexity limit error, got: {}",
+            err_multi.reason()
+        );
+    }
+
+    #[test]
+    fn r14_b_high_1_stateless_linear_set_theoretic_eq_overlap() {
+        use crate::common::{Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::unify::{RecordDef, TypeDef};
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        let pair_def = TypeDef::Record(RecordDef {
+            name: "Pair".to_string(),
+            qualified_name: "Pair".to_string(),
+            param_count: 2,
+            fields: vec![
+                ("fst".to_string(), PortableTypeExpr::Var(0)),
+                ("snd".to_string(), PortableTypeExpr::Var(1)),
+            ],
+            defaults: Arc::new(BTreeMap::new()),
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        });
+        u.scopes
+            .canonical_type_defs
+            .insert("Pair".to_string(), pair_def.clone());
+        u.scopes.type_defs.insert("Pair".to_string(), pair_def);
+        u.scopes.variance_epoch += 1;
+
+        let pair_aa = Ty::Named(
+            "Pair".to_string(),
+            vec![Ty::Var(TyVarId(0)), Ty::Var(TyVarId(0))],
+        );
+        let pair_int_str = Ty::Named("Pair".to_string(), vec![Ty::Int, Ty::String]);
+        let pair_str_int = Ty::Named("Pair".to_string(), vec![Ty::String, Ty::Int]);
+        let pair_a_int = Ty::Named("Pair".to_string(), vec![Ty::Var(TyVarId(0)), Ty::Int]);
+
+        // 1. [R14-B-HIGH-1] Repeated `Ty::Var` acts as an independent linear wildcard
+        //    so union upcast (Direction A), polymorphic bypass (Direction B), and
+        //    union-occurs instantiations are all detected as overlapping in both directions.
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&pair_aa, &pair_int_str, &span)
+                .expect("Direction A overlap check must succeed"),
+            "R14-B-HIGH-1 Pair[a, a] must overlap Pair[Int, String] under union subtyping"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&pair_int_str, &pair_aa, &span)
+                .expect("Direction B overlap check must succeed"),
+            "R14-B-HIGH-1 Pair[Int, String] must overlap Pair[a, a] under union subtyping"
+        );
+        let pair_a_list_a = Ty::Named(
+            "Pair".to_string(),
+            vec![Ty::Var(TyVarId(0)), Ty::List(Box::new(Ty::Var(TyVarId(0))))],
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&pair_aa, &pair_a_list_a, &span)
+                .expect("union-occurs overlap check must succeed"),
+            "R14-B-HIGH-1 Pair[a, a] must overlap Pair[a, List[a]] under union subtyping"
+        );
+        let pair_inter = Ty::Named(
+            "Pair".to_string(),
+            vec![
+                Ty::Var(TyVarId(0)),
+                Ty::Intersection(vec![
+                    Ty::Var(TyVarId(0)),
+                    Ty::Neg(Box::new(Ty::String)),
+                ]),
+            ],
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&pair_aa, &pair_inter, &span)
+                .expect("intersection overlap check must succeed"),
+            "R14-B-HIGH-1 Pair[a, a] must overlap Pair[a, a & not String]"
+        );
+
+        // 2. Genuinely disjoint concrete positions remain disjoint.
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&pair_int_str, &pair_str_int, &span)
+                .expect("disjoint concrete pair check must succeed"),
+            "Pair[Int, String] and Pair[String, Int] must remain disjoint"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&pair_a_int, &pair_int_str, &span)
+                .expect("disjoint second-slot pair check must succeed"),
+            "Pair[a, Int] and Pair[Int, String] must remain disjoint"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&pair_a_int, &pair_str_int, &span)
+                .expect("matching second-slot pair check must succeed"),
+            "Pair[a, Int] and Pair[String, Int] must overlap"
+        );
+
+        // 3. Unions, intersections, negations, and widened singletons (`R14-B-MED-1` part 2).
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::Int,
+                &Ty::Union(vec![Ty::String, Ty::Bool]),
+                &span,
+            )
+            .expect("disjoint union check must succeed")
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Int,
+                &Ty::Union(vec![Ty::String, Ty::Int]),
+                &span,
+            )
+            .expect("overlapping union check must succeed")
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::Int,
+                &Ty::Intersection(vec![Ty::String, Ty::Neg(Box::new(Ty::singleton_str("a")))]),
+                &span,
+            )
+            .expect("disjoint intersection check must succeed")
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Int,
+                &Ty::Intersection(vec![Ty::Int, Ty::Neg(Box::new(Ty::singleton_int(0)))]),
+                &span,
+            )
+            .expect("overlapping intersection check must succeed")
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&Ty::Int, &Ty::Intersection(Vec::new()), &span)
+                .expect("empty intersection check must succeed")
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::Int,
+                &Ty::Neg(Box::new(Ty::Neg(Box::new(Ty::String)))),
+                &span,
+            )
+            .expect("double negation disjoint check must succeed")
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&Ty::Int, &Ty::Neg(Box::new(Ty::String)), &span)
+                .expect("single negation fail-closed check must succeed")
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::singleton_int(1),
+                &Ty::singleton_int(2),
+                &span,
+            )
+            .expect("widened singleton overlap check must succeed"),
+            "R14-B-MED-1 distinct Int singletons must widen to Int and overlap"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::singleton_int(1),
+                &Ty::singleton_str("1"),
+                &span,
+            )
+            .expect("cross-base singleton overlap check must succeed"),
+            "Int singleton and String singleton must widen to disjoint base types"
+        );
+    }
+
+    #[test]
+    fn r14_stateless_depth_bound_and_linear_tuple_scaling() {
+        use crate::common::{Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // 1. Concrete nesting exceeding `depth > 32` fails closed conservatively (`Ok(true)`),
+        //    while moderate nesting (10 levels) still detects disjoint inner leaves (`Ok(false)`).
+        let wrap_tuples = |leaf: Ty, n: usize| {
+            let mut cur = leaf;
+            for _ in 0..n {
+                cur = Ty::Tuple(vec![cur]);
+            }
+            cur
+        };
+        let shallow_int = wrap_tuples(Ty::Int, 10);
+        let shallow_str = wrap_tuples(Ty::String, 10);
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&shallow_int, &shallow_str, &span)
+                .expect("10-level nested tuple check must succeed"),
+            "10-level (((Int))) vs (((String))) must be disjoint"
+        );
+        let deep_int = wrap_tuples(Ty::Int, 34);
+        let deep_str = wrap_tuples(Ty::String, 34);
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&deep_int, &deep_str, &span)
+                .expect("34-level nested tuple check must fail closed"),
+            "nesting beyond depth 32 must fail closed conservatively to Ok(true)"
+        );
+
+        // 2. Large-arity linear tuples with repeated `Ty::Var` complete in O(N) without
+        //    substitution tables or chain truncation hazards.
+        let mut lhs = vec![Ty::Var(TyVarId(0)); 128];
+        lhs.push(Ty::Int);
+        let mut rhs = vec![Ty::Var(TyVarId(1)); 128];
+        rhs.push(Ty::String);
+        u.limits.unify_steps = 0;
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&Ty::Tuple(lhs), &Ty::Tuple(rhs), &span)
+                .expect("large linear tuple disjoint tail check must succeed"),
+            "final concrete Int vs String slot must still detect disjointness linearly"
+        );
+    }
+
+    #[test]
+    fn r13_b_low_1_stateless_row_flattening_deduplicates_shadowed_labels() {
+        use crate::common::{FieldRow, Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Outermost `Extend("x", Int, ...)` shadows inner `Extend("x", Var(0), Empty)`.
+        // Comparing against `{ x: String }` must see only the active `x: Int` and return disjoint.
+        let shadowed_var_row = FieldRow::Extend {
+            label: "x".to_string(),
+            ty: Box::new(Ty::Int),
+            tail: Box::new(FieldRow::Extend {
+                label: "x".to_string(),
+                ty: Box::new(Ty::Var(TyVarId(0))),
+                tail: Box::new(FieldRow::Empty),
+            }),
+        };
+        let mut x_str = BTreeMap::new();
+        x_str.insert("x".to_string(), Ty::String);
+        let x_str_row = FieldRow::from_fields(x_str, None);
+
+        let unshadowed_var_row = FieldRow::Extend {
+            label: "x".to_string(),
+            ty: Box::new(Ty::Int),
+            tail: Box::new(FieldRow::Extend {
+                label: "y".to_string(),
+                ty: Box::new(Ty::Var(TyVarId(0))),
+                tail: Box::new(FieldRow::Empty),
+            }),
+        };
+        let mut xy_row_fields = BTreeMap::new();
+        xy_row_fields.insert("x".to_string(), Ty::Int);
+        xy_row_fields.insert("y".to_string(), Ty::String);
+        let xy_str_row = FieldRow::from_fields(xy_row_fields, None);
+
+        for (kind, shadowed_ty, x_str_ty, unshadowed_ty, xy_str_ty) in [
+            (
+                "Record",
+                Ty::Record(shadowed_var_row.clone()),
+                Ty::Record(x_str_row.clone()),
+                Ty::Record(unshadowed_var_row.clone()),
+                Ty::Record(xy_str_row.clone()),
+            ),
+            (
+                "Variant",
+                Ty::Variant(shadowed_var_row),
+                Ty::Variant(x_str_row),
+                Ty::Variant(unshadowed_var_row),
+                Ty::Variant(xy_str_row),
+            ),
+        ] {
+            assert!(
+                !u.canonical_eq_impl_overlaps_target(&shadowed_ty, &x_str_ty, &span)
+                    .expect("shadowed row disjointness check must succeed"),
+                "R13-B-LOW-1 shadowed {} Extend(\"x\", Int, Extend(\"x\", Var(0), Empty)) must ignore shadowed Var(0) against x: String",
+                kind
+            );
+            assert!(
+                !u.canonical_eq_impl_overlaps_target(&x_str_ty, &shadowed_ty, &span)
+                    .expect("symmetric shadowed row disjointness check must succeed"),
+                "R13-B-LOW-1 symmetric shadowed {} must remain disjoint against x: String",
+                kind
+            );
+            assert!(
+                u.canonical_eq_impl_overlaps_target(&unshadowed_ty, &xy_str_ty, &span)
+                    .expect("unshadowed Var(0) row overlap check must succeed"),
+                "R13-B-LOW-1 unshadowed {} Extend(\"x\", Int, Extend(\"y\", Var(0), Empty)) must overlap {{ x: Int, y: String }}",
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn r13_a_low_1_zero_clone_row_tail_and_borrowed_flattening() {
+        use crate::common::{FieldRow, Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::unify::RowVarState;
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Build a large 13-step doubled payload (`16,383` nodes) inside an open row
+        // (both direct open tail and `LinkField`-chained open tail) plus a closed
+        // `LinkField`-chained row.
+        let mut big_payload = Ty::Int;
+        for _ in 0..13 {
+            big_payload = Ty::Tuple(vec![big_payload.clone(), big_payload]);
+        }
+
+        let open_rv = u.fresh_field_row_var();
+        let linked_open_rv = u.fresh_field_row_var();
+        u.arena.row_vars[linked_open_rv.0] = RowVarState::LinkField(FieldRow::Var(open_rv));
+
+        let closed_tail_rv = u.fresh_field_row_var();
+        u.arena.row_vars[closed_tail_rv.0] = RowVarState::LinkField(FieldRow::Extend {
+            label: "b".to_string(),
+            ty: Box::new(Ty::Int),
+            tail: Box::new(FieldRow::Empty),
+        });
+
+        let open_direct_row = FieldRow::Extend {
+            label: "big".to_string(),
+            ty: Box::new(big_payload.clone()),
+            tail: Box::new(FieldRow::Var(open_rv)),
+        };
+        let open_linked_row = FieldRow::Extend {
+            label: "big".to_string(),
+            ty: Box::new(big_payload),
+            tail: Box::new(FieldRow::Var(linked_open_rv)),
+        };
+        let closed_linked_row = FieldRow::Extend {
+            label: "a".to_string(),
+            ty: Box::new(Ty::String),
+            tail: Box::new(FieldRow::Var(closed_tail_rv)),
+        };
+
+        assert!(u.field_row_is_open(&open_direct_row));
+        assert!(u.field_row_is_open(&open_linked_row));
+        assert!(!u.field_row_is_open(&closed_linked_row));
+
+        for (label, row) in [
+            ("direct open", &open_direct_row),
+            ("linked open", &open_linked_row),
+        ] {
+            let rec = Ty::Record(row.clone());
+            let var = Ty::Variant(row.clone());
+            assert!(
+                u.solve_constraint("Eq", &rec, None, None, EqSigFilter::CanonicalOnly, &span, 0)
+                    .expect("open record Eq solve must not error")
+                    .is_none(),
+                "R13-A-LOW-1 {} record must return None without cloning",
+                label
+            );
+            assert!(
+                u.solve_constraint("Eq", &var, None, None, EqSigFilter::CanonicalOnly, &span, 0)
+                    .expect("open variant Eq solve must not error")
+                    .is_none(),
+                "R13-A-LOW-1 {} variant must return None without cloning",
+                label
+            );
+            assert!(
+                !u.has_potential_impl_resolved("Eq", &rec, 0, EqSigFilter::CanonicalOnly),
+                "R13-A-LOW-1 {} record has_potential_impl_resolved must return false",
+                label
+            );
+            assert!(
+                !u.has_potential_impl_resolved("Eq", &var, 0, EqSigFilter::CanonicalOnly),
+                "R13-A-LOW-1 {} variant has_potential_impl_resolved must return false",
+                label
+            );
+            let rec_err = u.make_eq_rejection_error(&rec, &span);
+            assert!(
+                rec_err.to_string().contains("open record rows"),
+                "R13-A-LOW-1 {} record hint missing, got: {}",
+                label,
+                rec_err
+            );
+            let var_err = u.make_eq_rejection_error(&var, &span);
+            assert!(
+                var_err.to_string().contains("open variant rows"),
+                "R13-A-LOW-1 {} variant hint missing, got: {}",
+                label,
+                var_err
+            );
+        }
+
+        // Closed `LinkField`-chained record and variant still solve to `CanonicalEq`
+        // and report `has_potential_impl_resolved == true`.
+        let closed_rec = Ty::Record(closed_linked_row.clone());
+        let closed_var = Ty::Variant(closed_linked_row);
+        assert!(matches!(
+            u.solve_constraint(
+                "Eq",
+                &closed_rec,
+                None,
+                None,
+                EqSigFilter::CanonicalOnly,
+                &span,
+                0,
+            )
+            .expect("closed linked record Eq solve must succeed"),
+            Some((DictExpr::CanonicalEq, SolveSinkKind::None))
+        ));
+        assert!(matches!(
+            u.solve_constraint(
+                "Eq",
+                &closed_var,
+                None,
+                None,
+                EqSigFilter::CanonicalOnly,
+                &span,
+                0,
+            )
+            .expect("closed linked variant Eq solve must succeed"),
+            Some((DictExpr::CanonicalEq, SolveSinkKind::None))
+        ));
+        assert!(u.has_potential_impl_resolved("Eq", &closed_rec, 0, EqSigFilter::CanonicalOnly));
+        assert!(u.has_potential_impl_resolved("Eq", &closed_var, 0, EqSigFilter::CanonicalOnly));
+    }
+
+    #[test]
+    fn r15_a_metering_eq_head_scan_open_interface_and_forbidden_walk() {
+        use crate::common::{Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::interface::{ModuleId, ModuleInterface};
+        use crate::compiler::unify::{
+            ModuleExports, ModuleExportsData, ModuleOrigin, TypeDef, MAX_UNIFY_STEPS,
+        };
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // 1. [R15-A-HIGH-1] `eq_head_scan_cost` scales linearly with `Ty::Named`
+        //    head lengths, and `find_overlapping_canonical_eq_impl_from` charges it.
+        let prefix = "R".repeat(4096);
+        let long_a = Ty::Named(format!("{}A", prefix), Vec::new());
+        let long_b = Ty::Named(format!("{}B", prefix), Vec::new());
+        let short_a = Ty::Named("A".to_string(), Vec::new());
+        let short_b = Ty::Named("B".to_string(), Vec::new());
+        assert_eq!(Unifier::eq_head_scan_cost(&Ty::Int, &Ty::String), 1);
+        assert_eq!(Unifier::eq_head_scan_cost(&short_a, &short_b), 3);
+        assert!(
+            Unifier::eq_head_scan_cost(&long_a, &long_b) >= 128,
+            "R15-A-HIGH-1 eq_head_scan_cost must scale linearly with both head lengths, got {}",
+            Unifier::eq_head_scan_cost(&long_a, &long_b)
+        );
+
+        let mut u = Unifier::new(&meta);
+        for i in 0..80 {
+            let name = format!("{}_{}", prefix, i);
+            u.push_impl_def(Arc::new(ImplDef {
+                trait_name: "Eq".to_string(),
+                target_template: Ty::Named(name.clone(), Vec::new()),
+                param_count: 0,
+                effect_param_count: 0,
+                effect_tags: Vec::new(),
+                effect_tail_var: None,
+                constraints: Vec::new(),
+                access: DictAccess::Local(UniqueSymbol(100 + i)),
+                dict_field_name: format!("__eq_{}", i),
+                origin: (ModuleId::LOCAL, format!("__eq_{}", i)),
+                has_escape_sink: false,
+                is_canonical_eq: false,
+                has_canonical_eq_sig: true,
+            }));
+        }
+        let target_long = Ty::Named(format!("{}_target", prefix), Vec::new());
+        u.limits.unify_steps = 0;
+        let found = u
+            .find_overlapping_canonical_eq_impl_from(&target_long, 0, &span)
+            .expect("80 long disjoint heads should fit within fresh budget");
+        assert!(found.is_none());
+        assert!(
+            u.limits.unify_steps >= 80 * 128,
+            "R15-A-HIGH-1 find_overlapping_canonical_eq_impl_from must charge eq_head_scan_cost per impl, spent {}",
+            u.limits.unify_steps
+        );
+        u.limits.unify_steps = MAX_UNIFY_STEPS - 200;
+        let scan_err = u
+            .find_overlapping_canonical_eq_impl_from(&target_long, 0, &span)
+            .expect_err("long head scan near MAX_UNIFY_STEPS must fail closed");
+        assert!(
+            scan_err.reason().contains("complexity limit"),
+            "expected complexity limit error, got: {}",
+            scan_err.reason()
+        );
+
+        // 2. [R15-A-MED-1] `open_interface_top_level` charges `unify_steps` across
+        //    both `ModuleId::LOCAL` deep-template `same_origin` equality and coherence loops.
+        let mut u_iface = Unifier::new(&meta);
+        let mut deep_ty = Ty::Int;
+        for _ in 0..9 {
+            deep_ty = Ty::Tuple(vec![deep_ty.clone(), deep_ty]);
+        }
+        let local_dup_imp = Arc::new(ImplDef {
+            trait_name: "Show".to_string(),
+            target_template: deep_ty.clone(),
+            param_count: 0,
+            effect_param_count: 0,
+            effect_tags: Vec::new(),
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            access: DictAccess::Local(UniqueSymbol(1)),
+            dict_field_name: "__show_deep".to_string(),
+            origin: (ModuleId::LOCAL, "__show_deep".to_string()),
+            has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
+        });
+        u_iface.push_impl_def(Arc::clone(&local_dup_imp));
+
+        let iface = ModuleInterface::empty(ModuleId([7; 32]), "r15_iface", false);
+        let make_exports = |impls: Vec<Arc<ImplDef>>| {
+            let traits = ModuleTraitExports {
+                impls,
+                ..Default::default()
+            };
+            ModuleExports::new(
+                ModuleExportsData {
+                    schemes: HashMap::new(),
+                    traits,
+                    nested: HashMap::new(),
+                    internal_contracts: Vec::new(),
+                    is_pure_init: true,
+                    has_module_init_mut: false,
+                    init_executes_call: false,
+                    has_escaping_mut_factory: false,
+                    expose_types_to_outer: false,
+                    has_contracts_in_subtree: false,
+                    std_map_path_exports: HashMap::new(),
+                    has_std_map_path_in_subtree: false,
+                    has_opaque_module_ty_in_subtree: false,
+                },
+                ModuleOrigin::BuiltinOrEnv,
+            )
+        };
+        let dup_exports = make_exports(vec![Arc::clone(&local_dup_imp)]);
+        u_iface.limits.unify_steps = 0;
+        u_iface
+            .open_interface_top_level(&iface, Some(UniqueSymbol(9)), &dup_exports, &span)
+            .expect("same_origin LOCAL dedup within budget must succeed");
+        assert!(
+            u_iface.limits.unify_steps >= 500,
+            "R15-A-MED-1 open_interface_top_level must meter deep LOCAL same_origin comparison, spent {}",
+            u_iface.limits.unify_steps
+        );
+        u_iface.limits.unify_steps = MAX_UNIFY_STEPS - 50;
+        let dup_err = u_iface
+            .open_interface_top_level(&iface, Some(UniqueSymbol(9)), &dup_exports, &span)
+            .expect_err("deep LOCAL same_origin near MAX_UNIFY_STEPS must fail closed");
+        assert!(
+            dup_err.reason().contains("complexity limit"),
+            "expected complexity limit error, got: {}",
+            dup_err.reason()
+        );
+
+        // Coherence loop metering in `open_interface_top_level` for long shared-prefix `Eq` impls.
+        let mut u_coh = Unifier::new(&meta);
+        u_coh.push_impl_def(Arc::new(ImplDef {
+            trait_name: "Eq".to_string(),
+            target_template: long_a.clone(),
+            param_count: 0,
+            effect_param_count: 0,
+            effect_tags: Vec::new(),
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            access: DictAccess::Local(UniqueSymbol(10)),
+            dict_field_name: "__eq_a".to_string(),
+            origin: (ModuleId([1; 32]), "__eq_a".to_string()),
+            has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: true,
+        }));
+        let long_b_imp = Arc::new(ImplDef {
+            trait_name: "Eq".to_string(),
+            target_template: long_b.clone(),
+            param_count: 0,
+            effect_param_count: 0,
+            effect_tags: Vec::new(),
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            access: DictAccess::Local(UniqueSymbol(11)),
+            dict_field_name: "__eq_b".to_string(),
+            origin: (ModuleId([2; 32]), "__eq_b".to_string()),
+            has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: true,
+        });
+        let coh_exports = make_exports(vec![long_b_imp]);
+        u_coh.limits.unify_steps = 0;
+        u_coh
+            .open_interface_top_level(&iface, Some(UniqueSymbol(9)), &coh_exports, &span)
+            .expect("disjoint long Eq impl in open_interface_top_level must succeed");
+        assert!(
+            u_coh.limits.unify_steps >= 128,
+            "R15-A-MED-1 open_interface_top_level coherence loop must charge eq_head_scan_cost, spent {}",
+            u_coh.limits.unify_steps
+        );
+
+        // 3. [R15-A-LOW-1] `ty_contains_forbidden_impl_type` shares a single
+        //    `RepWalkCtx` budget across recursive alias expansions instead of
+        //    re-allocating a fresh budget at every alias node.
+        let mut u_forb = Unifier::new(&meta);
+        u_forb.scopes.canonical_type_defs.insert(
+            "A0".to_string(),
+            TypeDef::Alias {
+                name: "A0".to_string(),
+                qualified_name: "A0".to_string(),
+                param_count: 0,
+                target: PortableTypeExpr::Int,
+            },
+        );
+        for i in 1..=14 {
+            let prev = format!("A{}", i - 1);
+            let name = format!("A{}", i);
+            u_forb.scopes.canonical_type_defs.insert(
+                name.clone(),
+                TypeDef::Alias {
+                    name: name.clone(),
+                    qualified_name: name,
+                    param_count: 0,
+                    target: PortableTypeExpr::Tuple(vec![
+                        PortableTypeExpr::Named(prev.clone(), Vec::new()),
+                        PortableTypeExpr::Named(prev, Vec::new()),
+                    ]),
+                },
+            );
+        }
+        let mut small_ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
+        let safe_a3 = Ty::Named("A3".to_string(), Vec::new());
+        assert!(
+            !u_forb.ty_contains_forbidden_impl_type(&safe_a3, &mut small_ctx, 0),
+            "small clean alias chain A3 must not be rejected as forbidden"
+        );
+        assert!(
+            small_ctx.consumed_steps(TRAIT_REP_WALK_BUDGET) > 0,
+            "R15-A-LOW-1 shared RepWalkCtx must record consumed steps across alias expansion"
+        );
+
+        let mut big_ctx = RepWalkCtx::with_budget(FORBIDDEN_IMPL_WALK_BUDGET);
+        let huge_a14 = Ty::Named("A14".to_string(), Vec::new());
+        assert!(
+            u_forb.ty_contains_forbidden_impl_type(&huge_a14, &mut big_ctx, 0),
+            "R15-A-LOW-1 2^14 alias doubling chain must exhaust shared RepWalkCtx and fail closed"
+        );
+        assert!(
+            big_ctx.consumed_steps(FORBIDDEN_IMPL_WALK_BUDGET) <= FORBIDDEN_IMPL_WALK_BUDGET * 2,
+            "R15-A-LOW-1 shared RepWalkCtx must bound total work strictly"
+        );
+    }
+
+    #[test]
+    fn r15_b_contravariance_callables_inhabitation_variants_and_empty_union() {
+        use crate::common::{EffectRow, EffectTag, FieldRow, Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::unify::{AdtDef, RecordDef, TypeDef};
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        let reg = |u: &mut Unifier, name: &str, def: TypeDef| {
+            u.scopes
+                .canonical_type_defs
+                .insert(name.to_string(), def.clone());
+            u.scopes.type_defs.insert(name.to_string(), def);
+            u.scopes.variance_epoch += 1;
+        };
+
+        // Contravariant types: `Sink[a] = { f :: a -> Int }`, `NotBox[a] = { f :: not a }`.
+        reg(
+            &mut u,
+            "Sink",
+            TypeDef::Record(RecordDef {
+                name: "Sink".to_string(),
+                qualified_name: "Sink".to_string(),
+                param_count: 1,
+                fields: vec![(
+                    "f".to_string(),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(0)),
+                        ret: Box::new(PortableTypeExpr::Int),
+                        effects: None,
+                    },
+                )],
+                defaults: Arc::new(BTreeMap::new()),
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            }),
+        );
+        reg(
+            &mut u,
+            "NotBox",
+            TypeDef::Record(RecordDef {
+                name: "NotBox".to_string(),
+                qualified_name: "NotBox".to_string(),
+                param_count: 1,
+                fields: vec![(
+                    "f".to_string(),
+                    PortableTypeExpr::Neg(Box::new(PortableTypeExpr::Var(0))),
+                )],
+                defaults: Arc::new(BTreeMap::new()),
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            }),
+        );
+
+        // Empty-inhabited vs provably uninhabited-at-Never covariant types.
+        let mut opt_ctors = BTreeMap::new();
+        opt_ctors.insert("Empty".to_string(), None);
+        opt_ctors.insert("Some".to_string(), Some(PortableTypeExpr::Var(0)));
+        reg(
+            &mut u,
+            "Opt",
+            TypeDef::Adt(AdtDef {
+                name: "Opt".to_string(),
+                qualified_name: "Opt".to_string(),
+                param_count: 1,
+                constructors: opt_ctors,
+                ctor_order: vec!["Empty".to_string(), "Some".to_string()],
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+        reg(
+            &mut u,
+            "ListBox",
+            TypeDef::Record(RecordDef {
+                name: "ListBox".to_string(),
+                qualified_name: "ListBox".to_string(),
+                param_count: 1,
+                fields: vec![(
+                    "xs".to_string(),
+                    PortableTypeExpr::List(Box::new(PortableTypeExpr::Var(0))),
+                )],
+                defaults: Arc::new(BTreeMap::new()),
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            }),
+        );
+        let mut either_ctors = BTreeMap::new();
+        either_ctors.insert("Left".to_string(), Some(PortableTypeExpr::Var(0)));
+        either_ctors.insert("Right".to_string(), Some(PortableTypeExpr::Var(1)));
+        reg(
+            &mut u,
+            "Either",
+            TypeDef::Adt(AdtDef {
+                name: "Either".to_string(),
+                qualified_name: "Either".to_string(),
+                param_count: 2,
+                constructors: either_ctors,
+                ctor_order: vec!["Left".to_string(), "Right".to_string()],
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+        let mut wrap_ctors = BTreeMap::new();
+        wrap_ctors.insert("Wrap".to_string(), Some(PortableTypeExpr::Var(0)));
+        reg(
+            &mut u,
+            "Wrap",
+            TypeDef::Adt(AdtDef {
+                name: "Wrap".to_string(),
+                qualified_name: "Wrap".to_string(),
+                param_count: 1,
+                constructors: wrap_ctors,
+                ctor_order: vec!["Wrap".to_string()],
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+        reg(
+            &mut u,
+            "Pair",
+            TypeDef::Record(RecordDef {
+                name: "Pair".to_string(),
+                qualified_name: "Pair".to_string(),
+                param_count: 2,
+                fields: vec![
+                    ("fst".to_string(), PortableTypeExpr::Var(0)),
+                    ("snd".to_string(), PortableTypeExpr::Var(1)),
+                ],
+                defaults: Arc::new(BTreeMap::new()),
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            }),
+        );
+
+        // Nominal ADTs (unsealed and sealed) for variant bridging.
+        let mut color_ctors = BTreeMap::new();
+        color_ctors.insert("Red".to_string(), None);
+        color_ctors.insert("Blue".to_string(), None);
+        reg(
+            &mut u,
+            "Color",
+            TypeDef::Adt(AdtDef {
+                name: "Color".to_string(),
+                qualified_name: "Color".to_string(),
+                param_count: 0,
+                constructors: color_ctors.clone(),
+                ctor_order: vec!["Red".to_string(), "Blue".to_string()],
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+        reg(
+            &mut u,
+            "SealedColor",
+            TypeDef::Adt(AdtDef {
+                name: "SealedColor".to_string(),
+                qualified_name: "SealedColor".to_string(),
+                param_count: 0,
+                constructors: color_ctors,
+                ctor_order: vec!["Red".to_string(), "Blue".to_string()],
+                is_opaque: true,
+                sealed: true,
+            }),
+        );
+
+        // 1. [R15-B-HIGH-1] Contravariant nominal types overlap across disjoint args.
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Named("Sink".to_string(), vec![Ty::Int]),
+                &Ty::Named("Sink".to_string(), vec![Ty::String]),
+                &span,
+            )
+            .expect("Sink overlap check must succeed"),
+            "R15-B-HIGH-1 Sink[Int] and Sink[String] must overlap via Sink[Int | String]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Named("NotBox".to_string(), vec![Ty::Int]),
+                &Ty::Named("NotBox".to_string(), vec![Ty::String]),
+                &span,
+            )
+            .expect("NotBox overlap check must succeed"),
+            "R15-B-HIGH-1 NotBox[Int] and NotBox[String] must overlap via NotBox[Int | String]"
+        );
+
+        // 2. [R15-B-HIGH-2] Callable Regex, EffectHandle, and bare-label Variant vs Function.
+        let fn_str_bool = Ty::Function {
+            arg: Box::new(Ty::String),
+            ret: Box::new(Ty::Bool),
+            effect: EffectRow::Empty,
+        };
+        let fn_int_bool = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Bool),
+            effect: EffectRow::Empty,
+        };
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&Ty::Regex, &fn_str_bool, &span)
+                .expect("Regex vs String -> Bool must succeed"),
+            "R15-B-HIGH-2 Regex must overlap String -> Bool"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&fn_str_bool, &Ty::Regex, &span)
+                .expect("String -> Bool vs Regex must succeed"),
+            "R15-B-HIGH-2 String -> Bool must overlap Regex symmetrically"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&Ty::Regex, &fn_int_bool, &span)
+                .expect("Regex vs Int -> Bool must succeed"),
+            "R15-B-HIGH-2 Regex must remain disjoint from Int -> Bool"
+        );
+
+        let ask_handle = Ty::EffectHandle {
+            tag: EffectTag::user(100, "Ask"),
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::String),
+        };
+        let fn_int_str = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::String),
+            effect: EffectRow::Empty,
+        };
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&ask_handle, &fn_int_str, &span)
+                .expect("EffectHandle vs Int -> String must succeed"),
+            "R15-B-HIGH-2 EffectHandle(Int, String) must overlap Int -> String"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&ask_handle, &fn_str_bool, &span)
+                .expect("EffectHandle vs String -> Bool must succeed"),
+            "R15-B-HIGH-2 EffectHandle(Int, String) must remain disjoint from String -> Bool"
+        );
+
+        let bare_wrap = Ty::Variant(FieldRow::Extend {
+            label: "Wrap".to_string(),
+            ty: Box::new(Ty::Unit),
+            tail: Box::new(FieldRow::Var(RowVarId(0))),
+        });
+        let closed_wrap = Ty::Variant(FieldRow::Extend {
+            label: "Wrap".to_string(),
+            ty: Box::new(Ty::Unit),
+            tail: Box::new(FieldRow::Empty),
+        });
+        let fn_int_to_wrap_int = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Named("Wrap".to_string(), vec![Ty::Int])),
+            effect: EffectRow::Empty,
+        };
+        let fn_int_to_wrap_str = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Named("Wrap".to_string(), vec![Ty::String])),
+            effect: EffectRow::Empty,
+        };
+        let fn_int_to_open_var = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Variant(FieldRow::Extend {
+                label: "Wrap".to_string(),
+                ty: Box::new(Ty::Int),
+                tail: Box::new(FieldRow::Var(RowVarId(1))),
+            })),
+            effect: EffectRow::Empty,
+        };
+        let fn_int_to_other_var = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Variant(FieldRow::Extend {
+                label: "Other".to_string(),
+                ty: Box::new(Ty::Int),
+                tail: Box::new(FieldRow::Empty),
+            })),
+            effect: EffectRow::Empty,
+        };
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&bare_wrap, &fn_int_to_wrap_int, &span)
+                .expect("bare-label vs Int -> Wrap[Int] must succeed"),
+            "R15-B-HIGH-2 bare label [Wrap () | r] must overlap Int -> Wrap[Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&bare_wrap, &fn_int_to_wrap_str, &span)
+                .expect("bare-label vs Int -> Wrap[String] must succeed"),
+            "R15-B-HIGH-2 bare label [Wrap () | r] must stay disjoint from Int -> Wrap[String]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&bare_wrap, &fn_int_to_open_var, &span)
+                .expect("bare-label vs Int -> [Wrap Int | r] must succeed"),
+            "R15-B-HIGH-2 bare label [Wrap () | r] must overlap Int -> [Wrap Int | r]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&bare_wrap, &fn_int_to_other_var, &span)
+                .expect("bare-label vs Int -> [Other Int] must succeed"),
+            "R16-B-HIGH-2 open variant [Wrap () | r] overlaps Int -> [Other Int] when r instantiates to [Other ()]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&closed_wrap, &fn_int_to_other_var, &span)
+                .expect("closed variant vs Int -> [Other Int] must succeed"),
+            "R16-B-HIGH-2 closed variant [Wrap ()] stays disjoint from closed [Other Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&closed_wrap, &fn_int_to_open_var, &span)
+                .expect("closed variant vs fn must succeed"),
+            "R16-B-HIGH-2 closed variant [Wrap ()] overlaps Int -> [Wrap Int | r] after bare-label tail closure"
+        );
+
+        // 3. [R15-B-HIGH-3] Empty-inhabited collections and `Never`-inhabited covariant ADTs.
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::List(Box::new(Ty::Int)),
+                &Ty::List(Box::new(Ty::String)),
+                &span,
+            )
+            .expect("List overlap must succeed")
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Set(Box::new(Ty::Int)),
+                &Ty::Set(Box::new(Ty::String)),
+                &span,
+            )
+            .expect("Set overlap must succeed")
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Map(Box::new(Ty::Int), Box::new(Ty::Bool)),
+                &Ty::Map(Box::new(Ty::String), Box::new(Ty::Int)),
+                &span,
+            )
+            .expect("Map overlap must succeed")
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Named("Opt".to_string(), vec![Ty::Int]),
+                &Ty::Named("Opt".to_string(), vec![Ty::String]),
+                &span,
+            )
+            .expect("Opt overlap must succeed"),
+            "R15-B-HIGH-3 Opt[Int] and Opt[String] overlap via Empty"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Named("ListBox".to_string(), vec![Ty::Int]),
+                &Ty::Named("ListBox".to_string(), vec![Ty::String]),
+                &span,
+            )
+            .expect("ListBox overlap must succeed"),
+            "R15-B-HIGH-3 ListBox[Int] and ListBox[String] overlap via ListBox {{ xs = [] }}"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(
+                &Ty::Named("Either".to_string(), vec![Ty::Int, Ty::Bool]),
+                &Ty::Named("Either".to_string(), vec![Ty::String, Ty::Bool]),
+                &span,
+            )
+            .expect("Either overlap must succeed"),
+            "R15-B-HIGH-3 Either[Int, Bool] and Either[String, Bool] overlap via Right true"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::Named("Either".to_string(), vec![Ty::Int, Ty::Int]),
+                &Ty::Named("Either".to_string(), vec![Ty::String, Ty::String]),
+                &span,
+            )
+            .expect("Either disjoint must succeed"),
+            "R15-B-HIGH-3 Either[Int, Int] and Either[String, String] are provably disjoint"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::Named("Wrap".to_string(), vec![Ty::Int]),
+                &Ty::Named("Wrap".to_string(), vec![Ty::String]),
+                &span,
+            )
+            .expect("Wrap disjoint must succeed"),
+            "R15-B-HIGH-3 Wrap[Int] and Wrap[String] are provably disjoint"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::Named("Pair".to_string(), vec![Ty::Int, Ty::String]),
+                &Ty::Named("Pair".to_string(), vec![Ty::String, Ty::Int]),
+                &span,
+            )
+            .expect("Pair disjoint must succeed"),
+            "R15-B-HIGH-3 Pair[Int, String] and Pair[String, Int] are provably disjoint"
+        );
+
+        // 4. [R15-B-HIGH-4] `(Ty::Variant, Ty::Variant)` sum/width subtyping and
+        //    `(Ty::Variant, Ty::Named)` host-enum ADT bridging.
+        let mk_var = |pairs: &[(&str, Ty)], open: bool| {
+            let mut map = BTreeMap::new();
+            for (k, v) in pairs {
+                map.insert((*k).to_string(), v.clone());
+            }
+            Ty::Variant(FieldRow::from_fields(
+                map,
+                if open { Some(RowVarId(0)) } else { None },
+            ))
+        };
+        let v_a_int = mk_var(&[("A", Ty::Int)], false);
+        let v_a_str = mk_var(&[("A", Ty::String)], false);
+        let v_b_str = mk_var(&[("B", Ty::String)], false);
+        let v_a_int_b_str = mk_var(&[("A", Ty::Int), ("B", Ty::String)], false);
+        let v_a_str_b_str = mk_var(&[("A", Ty::String), ("B", Ty::String)], false);
+        let v_empty_closed = mk_var(&[], false);
+
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&v_a_int, &v_a_int_b_str, &span)
+                .expect("variant width subtyping overlap check must succeed"),
+            "R15-B-HIGH-4 [A Int] must overlap [A Int, B String]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&v_a_int_b_str, &v_a_str_b_str, &span)
+                .expect("shared variant tag overlap check must succeed"),
+            "R15-B-HIGH-4 [A Int, B String] must overlap [A String, B String] via B String"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&v_a_int, &v_b_str, &span)
+                .expect("disjoint variant tag check must succeed"),
+            "R15-B-HIGH-4 [A Int] and [B String] must remain disjoint"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&v_a_int, &v_a_str, &span)
+                .expect("disjoint variant payload check must succeed"),
+            "R15-B-HIGH-4 [A Int] and [A String] must remain disjoint"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&v_empty_closed, &v_a_int, &span)
+                .expect("empty closed variant bottom check must succeed"),
+            "R15-B-HIGH-4 empty closed variant [] is bottom and must overlap [A Int]"
+        );
+
+        let v_color = mk_var(&[("Red", Ty::Unit), ("Blue", Ty::Unit)], false);
+        let v_green = mk_var(&[("Green", Ty::Unit)], false);
+        let color_ty = Ty::Named("Color".to_string(), Vec::new());
+        let sealed_color_ty = Ty::Named("SealedColor".to_string(), Vec::new());
+        let unknown_adt_ty = Ty::Named("UnknownAdt".to_string(), Vec::new());
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&v_color, &color_ty, &span)
+                .expect("host variant vs Color must succeed"),
+            "R15-B-HIGH-4 [Red (), Blue ()] must overlap unsealed ADT Color"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&color_ty, &v_color, &span)
+                .expect("Color vs host variant must succeed"),
+            "R15-B-HIGH-4 unsealed ADT Color must overlap [Red (), Blue ()] symmetrically"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&v_green, &color_ty, &span)
+                .expect("disjoint host variant vs Color must succeed"),
+            "R15-B-HIGH-4 [Green ()] must stay disjoint from Color"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&v_color, &sealed_color_ty, &span)
+                .expect("host variant vs sealed ADT must succeed"),
+            "R15-B-HIGH-4 [Red (), Blue ()] must stay disjoint from sealed opaque SealedColor"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&v_color, &unknown_adt_ty, &span)
+                .expect("host variant vs unknown ADT must fail closed"),
+            "R15-B-HIGH-4 unknown ADT must fail closed to overlapping against Ty::Variant"
+        );
+
+        // 5. [R15-B-LOW-1] Empty `Ty::Union(vec![])` is bottom (`Never`) and overlaps everything.
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&Ty::Union(Vec::new()), &Ty::Int, &span)
+                .expect("empty lhs union overlap must succeed"),
+            "R15-B-LOW-1 empty Ty::Union([]) on lhs must overlap Ty::Int"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&Ty::Int, &Ty::Union(Vec::new()), &span)
+                .expect("empty rhs union overlap must succeed"),
+            "R15-B-LOW-1 empty Ty::Union([]) on rhs must overlap Ty::Int"
+        );
+    }
+
+    #[test]
+    fn r16_b_set_vs_fn_and_variant_adt_vs_fn_overlap() {
+        use crate::common::{EffectRow, FieldRow, RowVarId, Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::unify::{AdtDef, RecordDef, TypeDef};
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        let reg = |u: &mut Unifier, name: &str, def: TypeDef| {
+            u.scopes
+                .canonical_type_defs
+                .insert(name.to_string(), def.clone());
+            u.scopes.type_defs.insert(name.to_string(), def);
+            u.scopes.variance_epoch += 1;
+        };
+
+        let mut wrap_ctors = BTreeMap::new();
+        wrap_ctors.insert("Wrap".to_string(), Some(PortableTypeExpr::Var(0)));
+        reg(
+            &mut u,
+            "Wrap",
+            TypeDef::Adt(AdtDef {
+                name: "Wrap".to_string(),
+                qualified_name: "Wrap".to_string(),
+                param_count: 1,
+                constructors: wrap_ctors,
+                ctor_order: vec!["Wrap".to_string()],
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+
+        let mut color_ctors = BTreeMap::new();
+        color_ctors.insert("Red".to_string(), None);
+        color_ctors.insert("Blue".to_string(), None);
+        reg(
+            &mut u,
+            "Color",
+            TypeDef::Adt(AdtDef {
+                name: "Color".to_string(),
+                qualified_name: "Color".to_string(),
+                param_count: 0,
+                constructors: color_ctors.clone(),
+                ctor_order: vec!["Red".to_string(), "Blue".to_string()],
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+        reg(
+            &mut u,
+            "SealedColor",
+            TypeDef::Adt(AdtDef {
+                name: "SealedColor".to_string(),
+                qualified_name: "SealedColor".to_string(),
+                param_count: 0,
+                constructors: color_ctors,
+                ctor_order: vec!["Red".to_string(), "Blue".to_string()],
+                is_opaque: true,
+                sealed: true,
+            }),
+        );
+        reg(
+            &mut u,
+            "BoxRec",
+            TypeDef::Record(RecordDef {
+                name: "BoxRec".to_string(),
+                qualified_name: "BoxRec".to_string(),
+                param_count: 1,
+                fields: vec![("v".to_string(), PortableTypeExpr::Var(0))],
+                defaults: Arc::new(BTreeMap::new()),
+                is_opaque: false,
+                sealed: false,
+                contract: None,
+            }),
+        );
+
+        // 1. [R16-B-HIGH-1] Set[Int] <: Set[Int | String] <: (Int | String) -> Bool <: String -> Bool.
+        let set_int = Ty::Set(Box::new(Ty::Int));
+        let fn_str_bool = Ty::Function {
+            arg: Box::new(Ty::String),
+            ret: Box::new(Ty::Bool),
+            effect: EffectRow::Empty,
+        };
+        let fn_str_int = Ty::Function {
+            arg: Box::new(Ty::String),
+            ret: Box::new(Ty::Int),
+            effect: EffectRow::Empty,
+        };
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&set_int, &fn_str_bool, &span)
+                .expect("Set[Int] vs String -> Bool must succeed"),
+            "R16-B-HIGH-1 Set[Int] must overlap String -> Bool"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&fn_str_bool, &set_int, &span)
+                .expect("String -> Bool vs Set[Int] must succeed"),
+            "R16-B-HIGH-1 String -> Bool must overlap Set[Int] symmetrically"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&set_int, &fn_str_int, &span)
+                .expect("Set[Int] vs String -> Int must succeed"),
+            "R16-B-HIGH-1 Set[Int] must stay disjoint from String -> Int"
+        );
+
+        // 2. [R16-B-HIGH-2] Closed, multi-tag, open variants and unit-compatible ADTs vs Function.
+        let mk_var = |pairs: &[(&str, Ty)], open: bool| {
+            let mut map = BTreeMap::new();
+            for (k, v) in pairs {
+                map.insert((*k).to_string(), v.clone());
+            }
+            Ty::Variant(FieldRow::from_fields(
+                map,
+                if open { Some(RowVarId(0)) } else { None },
+            ))
+        };
+        let fn_int_to_wrap_int = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Named("Wrap".to_string(), vec![Ty::Int])),
+            effect: EffectRow::Empty,
+        };
+        let fn_int_to_int = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Int),
+            effect: EffectRow::Empty,
+        };
+        let fn_int_to_red_int = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(mk_var(&[("Red", Ty::Int)], false)),
+            effect: EffectRow::Empty,
+        };
+        let fn_int_to_other_int = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(mk_var(&[("Other", Ty::Int)], false)),
+            effect: EffectRow::Empty,
+        };
+
+        let closed_wrap = mk_var(&[("Wrap", Ty::Unit)], false);
+        let multi_tag = mk_var(&[("Wrap", Ty::Unit), ("Other", Ty::Int)], false);
+        let open_other = mk_var(&[("Other", Ty::Int)], true);
+        let open_wrap_str = mk_var(&[("Wrap", Ty::String)], true);
+        let empty_closed = mk_var(&[], false);
+
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&closed_wrap, &fn_int_to_wrap_int, &span)
+                .expect("closed [Wrap ()] vs Int -> Wrap[Int] must succeed"),
+            "R16-B-HIGH-2 closed [Wrap ()] must overlap Int -> Wrap[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&multi_tag, &fn_int_to_wrap_int, &span)
+                .expect("[Wrap (), Other Int] vs Int -> Wrap[Int] must succeed"),
+            "R16-B-HIGH-2 multi-tag [Wrap (), Other Int] must overlap Int -> Wrap[Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&multi_tag, &fn_int_to_other_int, &span)
+                .expect("[Wrap (), Other Int] vs Int -> [Other Int] must succeed"),
+            "R16-B-HIGH-2 [Wrap (), Other Int] must stay disjoint from Int -> [Other Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&open_other, &fn_int_to_wrap_int, &span)
+                .expect("[Other Int | r] vs Int -> Wrap[Int] must succeed"),
+            "R16-B-HIGH-2 open [Other Int | r] must overlap Int -> Wrap[Int] via unseen Wrap"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&open_other, &fn_int_to_int, &span)
+                .expect("[Other Int | r] vs Int -> Int must succeed"),
+            "R16-B-HIGH-2 open [Other Int | r] must stay disjoint from Int -> Int"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&open_wrap_str, &fn_int_to_wrap_int, &span)
+                .expect("[Wrap String | r] vs Int -> Wrap[Int] must succeed"),
+            "R16-B-HIGH-2 open [Wrap String | r] must stay disjoint from Int -> Wrap[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&empty_closed, &fn_int_to_int, &span)
+                .expect("empty closed variant vs Int -> Int must succeed"),
+            "R16-B-HIGH-2 empty closed variant is bottom and must overlap Int -> Int"
+        );
+
+        // Unit-compatible ADT vs Function (symmetric) and negative controls.
+        let wrap_unit = Ty::Named("Wrap".to_string(), vec![Ty::Unit]);
+        let wrap_int = Ty::Named("Wrap".to_string(), vec![Ty::Int]);
+        let color_ty = Ty::Named("Color".to_string(), Vec::new());
+        let sealed_color_ty = Ty::Named("SealedColor".to_string(), Vec::new());
+        let box_unit = Ty::Named("BoxRec".to_string(), vec![Ty::Unit]);
+        let secret_ty = Ty::Named("Secret-Bytes".to_string(), Vec::new());
+        let userdata_ty = Ty::Named("UserData".to_string(), Vec::new());
+        let unknown_ty = Ty::Named("UnknownHostAdt".to_string(), Vec::new());
+
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&wrap_unit, &fn_int_to_wrap_int, &span)
+                .expect("Wrap[Unit] vs Int -> Wrap[Int] must succeed"),
+            "R16-B-HIGH-2 Wrap[Unit] must overlap Int -> Wrap[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&fn_int_to_wrap_int, &wrap_unit, &span)
+                .expect("Int -> Wrap[Int] vs Wrap[Unit] must succeed"),
+            "R16-B-HIGH-2 Int -> Wrap[Int] must overlap Wrap[Unit] symmetrically"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&wrap_int, &fn_int_to_wrap_int, &span)
+                .expect("Wrap[Int] vs Int -> Wrap[Int] must succeed"),
+            "R16-B-HIGH-2 Wrap[Int] must stay disjoint from Int -> Wrap[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&color_ty, &fn_int_to_red_int, &span)
+                .expect("Color vs Int -> [Red Int] must succeed"),
+            "R16-B-HIGH-2 nullary ADT Color must overlap Int -> [Red Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&sealed_color_ty, &fn_int_to_red_int, &span)
+                .expect("SealedColor vs Int -> [Red Int] must succeed"),
+            "R16-B-HIGH-2 sealed opaque SealedColor must stay disjoint from Int -> [Red Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&box_unit, &fn_int_to_wrap_int, &span)
+                .expect("record BoxRec vs fn must succeed"),
+            "R16-B-HIGH-2 record BoxRec must stay disjoint from Int -> Wrap[Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&secret_ty, &fn_int_to_red_int, &span)
+                .expect("Secret-Bytes vs fn must succeed"),
+            "R16-B-HIGH-2 Secret-Bytes must stay disjoint from Int -> [Red Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&userdata_ty, &fn_int_to_red_int, &span)
+                .expect("UserData vs fn must succeed"),
+            "R16-B-HIGH-2 UserData must stay disjoint from Int -> [Red Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&unknown_ty, &fn_int_to_red_int, &span)
+                .expect("unknown ADT vs fn must fail closed"),
+            "R16-B-HIGH-2 unknown nominal ADT must fail closed against Int -> [Red Int]"
+        );
+    }
+
+    #[test]
+    fn r16_a_metering_nested_named_coherence_variance_ref_and_custom_eq_count() {
+        use crate::common::{EffectTag, Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::interface::{ModuleId, ModuleInterface};
+        use crate::compiler::unify::{
+            AdtDef, ModuleExports, ModuleExportsData, ModuleOrigin, RecordDef, TypeDef,
+            MAX_UNIFY_STEPS,
+        };
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+
+        // 1. [R16-A-HIGH-1] Single-side Named/EffectHandle eq_head_scan_cost and nested
+        //    long Ty::Named metering in types_overlap_eq, named_is_provably_uninhabited,
+        //    normalize_target_for_eq_overlap, and ty_contains_forbidden_impl_type.
+        let long_prefix = "L".repeat(4096);
+        let long_a = Ty::Named(format!("{}A", long_prefix), Vec::new());
+        let long_b = Ty::Named(format!("{}B", long_prefix), Vec::new());
+        let long_eff = Ty::EffectHandle {
+            tag: EffectTag::user(42, format!("{}Eff", long_prefix)),
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Bool),
+        };
+        assert!(
+            Unifier::eq_head_scan_cost(&long_a, &Ty::Int) >= 65,
+            "R16-A-HIGH-1 eq_head_scan_cost must charge str_cost for single-side Ty::Named"
+        );
+        assert!(
+            Unifier::eq_head_scan_cost(&long_eff, &Ty::Int) >= 65,
+            "R16-A-HIGH-1 eq_head_scan_cost must charge str_cost for single-side Ty::EffectHandle"
+        );
+
+        let mut u = Unifier::new(&meta);
+        let tuple_a = Ty::Tuple(vec![long_a.clone(), long_a.clone()]);
+        let tuple_b = Ty::Tuple(vec![long_b.clone(), long_b.clone()]);
+        u.limits.unify_steps = 0;
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&tuple_a, &tuple_b, &span)
+                .expect("nested long tuple overlap must succeed"),
+            "distinct long named heads in 2-tuple should be disjoint"
+        );
+        assert!(
+            u.limits.unify_steps >= 128,
+            "R16-A-HIGH-1 nested long Ty::Named inside 2-tuple must charge str_cost in types_overlap_eq, spent {}",
+            u.limits.unify_steps
+        );
+
+        // `normalize_target_for_eq_overlap` charges str_cost for nested long Named and EffectHandle.
+        u.limits.unify_steps = 0;
+        let _ = u
+            .normalize_target_for_eq_overlap(&Ty::Tuple(vec![long_a.clone(), long_eff.clone()]), &span)
+            .expect("normalize nested long Named + EffectHandle must succeed");
+        assert!(
+            u.limits.unify_steps >= 128,
+            "R16-A-HIGH-1 normalize_target_for_eq_overlap must charge str_cost for Named and EffectHandle, spent {}",
+            u.limits.unify_steps
+        );
+
+        // `named_is_provably_uninhabited` charges str_cost for long covariant ADT name/qname.
+        let long_adt_name = format!("{}Cov", long_prefix);
+        let mut long_cov_ctors = BTreeMap::new();
+        long_cov_ctors.insert("Mk".to_string(), Some(PortableTypeExpr::Var(0)));
+        let long_cov_def = TypeDef::Adt(AdtDef {
+            name: long_adt_name.clone(),
+            qualified_name: long_adt_name.clone(),
+            param_count: 1,
+            constructors: long_cov_ctors,
+            ctor_order: vec!["Mk".to_string()],
+            is_opaque: false,
+            sealed: false,
+        });
+        u.scopes
+            .canonical_type_defs
+            .insert(long_adt_name.clone(), long_cov_def.clone());
+        u.scopes.type_defs.insert(long_adt_name.clone(), long_cov_def);
+        u.scopes.variance_epoch += 1;
+        let _ = u.ensure_variance_table();
+        u.limits.unify_steps = 0;
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(
+                &Ty::Named(long_adt_name.clone(), vec![Ty::Int]),
+                &Ty::Named(long_adt_name.clone(), vec![Ty::String]),
+                &span,
+            )
+            .expect("long covariant ADT overlap check must succeed"),
+            "disjoint covariant ADT must stay disjoint"
+        );
+        assert!(
+            u.limits.unify_steps >= 256,
+            "R16-A-HIGH-1 named_is_provably_uninhabited must charge str_cost for name and qname, spent {}",
+            u.limits.unify_steps
+        );
+
+        // `ty_contains_forbidden_impl_type` debits str_cost for long Named from RepWalkCtx.budget.
+        let mut forb_ctx = RepWalkCtx::with_budget(32);
+        assert!(
+            u.ty_contains_forbidden_impl_type(&long_a, &mut forb_ctx, 0),
+            "R16-A-HIGH-1 ty_contains_forbidden_impl_type must fail closed when str_cost exceeds budget"
+        );
+        let mut big_forb_ctx = RepWalkCtx::with_budget(TRAIT_REP_WALK_BUDGET);
+        assert!(
+            !u.ty_contains_forbidden_impl_type(&long_a, &mut big_forb_ctx, 0),
+            "clean long Named within budget must not be rejected"
+        );
+        assert!(
+            big_forb_ctx.consumed_steps(TRAIT_REP_WALK_BUDGET) >= 65,
+            "R16-A-HIGH-1 ty_contains_forbidden_impl_type must debit str_cost(name), consumed {}",
+            big_forb_ctx.consumed_steps(TRAIT_REP_WALK_BUDGET)
+        );
+
+        // 2. [R16-A-MED-1] Long trait_name and origin.1 / dict_field_name metering in
+        //    open_interface_top_level and import_module_impls.
+        let long_trait = format!("T{}", "X".repeat(4096));
+        let long_origin_a = format!("{}__a", "O".repeat(4096));
+        let long_origin_b = format!("{}__b", "O".repeat(4096));
+        let make_exports = |impls: Vec<Arc<ImplDef>>| {
+            let traits = ModuleTraitExports {
+                impls,
+                ..Default::default()
+            };
+            ModuleExports::new(
+                ModuleExportsData {
+                    schemes: HashMap::new(),
+                    traits,
+                    nested: HashMap::new(),
+                    internal_contracts: Vec::new(),
+                    is_pure_init: true,
+                    has_module_init_mut: false,
+                    init_executes_call: false,
+                    has_escaping_mut_factory: false,
+                    expose_types_to_outer: false,
+                    has_contracts_in_subtree: false,
+                    std_map_path_exports: HashMap::new(),
+                    has_std_map_path_in_subtree: false,
+                    has_opaque_module_ty_in_subtree: false,
+                },
+                ModuleOrigin::BuiltinOrEnv,
+            )
+        };
+        let imp_existing = Arc::new(ImplDef {
+            trait_name: long_trait.clone(),
+            target_template: Ty::Int,
+            param_count: 0,
+            effect_param_count: 0,
+            effect_tags: Vec::new(),
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            access: DictAccess::Local(UniqueSymbol(1)),
+            dict_field_name: long_origin_a.clone(),
+            origin: (ModuleId([3; 32]), long_origin_a.clone()),
+            has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
+        });
+        let imp_incoming = Arc::new(ImplDef {
+            trait_name: long_trait.clone(),
+            target_template: Ty::String,
+            param_count: 0,
+            effect_param_count: 0,
+            effect_tags: Vec::new(),
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            access: DictAccess::Local(UniqueSymbol(2)),
+            dict_field_name: long_origin_b.clone(),
+            origin: (ModuleId([3; 32]), long_origin_b.clone()),
+            has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
+        });
+
+        let mut u_open = Unifier::new(&meta);
+        u_open.push_impl_def(Arc::clone(&imp_existing));
+        let iface = ModuleInterface::empty(ModuleId([9; 32]), "r16_iface", false);
+        let exports = make_exports(vec![Arc::clone(&imp_incoming)]);
+        u_open.limits.unify_steps = 0;
+        u_open
+            .open_interface_top_level(&iface, Some(UniqueSymbol(99)), &exports, &span)
+            .expect("open_interface_top_level disjoint long trait impl must succeed");
+        assert!(
+            u_open.limits.unify_steps >= 190,
+            "R16-A-MED-1 open_interface_top_level must charge str_cost for trait_name and origin.1, spent {}",
+            u_open.limits.unify_steps
+        );
+
+        let mut u_imp = Unifier::new(&meta);
+        u_imp.push_impl_def(Arc::clone(&imp_existing));
+        let mut backing_names: HashSet<String> = HashSet::new();
+        u_imp.limits.unify_steps = 0;
+        u_imp
+            .import_module_impls(&exports.traits, None, &[], &mut backing_names, &span)
+            .expect("import_module_impls disjoint long trait impl must succeed");
+        assert!(
+            u_imp.limits.unify_steps >= 190,
+            "R16-A-MED-1 import_module_impls must charge str_cost for trait_name and origin.1, spent {}",
+            u_imp.limits.unify_steps
+        );
+
+        // 3. [R16-A-MED-2] Zero-clone adt_param_variances_cached_ref, metered contravariant
+        //    multi-param Sink[a0..aN], and binary_search on never_overflow (> 64 params).
+        let mut u_var = Unifier::new(&meta);
+        let sink_params = 128usize;
+        let sink_fields: Vec<(String, PortableTypeExpr)> = (0..sink_params)
+            .map(|i| {
+                (
+                    format!("f{}", i),
+                    PortableTypeExpr::Function {
+                        arg: Box::new(PortableTypeExpr::Var(i as u32)),
+                        ret: Box::new(PortableTypeExpr::Int),
+                        effects: None,
+                    },
+                )
+            })
+            .collect();
+        let sink_def = TypeDef::Record(RecordDef {
+            name: "WideSink".to_string(),
+            qualified_name: "WideSink".to_string(),
+            param_count: sink_params,
+            fields: sink_fields,
+            defaults: Arc::new(BTreeMap::new()),
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        });
+        u_var
+            .scopes
+            .canonical_type_defs
+            .insert("WideSink".to_string(), sink_def.clone());
+        u_var.scopes.type_defs.insert("WideSink".to_string(), sink_def);
+
+        // BigCov has 72 covariant params; sole constructor carries Var(70) (index >= 64).
+        let big_cov_params = 72usize;
+        let mut big_cov_ctors = BTreeMap::new();
+        big_cov_ctors.insert(
+            "Hold".to_string(),
+            Some(PortableTypeExpr::Tuple(
+                (0..big_cov_params)
+                    .map(|i| PortableTypeExpr::Var(i as u32))
+                    .collect(),
+            )),
+        );
+        let big_cov_def = TypeDef::Adt(AdtDef {
+            name: "BigCov".to_string(),
+            qualified_name: "BigCov".to_string(),
+            param_count: big_cov_params,
+            constructors: big_cov_ctors,
+            ctor_order: vec!["Hold".to_string()],
+            is_opaque: false,
+            sealed: false,
+        });
+        u_var
+            .scopes
+            .canonical_type_defs
+            .insert("BigCov".to_string(), big_cov_def.clone());
+        u_var
+            .scopes
+            .type_defs
+            .insert("BigCov".to_string(), big_cov_def);
+        u_var.scopes.variance_epoch += 1;
+        let _ = u_var.ensure_variance_table();
+
+        // Pointer identity confirms zero-clone borrow from variance_cache.
+        let ref_a = u_var
+            .adt_param_variances_cached_ref("WideSink")
+            .expect("WideSink variances must be cached");
+        let ref_b = u_var
+            .adt_param_variances_cached_ref("WideSink")
+            .expect("WideSink variances must be cached");
+        assert!(
+            core::ptr::eq(ref_a.as_ptr(), ref_b.as_ptr()) && ref_a.len() == sink_params,
+            "R16-A-MED-2 adt_param_variances_cached_ref must borrow directly without cloning"
+        );
+
+        let sink_lhs = Ty::Named("WideSink".to_string(), vec![Ty::Int; sink_params]);
+        let sink_rhs = Ty::Named("WideSink".to_string(), vec![Ty::String; sink_params]);
+        u_var.limits.unify_steps = 0;
+        assert!(
+            u_var
+                .canonical_eq_impl_overlaps_target(&sink_lhs, &sink_rhs, &span)
+                .expect("WideSink overlap must succeed"),
+            "contravariant WideSink must overlap across disjoint args"
+        );
+        assert!(
+            u_var.limits.unify_steps >= sink_params,
+            "R16-A-MED-2 contravariant multi-param loop must charge a1.len() steps, spent {}",
+            u_var.limits.unify_steps
+        );
+
+        // Overflow (> 64) covariant disjoint slot exercises never_overflow.binary_search(&70).
+        let big_lhs = Ty::Named("BigCov".to_string(), vec![Ty::Int; big_cov_params]);
+        let mut big_rhs_args = vec![Ty::Int; big_cov_params];
+        big_rhs_args[70] = Ty::String;
+        let big_rhs = Ty::Named("BigCov".to_string(), big_rhs_args);
+        assert!(
+            !u_var
+                .canonical_eq_impl_overlaps_target(&big_lhs, &big_rhs, &span)
+                .expect("BigCov overflow slot check must succeed"),
+            "R16-A-MED-2 BigCov with disjoint covariant slot 70 (> 64) must be provably disjoint via binary_search"
+        );
+
+        // 4. [R16-A-LOW-1] O(1) custom_canonical_eq_count exits with zero steps when only
+        //    shadowed non-canonical Eq impls and prelude canonical Eq impls are in scope,
+        //    and meters every bucket entry once a custom canonical impl Eq is pushed.
+        let mut u_cnt = Unifier::new(&meta);
+        u_cnt.push_impl_def(Arc::new(ImplDef {
+            trait_name: "Eq".to_string(),
+            target_template: Ty::Int,
+            param_count: 0,
+            effect_param_count: 0,
+            effect_tags: Vec::new(),
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            access: DictAccess::Local(UniqueSymbol(1)),
+            dict_field_name: "__eq_prelude_int".to_string(),
+            origin: (ModuleId::LOCAL, "__eq_prelude_int".to_string()),
+            has_escape_sink: false,
+            is_canonical_eq: true,
+            has_canonical_eq_sig: true,
+        }));
+        for i in 0..400usize {
+            u_cnt.push_impl_def(Arc::new(ImplDef {
+                trait_name: "Eq".to_string(),
+                target_template: Ty::Named(format!("Shadow{}", i), Vec::new()),
+                param_count: 0,
+                effect_param_count: 0,
+                effect_tags: Vec::new(),
+                effect_tail_var: None,
+                constraints: Vec::new(),
+                access: DictAccess::Local(UniqueSymbol(10 + i)),
+                dict_field_name: format!("__shadow_eq_{}", i),
+                origin: (ModuleId::LOCAL, format!("__shadow_eq_{}", i)),
+                has_escape_sink: false,
+                is_canonical_eq: false,
+                has_canonical_eq_sig: false,
+            }));
+        }
+        assert_eq!(u_cnt.traits.custom_canonical_eq_count, 0);
+        u_cnt.limits.unify_steps = 0;
+        assert!(
+            u_cnt
+                .find_overlapping_canonical_eq_impl_from(&Ty::Int, 0, &span)
+                .expect("zero custom canonical Eq check must succeed")
+                .is_none()
+        );
+        assert_eq!(
+            u_cnt.limits.unify_steps, 0,
+            "R16-A-LOW-1 custom_canonical_eq_count == 0 must exit in O(1) with 0 steps"
+        );
+
+        let before_custom_len = u_cnt.traits.impl_defs.len();
+        u_cnt.push_impl_def(Arc::new(ImplDef {
+            trait_name: "Eq".to_string(),
+            target_template: Ty::Named("CustomEqTarget".to_string(), Vec::new()),
+            param_count: 0,
+            effect_param_count: 0,
+            effect_tags: Vec::new(),
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            access: DictAccess::Local(UniqueSymbol(900)),
+            dict_field_name: "__custom_eq".to_string(),
+            origin: (ModuleId::LOCAL, "__custom_eq".to_string()),
+            has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: true,
+        }));
+        assert_eq!(u_cnt.traits.custom_canonical_eq_count, 1);
+        u_cnt.limits.unify_steps = 0;
+        assert!(
+            u_cnt
+                .find_overlapping_canonical_eq_impl_from(&Ty::Int, 0, &span)
+                .expect("custom canonical Eq scan must succeed")
+                .is_none()
+        );
+        assert!(
+            u_cnt.limits.unify_steps >= 402,
+            "R16-A-LOW-1 when custom canonical Eq exists, every bucket entry must be metered, spent {}",
+            u_cnt.limits.unify_steps
+        );
+
+        // Rollback via split_off_impl_defs and truncate_impl_defs keeps count exact.
+        let popped = u_cnt.split_off_impl_defs(before_custom_len);
+        assert_eq!(popped.len(), 1);
+        assert_eq!(u_cnt.traits.custom_canonical_eq_count, 0);
+        u_cnt.push_impl_def(Arc::clone(&popped[0]));
+        assert_eq!(u_cnt.traits.custom_canonical_eq_count, 1);
+        u_cnt.truncate_impl_defs(before_custom_len);
+        assert_eq!(u_cnt.traits.custom_canonical_eq_count, 0);
+        u_cnt.limits.unify_steps = MAX_UNIFY_STEPS;
+        assert!(
+            u_cnt
+                .find_overlapping_canonical_eq_impl_from(&Ty::Int, 0, &span)
+                .expect("after rollback custom_canonical_eq_count == 0 must exit in O(1)")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn r17_curried_bare_label_sealed_opaque_adt_and_zero_alloc_overlap() {
+        use crate::common::{EffectTag, Source, Span};
+        use crate::compiler::hoist::HoistMeta;
+        use crate::compiler::interface::ModuleId;
+        use crate::compiler::unify::{AdtDef, TypeDef};
+
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        let reg = |u: &mut Unifier, name: &str, def: TypeDef| {
+            u.scopes
+                .canonical_type_defs
+                .insert(name.to_string(), def.clone());
+            u.scopes.type_defs.insert(name.to_string(), def);
+            u.scopes.variance_epoch += 1;
+        };
+
+        // Unsealed Wrap[a] = | Wrap a
+        let mut wrap_ctors = BTreeMap::new();
+        wrap_ctors.insert("Wrap".to_string(), Some(PortableTypeExpr::Var(0)));
+        reg(
+            &mut u,
+            "Wrap",
+            TypeDef::Adt(AdtDef {
+                name: "Wrap".to_string(),
+                qualified_name: "Wrap".to_string(),
+                param_count: 1,
+                constructors: wrap_ctors,
+                ctor_order: vec!["Wrap".to_string()],
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+
+        // Same-file sealed opaque Secret[a] = | Wrap a (constructors retained)
+        let mut secret_ctors = BTreeMap::new();
+        secret_ctors.insert("Wrap".to_string(), Some(PortableTypeExpr::Var(0)));
+        reg(
+            &mut u,
+            "Secret@m",
+            TypeDef::Adt(AdtDef {
+                name: "Secret".to_string(),
+                qualified_name: "Secret@m".to_string(),
+                param_count: 1,
+                constructors: secret_ctors,
+                ctor_order: vec!["Wrap".to_string()],
+                is_opaque: true,
+                sealed: true,
+            }),
+        );
+        reg(
+            &mut u,
+            "SecretAlias",
+            TypeDef::Alias {
+                name: "SecretAlias".to_string(),
+                qualified_name: "SecretAlias".to_string(),
+                param_count: 1,
+                target: PortableTypeExpr::Named(
+                    "Secret@m".to_string(),
+                    vec![PortableTypeExpr::Var(0)],
+                ),
+            },
+        );
+
+        // Same-file sealed opaque nullary SealedColor = | Red | Blue
+        let mut sealed_color_ctors = BTreeMap::new();
+        sealed_color_ctors.insert("Red".to_string(), None);
+        sealed_color_ctors.insert("Blue".to_string(), None);
+        reg(
+            &mut u,
+            "SealedColor@m",
+            TypeDef::Adt(AdtDef {
+                name: "SealedColor".to_string(),
+                qualified_name: "SealedColor@m".to_string(),
+                param_count: 0,
+                constructors: sealed_color_ctors,
+                ctor_order: vec!["Red".to_string(), "Blue".to_string()],
+                is_opaque: true,
+                sealed: true,
+            }),
+        );
+
+        // Separate-compilation sealed opaque ErasedSecret (constructors erased)
+        reg(
+            &mut u,
+            "ErasedSecret@ext",
+            TypeDef::Adt(AdtDef {
+                name: "ErasedSecret".to_string(),
+                qualified_name: "ErasedSecret@ext".to_string(),
+                param_count: 0,
+                constructors: BTreeMap::new(),
+                ctor_order: Vec::new(),
+                is_opaque: true,
+                sealed: true,
+            }),
+        );
+
+        // Distinct unrelated ADT OtherAdt = | Other Int
+        let mut other_ctors = BTreeMap::new();
+        other_ctors.insert("Other".to_string(), Some(PortableTypeExpr::Int));
+        reg(
+            &mut u,
+            "OtherAdt",
+            TypeDef::Adt(AdtDef {
+                name: "OtherAdt".to_string(),
+                qualified_name: "OtherAdt".to_string(),
+                param_count: 0,
+                constructors: other_ctors,
+                ctor_order: vec!["Other".to_string()],
+                is_opaque: false,
+                sealed: false,
+            }),
+        );
+
+        let mk_fn = |a: Ty, r: Ty| Ty::Function {
+            arg: Box::new(a),
+            ret: Box::new(r),
+            effect: EffectRow::Empty,
+        };
+        let mk_var = |pairs: &[(&str, Ty)], open: bool| {
+            let mut map = BTreeMap::new();
+            for (k, v) in pairs {
+                map.insert((*k).to_string(), v.clone());
+            }
+            Ty::Variant(FieldRow::from_fields(
+                map,
+                if open { Some(RowVarId(0)) } else { None },
+            ))
+        };
+
+        // 1. [R17-B-HIGH-1] Curried bare-label constructor functions.
+        let closed_wrap = mk_var(&[("Wrap", Ty::Unit)], false);
+        let open_other = mk_var(&[("Other", Ty::Int)], true);
+        let wrap_unit = Ty::Named("Wrap".to_string(), vec![Ty::Unit]);
+        let wrap_int = Ty::Named("Wrap".to_string(), vec![Ty::Int]);
+        let curried_unit_wrap = mk_fn(Ty::Unit, mk_fn(Ty::Int, wrap_int.clone()));
+        let curried_var_wrap = mk_fn(Ty::Var(TyVarId(0)), mk_fn(Ty::Int, wrap_int.clone()));
+        let curried_unit_int = mk_fn(Ty::Unit, mk_fn(Ty::Int, Ty::Int));
+        let curried_int_wrap = mk_fn(Ty::Int, mk_fn(Ty::Int, wrap_int.clone()));
+
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&closed_wrap, &curried_unit_wrap, &span)
+                .expect("[Wrap ()] vs () -> Int -> Wrap[Int] must succeed"),
+            "R17-B-HIGH-1 [Wrap ()] must overlap () -> Int -> Wrap[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&curried_unit_wrap, &closed_wrap, &span)
+                .expect("() -> Int -> Wrap[Int] vs [Wrap ()] must succeed"),
+            "R17-B-HIGH-1 () -> Int -> Wrap[Int] must overlap [Wrap ()] symmetrically"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&closed_wrap, &curried_var_wrap, &span)
+                .expect("[Wrap ()] vs a -> Int -> Wrap[Int] must succeed"),
+            "R17-B-HIGH-1 [Wrap ()] must overlap a -> Int -> Wrap[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&wrap_unit, &curried_unit_wrap, &span)
+                .expect("Wrap[()] vs () -> Int -> Wrap[Int] must succeed"),
+            "R17-B-HIGH-1 Wrap[()] must overlap () -> Int -> Wrap[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&open_other, &curried_unit_wrap, &span)
+                .expect("[Other Int | r] vs () -> Int -> Wrap[Int] must succeed"),
+            "R17-B-HIGH-1 [Other Int | r] must overlap () -> Int -> Wrap[Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&closed_wrap, &curried_unit_int, &span)
+                .expect("[Wrap ()] vs () -> Int -> Int must succeed"),
+            "R17-B-HIGH-1 [Wrap ()] must stay disjoint from () -> Int -> Int"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&closed_wrap, &curried_int_wrap, &span)
+                .expect("[Wrap ()] vs Int -> Int -> Wrap[Int] must succeed"),
+            "R17-B-HIGH-1 [Wrap ()] must stay disjoint from Int -> Int -> Wrap[Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&open_other, &curried_unit_int, &span)
+                .expect("[Other Int | r] vs () -> Int -> Int must succeed"),
+            "R17-B-HIGH-1 [Other Int | r] must stay disjoint from () -> Int -> Int"
+        );
+
+        // 2. [R17-B-HIGH-2] Sealed opaque ADT vs its own unapplied payload constructor.
+        let secret_unit = Ty::Named("Secret@m".to_string(), vec![Ty::Unit]);
+        let secret_int = Ty::Named("Secret@m".to_string(), vec![Ty::Int]);
+        let secret_str = Ty::Named("Secret@m".to_string(), vec![Ty::String]);
+        let secret_alias_int = Ty::Named("SecretAlias".to_string(), vec![Ty::Int]);
+        let sealed_color = Ty::Named("SealedColor@m".to_string(), Vec::new());
+        let erased_secret = Ty::Named("ErasedSecret@ext".to_string(), Vec::new());
+        let other_adt = Ty::Named("OtherAdt".to_string(), Vec::new());
+
+        let fn_int_to_secret_int = mk_fn(Ty::Int, secret_int.clone());
+        let fn_curried_secret_int = mk_fn(Ty::Unit, mk_fn(Ty::Int, secret_int.clone()));
+        let fn_int_to_var = mk_fn(Ty::Int, Ty::Var(TyVarId(0)));
+        let fn_int_to_secret_alias = mk_fn(Ty::Int, secret_alias_int);
+        let fn_int_to_secret_str = mk_fn(Ty::Int, secret_str);
+        let fn_int_to_red_int = mk_fn(Ty::Int, mk_var(&[("Red", Ty::Int)], false));
+        let fn_int_to_sealed_color = mk_fn(Ty::Int, sealed_color.clone());
+        let fn_unit_to_erased = mk_fn(Ty::Unit, erased_secret.clone());
+        let fn_curried_erased = mk_fn(Ty::Unit, mk_fn(Ty::Int, erased_secret.clone()));
+        let fn_int_to_int = mk_fn(Ty::Int, Ty::Int);
+        let fn_int_to_other = mk_fn(Ty::Int, other_adt);
+
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&secret_unit, &fn_int_to_secret_int, &span)
+                .expect("Secret[()] vs Int -> Secret[Int] must succeed"),
+            "R17-B-HIGH-2 sealed opaque Secret[()] must overlap Int -> Secret[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&fn_int_to_secret_int, &secret_unit, &span)
+                .expect("Int -> Secret[Int] vs Secret[()] must succeed"),
+            "R17-B-HIGH-2 Int -> Secret[Int] must overlap Secret[()] symmetrically"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&secret_unit, &fn_curried_secret_int, &span)
+                .expect("Secret[()] vs () -> Int -> Secret[Int] must succeed"),
+            "R17-B-HIGH-2 sealed opaque Secret[()] must overlap () -> Int -> Secret[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&secret_unit, &fn_int_to_var, &span)
+                .expect("Secret[()] vs Int -> a must succeed"),
+            "R17-B-HIGH-2 sealed opaque Secret[()] must overlap Int -> a"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&secret_unit, &fn_int_to_secret_alias, &span)
+                .expect("Secret[()] vs Int -> SecretAlias[Int] must succeed"),
+            "R17-B-HIGH-2 sealed opaque Secret[()] must overlap alias Int -> SecretAlias[Int]"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&erased_secret, &fn_unit_to_erased, &span)
+                .expect("ErasedSecret vs () -> ErasedSecret must succeed"),
+            "R17-B-HIGH-2 erased-ctor sealed opaque ErasedSecret must overlap () -> ErasedSecret"
+        );
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&erased_secret, &fn_curried_erased, &span)
+                .expect("ErasedSecret vs () -> Int -> ErasedSecret must succeed"),
+            "R17-B-HIGH-2 erased-ctor sealed opaque ErasedSecret must overlap () -> Int -> ErasedSecret"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&sealed_color, &fn_int_to_red_int, &span)
+                .expect("SealedColor vs Int -> [Red Int] must succeed"),
+            "R17-B-HIGH-2 nullary SealedColor must stay disjoint from Int -> [Red Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&sealed_color, &fn_int_to_sealed_color, &span)
+                .expect("SealedColor vs Int -> SealedColor must succeed"),
+            "R17-B-HIGH-2 nullary SealedColor must stay disjoint from Int -> SealedColor"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&secret_int, &fn_int_to_secret_int, &span)
+                .expect("Secret[Int] vs Int -> Secret[Int] must succeed"),
+            "R17-B-HIGH-2 Secret[Int] must stay disjoint from Int -> Secret[Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&secret_unit, &fn_int_to_secret_str, &span)
+                .expect("Secret[()] vs Int -> Secret[String] must succeed"),
+            "R17-B-HIGH-2 Secret[()] must stay disjoint from Int -> Secret[String]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&erased_secret, &fn_int_to_int, &span)
+                .expect("ErasedSecret vs Int -> Int must succeed"),
+            "R17-B-HIGH-2 erased-ctor ErasedSecret must stay disjoint from Int -> Int"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&erased_secret, &fn_int_to_red_int, &span)
+                .expect("ErasedSecret vs Int -> [Red Int] must succeed"),
+            "R17-B-HIGH-2 erased-ctor ErasedSecret must stay disjoint from Int -> [Red Int]"
+        );
+        assert!(
+            !u.canonical_eq_impl_overlaps_target(&erased_secret, &fn_int_to_other, &span)
+                .expect("ErasedSecret vs Int -> OtherAdt must succeed"),
+            "R17-B-HIGH-2 erased-ctor ErasedSecret must stay disjoint from Int -> OtherAdt"
+        );
+
+        // Long-name metering in `ty_overlaps_sealed_adt_ctor`.
+        let long_sec_name = format!("{}Sec@m", "S".repeat(4096));
+        let long_ctor_name = format!("{}Ctor", "C".repeat(4096));
+        let mut long_sec_ctors = BTreeMap::new();
+        long_sec_ctors.insert(long_ctor_name.clone(), Some(PortableTypeExpr::Var(0)));
+        reg(
+            &mut u,
+            &long_sec_name,
+            TypeDef::Adt(AdtDef {
+                name: long_sec_name.clone(),
+                qualified_name: long_sec_name.clone(),
+                param_count: 1,
+                constructors: long_sec_ctors,
+                ctor_order: vec![long_ctor_name],
+                is_opaque: true,
+                sealed: true,
+            }),
+        );
+        let long_sec_unit = Ty::Named(long_sec_name.clone(), vec![Ty::Unit]);
+        let long_sec_int = Ty::Named(long_sec_name, vec![Ty::Int]);
+        let fn_int_to_long_sec = mk_fn(Ty::Int, long_sec_int);
+        u.limits.unify_steps = 0;
+        assert!(
+            u.canonical_eq_impl_overlaps_target(&long_sec_unit, &fn_int_to_long_sec, &span)
+                .expect("long sealed opaque ADT overlap must succeed"),
+            "R17-B-HIGH-2 long sealed opaque ADT must overlap its own unapplied ctor"
+        );
+        assert!(
+            u.limits.unify_steps >= 256,
+            "R17-B-HIGH-2 ty_overlaps_sealed_adt_ctor must charge str_cost for long owner, target, and ctor names, spent {}",
+            u.limits.unify_steps
+        );
+
+        // 3. [R17-A-MED-1] `normalize_target_for_eq_overlap` strips `Ty::Function.effect`
+        //    to `EffectRow::Empty` in O(1) regardless of effect row size.
+        let mut big_tags = BTreeSet::new();
+        for i in 0..512u64 {
+            big_tags.insert(EffectTag::user(i, format!("EffTag{}", i)));
+        }
+        let fn_big_eff = Ty::Function {
+            arg: Box::new(Ty::Int),
+            ret: Box::new(Ty::Bool),
+            effect: EffectRow::from_tags(big_tags, None),
+        };
+        u.limits.unify_steps = 0;
+        let (norm_fn, _) = u
+            .normalize_target_for_eq_overlap(&fn_big_eff, &span)
+            .expect("normalizing function with large EffectRow must succeed");
+        match norm_fn {
+            Ty::Function { arg, ret, effect } => {
+                assert_eq!(*arg, Ty::Int);
+                assert_eq!(*ret, Ty::Bool);
+                assert_eq!(
+                    effect,
+                    EffectRow::Empty,
+                    "R17-A-MED-1 normalized Ty::Function must strip effect row to EffectRow::Empty"
+                );
+            }
+            other => panic!("expected Ty::Function after normalization, got {:?}", other),
+        }
+        assert!(
+            u.limits.unify_steps <= 4,
+            "R17-A-MED-1 normalizing Ty::Function must be O(1) regardless of EffectRow size, spent {}",
+            u.limits.unify_steps
+        );
+
+        // 4. [R17-A-LOW-1] `find_overlapping_canonical_eq_impl_from` returns `Some(Arc<ImplDef>)`
+        //    directly without cloning `target_template`.
+        let custom_imp = Arc::new(ImplDef {
+            trait_name: "Eq".to_string(),
+            target_template: Ty::Named("Wrap".to_string(), vec![Ty::Int]),
+            param_count: 0,
+            effect_param_count: 0,
+            effect_tags: Vec::new(),
+            effect_tail_var: None,
+            constraints: Vec::new(),
+            access: DictAccess::Local(UniqueSymbol(777)),
+            dict_field_name: "__r17_eq_wrap_int".to_string(),
+            origin: (ModuleId::LOCAL, "__r17_eq_wrap_int".to_string()),
+            has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: true,
+        });
+        u.push_impl_def(Arc::clone(&custom_imp));
+        let found_imp = u
+            .find_overlapping_canonical_eq_impl_from(&wrap_int, 0, &span)
+            .expect("find_overlapping_canonical_eq_impl_from must succeed")
+            .expect("Wrap[Int] must overlap custom impl Eq for Wrap[Int]");
+        assert!(
+            Arc::ptr_eq(&found_imp, &custom_imp),
+            "R17-A-LOW-1 find_overlapping_canonical_eq_impl_from must return the Arc<ImplDef> without cloning target_template"
+        );
     }
 }

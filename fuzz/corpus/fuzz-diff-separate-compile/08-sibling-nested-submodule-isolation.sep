@@ -1,6 +1,6 @@
 @pub { sub-a, get-a }
 priv = 10
-sub-a = mod do
+sub-a = module do
     @pub { val }
     secret = 3
     val = secret + priv
@@ -8,7 +8,7 @@ end
 get-a = () -> sub-a.val
 @pub { sub-b, get-b }
 priv = 20
-sub-b = mod do
+sub-b = module do
     @pub { val }
     secret = 5
     val = secret + priv

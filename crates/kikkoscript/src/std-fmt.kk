@@ -7,9 +7,9 @@
 ;;;; `transfer-case`). Lazily loaded when a script references
 ;;;; `std.fmt`.
 
-std = mod do
+std = module do
     @pub { fmt }
-    fmt = mod do
+    fmt = module do
         @pub {
             To-String, fmt-to-string as to-string,
             concat, join, join-lines,

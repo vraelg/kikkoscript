@@ -15,7 +15,7 @@
 //!   `std.grammar.default-opts`.
 //! - `kk doc` (`extract_module_doc`) projects `@pub { local as exported }`
 //!   export aliases across `std-spec.kk`, `std-fmt.kk`, `std-crypto.kk`,
-//!   file-level `@pub` modules, and inline `mod do ... end` modules.
+//!   file-level `@pub` modules, and inline `module do ... end` modules.
 
 use kikkoscript::{
     analyze_document, compile_with_prelude_checked, extract_module_doc, host::Host,
@@ -491,7 +491,7 @@ opaque record Local-Box[a] = { inner :: a }
 ;;; Compile-time increment macro.
 macro local-mac = [x] -> quote ($x + 1)
 
-nested = mod do
+nested = module do
     @pub { priv-op as pub-op, shared, shared as shared-alias }
     ;;; Computes square.
     priv-op :: Int -> Int
@@ -597,7 +597,7 @@ opaque record Local-Box[a] = { val :: a }
 ;;; Local macro.
 macro local-mac = [x] -> quote ($x + 1)
 
-inner = mod do
+inner = module do
     @pub { f as pub-f }
     ;;; Nested public helper.
     f :: Int -> Int
@@ -759,7 +759,7 @@ fn wave13a_pass2_pub_alias_projection_resists_nested_and_flat_dos() {
     nested_src.push_str("@pub { m1 as r1, m1 as r2, m1 as r3, m1 as r4 }\n");
     for depth in 1..=12 {
         let indent = "    ".repeat(depth - 1);
-        nested_src.push_str(&format!("{}m{} = mod do\n", indent, depth));
+        nested_src.push_str(&format!("{}m{} = module do\n", indent, depth));
         let child_indent = "    ".repeat(depth);
         if depth < 12 {
             let next = depth + 1;
@@ -865,15 +865,15 @@ fn wave13a_pass2_qualified_signature_byte_budget_resists_nested_and_flat_doc_fan
     //    aliases -> unaliased `f` with a ~128 KiB `;;;` doc comment).
     //    4 + (4 * 63) = 256 alias slots; without a qualified signature byte cap,
     //    `f`'s unaliased branch would clone the 128 KiB doc 252 times (~32 MiB).
-    let mut nested_src = String::from("m1 = mod do\n");
+    let mut nested_src = String::from("m1 = module do\n");
     nested_src.push_str("    @pub { m2 as a0, m2 as a1, m2 as a2, m2 as a3 }\n");
-    nested_src.push_str("    m2 = mod do\n");
+    nested_src.push_str("    m2 = module do\n");
     nested_src.push_str("        @pub {\n");
     for i in 0..63 {
         nested_src.push_str(&format!("            m3 as b{},\n", i));
     }
     nested_src.push_str("        }\n");
-    nested_src.push_str("        m3 = mod do\n");
+    nested_src.push_str("        m3 = module do\n");
     nested_src.push_str("            @pub { f }\n");
     append_large_doc(&mut nested_src, "            ");
     nested_src.push_str("            f :: Int -> Int\n");
@@ -964,7 +964,7 @@ fn wave13a_pass2_qualified_signature_byte_budget_resists_nested_and_flat_doc_fan
 
     // 2. Flat 64-alias nested module (`m1` exporting `f` under 64 aliases with a
     //    ~128 KiB `;;;` doc comment; without the byte cap this would allocate ~8 MiB).
-    let mut flat_nested_src = String::from("m1 = mod do\n    @pub {\n");
+    let mut flat_nested_src = String::from("m1 = module do\n    @pub {\n");
     for i in 0..64 {
         flat_nested_src.push_str(&format!("        f as a{},\n", i));
     }
@@ -1053,7 +1053,7 @@ fn wave13a_pass2_qualified_signature_byte_budget_resists_nested_and_flat_doc_fan
     let mod_name = |d: usize| format!("m{}-{}", d, seg_pad);
     let mut deep_src = String::new();
     for d in 0..32 {
-        deep_src.push_str(&format!("{} = mod do\n", mod_name(d)));
+        deep_src.push_str(&format!("{} = module do\n", mod_name(d)));
         if d + 1 < 32 {
             deep_src.push_str(&format!("    @pub {{ {} }}\n", mod_name(d + 1)));
         } else {

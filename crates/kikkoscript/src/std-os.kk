@@ -19,20 +19,22 @@ type Proc-Stdin =
     | Stdin-Bytes Bytes
     | Stdin-Secret Secret-Bytes
 
-;;; Shell-free subprocess invocation request (`exec-proc`).
+;;; Shell-free subprocess invocation request (`exec-proc`; construct concisely
+;;; with `Proc-Req { argv = ["rg", pat], .. }`).
 record Proc-Req = {
     argv :: List[String],
-    cwd :: Option[Proc-Cwd],
-    stdin :: Proc-Stdin,
-    env :: Option[Map[String, String]],
-    timeout-ms :: Option[Int],
+    cwd :: Option[Proc-Cwd] = None,
+    stdin :: Proc-Stdin = Stdin-Bytes (bytes-empty ()),
+    env :: Option[Map[String, String]] = None,
+    timeout-ms :: Option[Int] = None,
 }
 
-;;; Interactive stdio-inheriting shell-free subprocess request (`exec-interactive`).
+;;; Interactive stdio-inheriting shell-free subprocess request (`exec-interactive`;
+;;; construct concisely with `Interactive-Proc-Req { argv = ["vim"], .. }`).
 record Interactive-Proc-Req = {
     argv :: List[String],
-    cwd :: Option[Proc-Cwd],
-    env :: Option[Map[String, String]],
+    cwd :: Option[Proc-Cwd] = None,
+    env :: Option[Map[String, String]] = None,
 }
 
 ;;; Captured output from `exec-proc`.
@@ -100,13 +102,14 @@ record Dir-Path = {
 }
 
 ;;; Options record for `dir-write-bytes-opts` and `dir-write-file-opts`
-;;; (override selectively via `Write-Opts { ..default-write-opts, mode = Some 0o644, sync = true }`;
+;;; (construct selectively via `Write-Opts { mode = Some 0o644, .. }` or
+;;; `Write-Opts { ..default-write-opts, mode = Some 0o644, sync = true }`;
 ;;; `mode = None` defaults to `0o600`, `mode = Some m` accepts `0..=0o777` with
 ;;; setuid/setgid/sticky bits forbidden; `sync = true` calls `fsync` on the temp
 ;;; file and parent directory across atomic `rename`).
 record Write-Opts = {
-    mode :: Option[Int],
-    sync :: Bool,
+    mode :: Option[Int] = None,
+    sync :: Bool = false,
 }
 
 ;;; Payload for `Dir-Write-Req`, supporting both plain `Bytes` (`Write-Bytes`)
@@ -145,10 +148,11 @@ record Dir-Rename-Req = {
 }
 
 ;;; Options record for `exec-proc-batch-opts`
-;;; (override selectively via `Batch-Opts { ..default-batch-opts, fail-fast = true }`).
+;;; (construct selectively via `Batch-Opts { fail-fast = true, .. }` or
+;;; `Batch-Opts { ..default-batch-opts, fail-fast = true }`).
 record Batch-Opts = {
-    max-concurrency :: Int,
-    fail-fast :: Bool,
+    max-concurrency :: Int = 4,
+    fail-fast :: Bool = false,
 }
 
 ;;; Single entry returned by `dir-walk-entries`, pairing a relative POSIX path
@@ -205,9 +209,9 @@ effect Dir-Sha256-Hex
 effect Dir-Sha256-Bytes
 effect Dir-Remove-Temp
 
-std = mod do
+std = module do
     @pub { os }
-    os = mod do
+    os = module do
         @pub {
             cmd, cmd-in,
             default-proc, default-interactive-proc, default-batch-opts,
@@ -484,11 +488,11 @@ std = mod do
             ms-day = 86400000
             days = floor-div epoch-ms ms-day
             rem-ms = epoch-ms - (days * ms-day)
-            ms = rem-ms % 1000
+            ms = rem-ms mod 1000
             rem-sec = rem-ms / 1000
-            sec = rem-sec % 60
+            sec = rem-sec mod 60
             rem-min = rem-sec / 60
-            min = rem-min % 60
+            min = rem-min mod 60
             hour = rem-min / 60
             z = days + 719468
             era = floor-div z 146097

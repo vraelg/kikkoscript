@@ -17,6 +17,7 @@ use crate::{
 const MAX_INTERPOLATION_DEPTH: usize = 64;
 const MAX_INTERP_SCAN_DEPTH: usize = 32;
 const MAX_GRAMMAR_FLAGS_DEPTH: usize = 64;
+pub(crate) const MAX_PLACEHOLDER_ARITY: u16 = 16;
 
 #[inline]
 fn is_non_nl_ws(c: char) -> bool {
@@ -76,7 +77,6 @@ const fn is_op_byte(b: u8) -> bool {
     matches!(
         b,
         b'!' | b'$'
-            | b'%'
             | b'&'
             | b'*'
             | b'+'
@@ -110,7 +110,6 @@ const fn is_ascii_ws(b: u8) -> bool {
 enum LexDelim {
     DoEnd(DoEndElseTracker),
     Curly { is_nominal: bool },
-    NsCurly,
     Paren,
     List,
 }
@@ -525,7 +524,7 @@ impl LineStartState {
         self.discard.in_pending_discard()
     }
 
-    /// Updates state when an opening delimiter (`(`, `[`, `{`, `#{`, `#:ns{`,
+    /// Updates state when an opening delimiter (`(`, `#(`, `[`, `{`, `#{`,
     /// or `do`) enters a nested group at the frame's top delimiter depth.
     fn on_group(&mut self, is_curly: bool) {
         if self.is_poisoned() || self.discard.on_group(is_curly) {
@@ -588,20 +587,22 @@ impl LineStartState {
             Token::Op(op, _) => {
                 self.line_non_empty = true;
                 self.after_sep = false;
-                self.after_op = true;
+                // `<&>` is a complete standalone umbrella signature token, not
+                // an infix operator expecting a continuation on the next line.
+                self.after_op = op != "<&>";
                 self.after_kw_cont = false;
                 self.last_was_dot = op == ".";
             }
             Token::Iden(s) => {
-                let ends_with_cont_kw =
-                    !self.last_was_dot && matches!(s.as_str(), "if" | "and" | "or" | "with");
+                let ends_with_cont_kw = !self.last_was_dot
+                    && matches!(s.as_str(), "if" | "and" | "or" | "mod" | "rem" | "with");
                 self.line_non_empty = true;
                 self.after_sep = false;
                 self.after_op = false;
                 self.after_kw_cont = ends_with_cont_kw;
                 self.last_was_dot = false;
             }
-            Token::Label(_) | Token::Lit(_) => {
+            Token::Label(_) | Token::Lit(_) | Token::Placeholder(_) => {
                 self.line_non_empty = true;
                 self.after_sep = false;
                 self.after_op = false;
@@ -1119,24 +1120,21 @@ impl Lexer {
     #[inline]
     fn is_line_continuing_token(&self, tok_idx: usize, in_brace: bool) -> bool {
         match &self.tokens[tok_idx].item {
-            Token::Op(op, _) => !(in_brace && op == ","),
+            Token::Op(op, _) => !(in_brace && op == ",") && op != "<&>",
             Token::Iden(kw) => {
                 !self.current_frame().last_non_sep_was_after_dot
-                    && matches!(kw.as_str(), "if" | "and" | "or" | "with")
+                    && matches!(kw.as_str(), "if" | "and" | "or" | "mod" | "rem" | "with")
             }
             _ => false,
         }
     }
 
-    /// Returns `true` when the next surviving token in the current `{ ... }` or
-    /// `#:ns{ ... }` frame begins a new entry (right after `{`, `,`, or an
-    /// entry-splitting newline, ignoring `#_` discards).
+    /// Returns `true` when the next surviving token in the current `{ ... }`
+    /// frame begins a new entry (right after `{`, `,`, or an entry-splitting
+    /// newline, ignoring `#_` discards).
     #[inline]
     fn is_at_brace_entry_start(&self) -> bool {
-        if !matches!(
-            self.current_delim(),
-            Some(LexDelim::Curly { .. } | LexDelim::NsCurly)
-        ) {
+        if !matches!(self.current_delim(), Some(LexDelim::Curly { .. })) {
             return false;
         }
         let frame = self.current_frame();
@@ -1423,7 +1421,7 @@ impl Lexer {
     ) {
         let in_list = matches!(self.current_delim(), Some(LexDelim::List));
         let continues_line = !prev_is_dot
-            && matches!(s, "and" | "or" | "with")
+            && matches!(s, "and" | "or" | "mod" | "rem" | "with")
             && (in_list || !next_is_field_op);
         let prev_allows_grammar = self.prev_surviving_allows_grammar_header();
         let prev_allows_cond_bind = self.prev_surviving_allows_cond_bind();
@@ -1523,7 +1521,7 @@ impl Lexer {
                     }
                 };
                 let lex_delim = match delim {
-                    Delim::Paren => {
+                    Delim::Paren | Delim::FnParen => {
                         self.paren_depth += 1;
                         LexDelim::Paren
                     }
@@ -1534,10 +1532,6 @@ impl Lexer {
                     Delim::Curly => {
                         self.curly_depth += 1;
                         LexDelim::Curly { is_nominal }
-                    }
-                    Delim::NsCurly(_) => {
-                        self.curly_depth += 1;
-                        LexDelim::NsCurly
                     }
                     Delim::Set => {
                         self.curly_depth += 1;
@@ -1553,21 +1547,18 @@ impl Lexer {
             }
             Token::Close(delim) => {
                 match delim {
-                    Delim::Paren => self.paren_depth = self.paren_depth.saturating_sub(1),
+                    Delim::Paren | Delim::FnParen => {
+                        self.paren_depth = self.paren_depth.saturating_sub(1);
+                    }
                     Delim::Square => self.bracket_depth = self.bracket_depth.saturating_sub(1),
-                    Delim::Curly | Delim::NsCurly(_) | Delim::Set => {
+                    Delim::Curly | Delim::Set => {
                         self.curly_depth = self.curly_depth.saturating_sub(1);
                     }
                     Delim::DoEnd => {}
                 }
                 if matches!(
                     self.current_delim(),
-                    Some(
-                        LexDelim::List
-                            | LexDelim::Paren
-                            | LexDelim::Curly { .. }
-                            | LexDelim::NsCurly
-                    )
+                    Some(LexDelim::List | LexDelim::Paren | LexDelim::Curly { .. })
                 ) {
                     let closed = self.delim_stack.pop().unwrap();
                     if !closed.was_discarded {
@@ -1601,10 +1592,7 @@ impl Lexer {
             }
             Token::Sep => {
                 let in_paren = matches!(self.current_delim(), Some(LexDelim::Paren));
-                let in_brace = matches!(
-                    self.current_delim(),
-                    Some(LexDelim::Curly { .. } | LexDelim::NsCurly)
-                );
+                let in_brace = matches!(self.current_delim(), Some(LexDelim::Curly { .. }));
                 let consumed = self.current_frame_mut().discard.on_token(&tok.item);
                 if !consumed {
                     let prev_non_sep = self.current_frame().last_non_sep_idx;
@@ -1723,8 +1711,9 @@ impl Lexer {
                     }
                 }
             }
-            Token::Lit(_) => {
-                let at_brace_entry_start = self.is_at_brace_entry_start();
+            Token::Lit(_) | Token::Placeholder(_) => {
+                let at_brace_entry_start =
+                    matches!(tok.item, Token::Lit(_)) && self.is_at_brace_entry_start();
                 let prev_is_dot = self.prev_surviving_is_dot();
                 let in_list = matches!(self.current_delim(), Some(LexDelim::List));
                 let consumed = {
@@ -1775,7 +1764,7 @@ impl Lexer {
                 let frame = self.current_frame();
                 let in_pending_discard = frame.discard.in_pending_discard();
                 let needs_cont_kw_lookahead = !in_pending_discard
-                    && matches!(s.as_str(), "and" | "or" | "with")
+                    && matches!(s.as_str(), "and" | "or" | "mod" | "rem" | "with")
                     && frame.after_splitting_sep
                     && (frame.cond_bind != CondBindState::None
                         || frame.grammar_hdr != GrammarHeaderState::None
@@ -2592,6 +2581,7 @@ impl Lexer {
             self.tokens.last().map(|t| &t.item),
             Some(
                 Token::Iden(_)
+                    | Token::Placeholder(_)
                     | Token::Lit(Lit::Integer(_) | Lit::Float(_) | Lit::Decimal(_))
                     | Token::Close(Delim::Paren)
             )
@@ -2681,9 +2671,8 @@ impl Lexer {
                     }
                     Token::Close(d) => {
                         let matches_top = match (group_stack.last(), d) {
-                            (Some(Delim::Set | Delim::Curly | Delim::NsCurly(_)), Delim::Curly) => {
-                                true
-                            }
+                            (Some(Delim::Set | Delim::Curly), Delim::Curly) => true,
+                            (Some(Delim::FnParen), Delim::Paren) => true,
                             (Some(open), close) => open == close,
                             _ => false,
                         };
@@ -3434,6 +3423,103 @@ impl Lexer {
         OpSpacing::from_adj(space_before, space_after)
     }
 
+    /// Lexes a Clojure-style placeholder argument (`%` or `%1`..`%16`) outside
+    /// regex/grammar raw bodies, rejecting `%0`, leading zeros (`%01`), trailing
+    /// identifier chars like `%1a` or `%foo`, and indices above [`MAX_PLACEHOLDER_ARITY`].
+    fn lex_placeholder(&self) -> Result<(Token, usize), Syntax> {
+        let bytes = self.source.contents.as_bytes();
+        let mut pos = self.index + 1;
+        let is_ident_tail = |idx: usize| -> bool {
+            if idx >= self.end {
+                return false;
+            }
+            let nb = bytes[idx];
+            if nb < 0x80 {
+                nb.is_ascii_alphabetic() || nb == b'_'
+            } else {
+                self.source.contents[idx..self.end]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic())
+            }
+        };
+        if pos < self.end && bytes[pos].is_ascii_digit() {
+            while pos < self.end && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if is_ident_tail(pos) {
+                let mut bad_end = pos;
+                while bad_end < self.end {
+                    let ch = self.source.contents[bad_end..self.end]
+                        .chars()
+                        .next()
+                        .unwrap();
+                    if ch.is_alphanumeric() || ch == '_' {
+                        bad_end += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let raw = &self.source.contents[self.index..bad_end];
+                return Err(Syntax::error(
+                    &format!(
+                        "Invalid placeholder `{}`: expected `%` or `%1`..`%{}` without trailing identifier characters",
+                        raw, MAX_PLACEHOLDER_ARITY
+                    ),
+                    &Span::new(&self.source, self.index, bad_end - self.index),
+                ));
+            }
+            let digits = &self.source.contents[self.index + 1..pos];
+            let len = pos - self.index;
+            let span = Span::new(&self.source, self.index, len);
+            if digits.starts_with('0') {
+                return Err(Syntax::error(
+                    if digits == "0" {
+                        "Placeholder index must be at least 1 (use `%` or `%1` for the first argument, not `%0`)"
+                    } else {
+                        "Placeholder index must not have leading zeros (use `%1`..`%16`)"
+                    },
+                    &span,
+                ));
+            }
+            return match u16::from_str(digits) {
+                Ok(n) if (1..=MAX_PLACEHOLDER_ARITY).contains(&n) => {
+                    Ok((Token::Placeholder(Some(n)), len))
+                }
+                _ => Err(Syntax::error(
+                    &format!(
+                        "Placeholder `%{}` exceeds maximum arity {} (use an explicit `x -> ...` lambda for higher arity)",
+                        digits, MAX_PLACEHOLDER_ARITY
+                    ),
+                    &span,
+                )),
+            };
+        }
+        if is_ident_tail(pos) {
+            let mut bad_end = pos;
+            while bad_end < self.end {
+                let ch = self.source.contents[bad_end..self.end]
+                    .chars()
+                    .next()
+                    .unwrap();
+                if ch.is_alphanumeric() || ch == '_' {
+                    bad_end += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let raw = &self.source.contents[self.index..bad_end];
+            return Err(Syntax::error(
+                &format!(
+                    "Invalid placeholder `{}`: expected `%` or `%1`..`%{}` without trailing identifier characters",
+                    raw, MAX_PLACEHOLDER_ARITY
+                ),
+                &Span::new(&self.source, self.index, bad_end - self.index),
+            ));
+        }
+        Ok((Token::Placeholder(None), 1))
+    }
+
     /// Parses the next token. Expects horizontal whitespace and comments to be stripped.
     fn next_token(&mut self) -> Result<Spanned<Token>, Syntax> {
         let bytes = self.source.contents.as_bytes();
@@ -3464,6 +3550,10 @@ impl Lexer {
                 (Token::Lit(Lit::Unit), 2)
             }
 
+            b'#' if self.index + 1 < self.end && bytes[self.index + 1] == b'(' => {
+                (Token::Open(Delim::FnParen), 2)
+            }
+
             b'#' if self.index + 1 < self.end && bytes[self.index + 1] == b'{' => {
                 (Token::Open(Delim::Set), 2)
             }
@@ -3472,51 +3562,7 @@ impl Lexer {
                 (Token::Discard, 2)
             }
 
-            b'#' if self.index + 1 < self.end && bytes[self.index + 1] == b':' => {
-                let after_colon = self.index + 2;
-                let rest_after = &self.source.contents[after_colon..self.end];
-                let Some(first_ns) = rest_after
-                    .chars()
-                    .next()
-                    .filter(|c| c.is_alphabetic() || *c == '_')
-                else {
-                    return Err(Syntax::error(
-                        "Expected a namespace name after `#:` (e.g. `#:db{ :host \"localhost\" }`)",
-                        &Span::new(&self.source, self.index, 2),
-                    ));
-                };
-                let mut scan = after_colon
-                    + take_ident_len_at(&self.source.contents, after_colon, self.end, first_ns);
-                while let Some(after_dot) = self.source.contents[scan..self.end].strip_prefix('.') {
-                    if let Some(ch) = after_dot
-                        .chars()
-                        .next()
-                        .filter(|c| c.is_alphabetic() || *c == '_')
-                    {
-                        scan += 1 + take_ident_len_at(&self.source.contents, scan + 1, self.end, ch);
-                    } else {
-                        break;
-                    }
-                }
-                let ns = self.source.contents[after_colon..scan].to_string();
-                if ns == "_" {
-                    return Err(Syntax::error(
-                        "Map namespace after `#:` cannot be `_` (use `:_/key` inside a namespaced map to opt out)",
-                        &Span::new(&self.source, self.index, scan - self.index),
-                    ));
-                }
-                if !self.source.contents[scan..self.end].starts_with('{') {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Expected `{{` immediately after `#:{}` in namespaced map literal (e.g. `#:{}{{ :key val }}`)",
-                            ns, ns
-                        ),
-                        &Span::new(&self.source, self.index, scan - self.index),
-                    ));
-                }
-                let total_len = (scan + 1) - self.index;
-                (Token::Open(Delim::NsCurly(ns)), total_len)
-            }
+            b'%' => self.lex_placeholder()?,
 
             b'(' => (Token::Open(Delim::Paren), 1),
             b'{' => (Token::Open(Delim::Curly), 1),
@@ -4789,7 +4835,7 @@ mod test {
         }
 
         #[test]
-        fn operators(s in "[!$%&*+\\-.:<=>?@^|~]+") {
+        fn operators(s in "[!$&*+\\-.:<=>?@^|~]+") {
             let result = Lexer::lex(Source::source(&s));
             prop_assert!(result.is_ok());
             if let Token::Op(op, _) = &result.unwrap().item[0].item {
@@ -5788,13 +5834,13 @@ mod test {
         );
         assert!(Lexer::lex(Source::source(&utf8_paren)).is_ok());
 
-        // 2. [A6-H2] Bare tuple patterns in `[...]`, `{...}`, `#:ns{...}`, `#{...}`
+        // 2. [A6-H2] Bare tuple patterns in `[...]`, `{...}`, `#{...}`
         //    preserve `CondBindState::InPat` across `,` so `grammar` / `actions` RHS
         //    does NOT enter grammar/actions mode.
         for non_grammar in [
             "[if-let a, b = grammar do\n    token f { :a 1 }\nend]",
             "{ k = if-let a, b = grammar do\n    token f { :a 1 }\nend }",
-            "#:ns{ :k if-let a, b = grammar do\n    token f { :a 1 }\nend }",
+            "{ :k if-let a, b = grammar do\n    token f { :a 1 }\nend }",
             "[1, if-let a, b = grammar do\n    token f { :a 1 }\nend]",
             "#{ if-let a, b = grammar do\n    token f { :a 1 }\nend }",
             "[when-match a, b = grammar do\n    token f { :a 1 }\nend]",
@@ -6118,7 +6164,8 @@ compute = (p, opt) -> do
         n + pun.do
     end
     rx = /:i \d+ 'ok'/
-    cfg = #:db{ :host "localhost", :port 5432 }
+    cfg = { :db/host "localhost", :db/port 5432 }
+    inc-fn = #(% + 1)
     flags = #{ :a, :b }
     match picked do
         | Some z -> (tag, rx, cfg, flags, z)

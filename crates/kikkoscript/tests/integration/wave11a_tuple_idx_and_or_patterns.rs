@@ -159,7 +159,7 @@ bad (1, 2)
     // Unresolved deferred tuple index escaping a `mod` boundary must fail cleanly
     let err_mod = compile_err(
         r#"
-m = mod do
+m = module do
     @pub { f }
     f = t -> t.0
 end
@@ -190,7 +190,8 @@ b = f (true, 2, 3)
 fn tuple_index_constraint_backtracking_in_traits_and_unions() {
     let src = r#"
 ; Union / intersection resolution with speculative rollback + deferred tuple projection
-tag-of :: ((Int, String) -> Int) & ((String, Int) -> String)
+tag-of :: (Int, String) -> Int
+tag-of :: (String, Int) -> String
 tag-of = p -> p.0
 
 a = tag-of (7, "hi")
@@ -365,7 +366,8 @@ narrow-union = v -> match v do
 end
 
 ; Intersection function with or-pattern
-inter-fn :: (Int -> Int) & (String -> String)
+inter-fn :: Int -> Int
+inter-fn :: String -> String
 inter-fn = v -> match v do
     | (x :: Int) | (x :: String) -> x
 end
@@ -885,7 +887,8 @@ boom2 ("boom", 1)
     // Extra trigger: mixed bare root + structural typed or-pattern inside intersection function
     let err5 = compile_err(
         r#"
-bad-inter :: (Int -> Int) & ((Int, String) -> Int)
+bad-inter :: Int -> Int
+bad-inter :: (Int, String) -> Int
 bad-inter = v -> match v do
     | (x :: Int) | ((x, _) :: (Int, String)) -> x + 1
 end
@@ -906,7 +909,8 @@ bare = v -> match v do
     | (x :: Int) | (x :: String) -> x
 end
 
-inter :: (Int -> Int) & (String -> String)
+inter :: Int -> Int
+inter :: String -> String
 inter = v -> match v do
     | (x :: Int) | (x :: String) -> x
 end
@@ -1287,7 +1291,8 @@ end
 fn r2_a_c2_and_r2_b_c1_failed_inner_bind_in_inter_must_not_pollute_coverage() {
     let err1 = compile_err(
         r#"
-f :: ((Int | String) -> Int) & (Int -> Int)
+f :: (Int | String) -> Int
+f :: Int -> Int
 f = v -> match v do
     | ((y :: Bool) :: String) | (y :: Int) -> y + 1
 end
@@ -1301,7 +1306,8 @@ f "boom"
 
     let err2 = compile_err(
         r#"
-f :: ((Int | String) -> Int) & (Int -> Int)
+f :: (Int | String) -> Int
+f :: Int -> Int
 f = v -> match v do
     | (x :: Int) | ((x :: Int) :: String) -> x + 1
 end
@@ -1389,7 +1395,7 @@ fn r2_b_h2_unused_use_import_quickfix_only_edits_import_and_preserves_module_and
     // 1. Module with `@pub` directive and unused `use m.{ foo }` alongside `m.foo`
     let src1 = "\
 @pub { main }
-m = mod do
+m = module do
     @pub { foo }
     foo = 1
 end
@@ -1419,7 +1425,7 @@ main = () -> m.foo
     let fixed1 = apply_quick_fix_edits(src1, &fixes1[0].edits);
     let expected1 = "\
 @pub { main }
-m = mod do
+m = module do
     @pub { foo }
     foo = 1
 end
@@ -1441,7 +1447,7 @@ main = () -> m.foo
 
     // 2. Local block with unused `use m.{ foo }` alongside `m.foo`
     let src2 = "\
-m = mod do
+m = module do
     @pub { foo }
     foo = 1
 end
@@ -1472,7 +1478,7 @@ f ()
     );
     let fixed2 = apply_quick_fix_edits(src2, &fixes2[0].edits);
     let expected2 = "\
-m = mod do
+m = module do
     @pub { foo }
     foo = 1
 end
@@ -1769,7 +1775,8 @@ fn r4_a_c1_inter_or_pattern_rejects_runtime_matching_errors_and_preserves_list_r
 record R = { x :: Int, y :: Int }
 type U = | A Int | B R
 
-f :: (U -> Int) & (Bool -> Bool)
+f :: U -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A x | B (R { x }) -> x + 1
     | b -> b
@@ -1787,7 +1794,8 @@ f (B (R { x = 1, y = 2 }))
         r#"
 type T = | A Int | B { x :: Int, y :: Int }
 
-f :: (T -> Int) & (Bool -> Bool)
+f :: T -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A x | B { x } -> x + 1
     | b -> b
@@ -1807,7 +1815,8 @@ record R1 = { x :: String }
 record R2 = { x :: Int }
 type U = | A Int | B R1
 
-f :: (U -> Int) & (Bool -> Bool)
+f :: U -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A x | B (R2 { x }) -> x + 1
     | b -> b
@@ -1830,7 +1839,8 @@ record R1 = { x :: String }
 record R2 = { x :: Int }
 type T = | A Int
 
-f :: (R1 -> String) & (T -> Int)
+f :: R1 -> String
+f :: T -> Int
 f = v -> match v do
     | A x | R2 { x } -> x + 1
     | R1 { x } -> x
@@ -1852,7 +1862,8 @@ f (R1 { x = "boom" })
 record R = { x :: Int, y :: Int }
 type U = | A Int | B R
 
-f :: (U -> Int) & (Bool -> Bool)
+f :: U -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A x | B (R { x = x, x = _, y = _ }) -> x + 1
     | b -> b
@@ -1868,7 +1879,8 @@ f (B (R { x = 1, y = 2 }))
     // Trigger 5 (positive control): `(List[Int] -> Int) & (List[String] -> Int)` matching
     // `| [1, x] | ["a", x] -> ...` and rest-pattern list refinement must continue to pass.
     let pos_src = r#"
-f :: (List[Int] -> Int) & (List[String] -> Int)
+f :: List[Int] -> Int
+f :: List[String] -> Int
 f = xs -> match xs do
     | [1, x] | ["a", x] -> if is-int x do x + 1 else 99 end
     | [x, ..[2]] | [x, ..["b"]] -> if is-int x do x + 100 else 200 end
@@ -1965,7 +1977,8 @@ fn r4_a_h1_union_or_pattern_narrowing_is_linear_and_metered_on_large_tuple_union
     );
 
     let src_miss_inter = format!(
-        "k :: (({union_members}) -> Int) & (Bool -> Int)\n\
+        "k :: ({union_members}) -> Int\n\
+k :: Bool -> Int\n\
          k = x -> match x do\n\
              | {miss_alts} | (_, _) -> 0\n\
              | _ -> 1\n\
@@ -2085,17 +2098,19 @@ fn r5_b_c1_false_record_coverage_and_swallowed_unknown_field_errors() {
     // Positive control: once the uncovered `(Int, { x :: Int }, String)` case is
     // handled before `| b -> b`, the closed structural record intersection compiles and runs.
     let closed_struct_ok = r#"
-r1 = mod do
+r1 = module do
     @pub { x }
     x = 1
 end
-r2 = mod do
+r2 = module do
     @pub { x, y }
     x = 5
     y = "ok"
 end
 
-f :: ((Int, { x :: Int }, String) -> Int) & ((Int, { x :: Int, y :: String }, String) -> Int) & (Bool -> Bool)
+f :: (Int, { x :: Int }, String) -> Int
+f :: (Int, { x :: Int, y :: String }, String) -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (1, do x end, y) | (_, do x, y end, _) -> x + 1
     | (_, do x end, _) -> x + 10
@@ -2108,12 +2123,14 @@ end
     // Reproducer 1a: zero-typo closed structural record or-pattern must NOT falsely cover
     // `(Int, { x :: Int }, String)` and bypass type checking on `| b -> b`.
     let closed_struct_rec_soundness = r#"
-r1 = mod do
+r1 = module do
     @pub { x }
     x = 1
 end
 
-f :: ((Int, { x :: Int }, String) -> Int) & ((Int, { x :: Int, y :: String }, String) -> Int) & (Bool -> Bool)
+f :: (Int, { x :: Int }, String) -> Int
+f :: (Int, { x :: Int, y :: String }, String) -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (1, do x end, y) | (_, do x, y end, _) -> x + 1
     | b -> b
@@ -2138,7 +2155,9 @@ end
 record R1 = { x :: Int }
 record R2 = { x :: Int, y :: String }
 
-f :: ((Int, R1) -> Int) & ((Int, R2) -> Int) & (Bool -> Bool)
+f :: (Int, R1) -> Int
+f :: (Int, R2) -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (1, R1 { x }) | (_, R2 { x = x, y = _ }) -> x + 1
     | b -> b
@@ -2163,7 +2182,8 @@ end
     let open_rec_soundness = r#"
 record R1 = { x :: Int }
 
-f :: ((Int, { x :: Int, .. }, String) -> Int) & (Bool -> Bool)
+f :: (Int, { x :: Int, .. }, String) -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (1, do x end, y) | (_, do x, y end, _) -> x + 1
     | b -> b
@@ -2189,7 +2209,8 @@ r1 :: { x :: Int, .. } = R1 { x = 1 }
     let unknown_struct_variant_field = r#"
 type T = | A Int | B { x :: Int, y :: Int }
 
-f :: (T -> Int) & (Bool -> Bool)
+f :: T -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A x | B { x = x, bogus = _ } -> x + 1
     | b -> b
@@ -2208,7 +2229,8 @@ f (B { x = 1, y = 2 })
 record R = { x :: Int, y :: Int }
 type U = | A Int | B R
 
-f :: (U -> Int) & (Bool -> Bool)
+f :: U -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A x | B (R { x = x, bogus = _ }) -> x + 1
     | b -> b
@@ -2225,7 +2247,8 @@ f (B (R { x = 1, y = 2 }))
     // must also propagate immediately.
     let unknown_ctor = r#"
 type T = | A Int
-f :: (T -> Int) & (Bool -> Bool)
+f :: T -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A x | Bogus x -> x + 1
     | b -> b
@@ -2240,7 +2263,8 @@ f (A 1)
 
     let nullary_misuse = r#"
 type T = | A Int | Empty
-f :: (T -> Int) & (Bool -> Bool)
+f :: T -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A x | Empty x -> x + 1
     | b -> b
@@ -2358,7 +2382,8 @@ fn r5_b_h1_discriminated_structural_and_nominal_record_dispatch_in_intersections
 record R-Int = { tag :: Int, val :: Int }
 record R-Str = { tag :: String, val :: String }
 
-f :: (R-Int -> Int) & (R-Str -> Int)
+f :: R-Int -> Int
+f :: R-Str -> Int
 f = r -> match r do
     | R-Int { tag = 1, val = x } | R-Str { tag = "a", val = x } -> if is-int x do x + 1 else str-len x end
     | _ -> 0
@@ -2369,16 +2394,17 @@ end
 
     // Positive control 1b: disjoint structural record dispatch in an intersection.
     let pos1b = r#"
-rx = mod do
+rx = module do
     @pub { x }
     x = 41
 end
-ry = mod do
+ry = module do
     @pub { y }
     y = "hello"
 end
 
-g :: ({ x :: Int } -> Int) & ({ y :: String } -> Int)
+g :: { x :: Int } -> Int
+g :: { y :: String } -> Int
 g = r -> match r do
     | do x end -> x + 1
     | do y end -> str-len y
@@ -2392,13 +2418,14 @@ end
     // (`tag = 1` vs `tag :: String`) in an intersection or-pattern.
     let pos1c = r#"
 record R-Int = { tag :: Int, val :: Int }
-s-str = mod do
+s-str = module do
     @pub { tag, val }
     tag = "a"
     val = "hello"
 end
 
-h :: (R-Int -> Int) & ({ tag :: String, val :: String } -> Int)
+h :: R-Int -> Int
+h :: { tag :: String, val :: String } -> Int
 h = r -> match r do
     | R-Int { tag = 1, val = x } -> x + 1
     | do val end -> if is-int val do val else str-len val end
@@ -2412,7 +2439,8 @@ end
 record R1 = { tag :: :r1, val :: Int }
 record R2 = { tag :: :r2, val :: String }
 
-f :: (R1 -> Int) & (R2 -> Int)
+f :: R1 -> Int
+f :: R2 -> Int
 f = r -> match r do
     | R1 { tag = :r1, val = x } -> x + 1
     | R2 { tag = :r2, val = _ } -> 0
@@ -2428,7 +2456,8 @@ end
 record R1 = { x :: Int }
 record R2 = { x :: String }
 
-f :: (R1 -> Int) & (R2 -> Int)
+f :: R1 -> Int
+f :: R2 -> Int
 f = r -> match r do
     | R1 { x } -> x + 1
     | R2 { x } -> str-len x
@@ -2532,12 +2561,14 @@ fn r6_b_c1_named_and_struct_variant_record_not_irrefutable_for_structural_record
     // must NOT treat struct-variant pattern `A { x = x }` as irrefutable for `{ x :: Int }`.
     let repro_closed = r#"
 type T = | A { x :: Int }
-r = mod do
+r = module do
     @pub { x }
     x = 1
 end
 
-f :: ((Int, { x :: Int }) -> Int) & ((Int, T) -> Int) & (Bool -> Bool)
+f :: (Int, { x :: Int }) -> Int
+f :: (Int, T) -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (_, A { x = x }) | (1, do x end) -> x + 1
     | b -> b
@@ -2563,7 +2594,9 @@ end
 type T = | A { x :: Int }
 record R1 = { x :: Int }
 
-f :: ({ x :: Int, .. } -> Int) & (T -> Int) & (Bool -> Bool)
+f :: { x :: Int, .. } -> Int
+f :: T -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | A { x = x } as y | do x, y end -> x + 1
     | b -> b
@@ -2587,12 +2620,14 @@ r1 :: { x :: Int, .. } = R1 { x = 1 }
     // Nominal `record` pattern must also not be treated as irrefutable for a structural `Ty::Record`.
     let repro_nom = r#"
 record A = { x :: Int }
-r = mod do
+r = module do
     @pub { x }
     x = 1
 end
 
-f :: ((Int, { x :: Int }) -> Int) & ((Int, A) -> Int) & (Bool -> Bool)
+f :: (Int, { x :: Int }) -> Int
+f :: (Int, A) -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (_, A { x = x }) | (1, do x end) -> x + 1
     | b -> b
@@ -2616,12 +2651,14 @@ end
     // compilation and runtime dispatch succeed cleanly.
     let pos = r#"
 type T = | A { x :: Int }
-r = mod do
+r = module do
     @pub { x }
     x = 5
 end
 
-f :: ((Int, { x :: Int }) -> Int) & ((Int, T) -> Int) & (Bool -> Bool)
+f :: (Int, { x :: Int }) -> Int
+f :: (Int, T) -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (_, A { x = x }) | (1, do x end) -> x + 1
     | (_, do x end) -> x + 10
@@ -2795,7 +2832,8 @@ fn r6_a_m2_b_m1_intrinsic_type_effect_and_shape_errors_not_swallowed_in_inter_or
     // 1. Unknown type in root typed or-pattern alternative under intersection
     let err_unknown_ty = compile_err(
         r#"
-f :: (Int -> Int) & (String -> String)
+f :: Int -> Int
+f :: String -> String
 f = v -> match v do
     | (a :: NonExistentType) | a -> a
 end
@@ -2810,7 +2848,8 @@ f 1
     // 2. Wrong type argument arity in root typed or-pattern alternative under intersection
     let err_arity = compile_err(
         r#"
-f :: (Int -> Int) & (String -> String)
+f :: Int -> Int
+f :: String -> String
 f = v -> match v do
     | (a :: List[Int, String]) | a -> a
 end
@@ -2826,7 +2865,8 @@ f 1
     let err_bogus_field = compile_err(
         r#"
 type T = | B { x :: Int }
-f :: (Int -> Int) & (Bool -> Bool)
+f :: Int -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (x :: Int) | B { x = x, bogus = _ } -> x
     | b -> b
@@ -2843,7 +2883,8 @@ f 1
     //    and nested unknown type/field under a mismatched outer constructor/tuple.
     let err_unknown_eff = compile_err(
         r#"
-f :: (Int -> Int) & (String -> String)
+f :: Int -> Int
+f :: String -> String
 f = v -> match v do
     | (a :: (Int -> Int can NoSuchEffect)) | a -> a
 end
@@ -2858,7 +2899,8 @@ f 1
     let err_missing_field = compile_err(
         r#"
 type T = | B { x :: Int, y :: Int }
-f :: (Int -> Int) & (Bool -> Bool)
+f :: Int -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (x :: Int) | B { x = x } -> x
     | b -> b
@@ -2874,7 +2916,8 @@ f 1
     let err_nullary = compile_err(
         r#"
 type T = | Empty
-f :: (Int -> Int) & (Bool -> Bool)
+f :: Int -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (x :: Int) | Empty x -> x
     | b -> b
@@ -2890,7 +2933,8 @@ f 1
     let err_nested_bogus = compile_err(
         r#"
 type T = | B { x :: Int }
-f :: (Int -> Int) & (Bool -> Bool)
+f :: Int -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (x :: Int) | Some (B { x = x, bogus = _ }) -> x
     | b -> b
@@ -2905,7 +2949,8 @@ f 1
 
     let err_nested_ty = compile_err(
         r#"
-f :: (Int -> Int) & (Bool -> Bool)
+f :: Int -> Int
+f :: Bool -> Bool
 f = v -> match v do
     | (x :: Int) | (1, x :: NonExistentType) -> x
     | b -> b
@@ -2921,7 +2966,8 @@ f 1
     // 5. Positive control: valid disjoint typed or-pattern in an intersection function
     //    must continue to compile and evaluate cleanly.
     let pos = r#"
-f :: (Int -> Int) & (String -> String)
+f :: Int -> Int
+f :: String -> String
 f = v -> match v do
     | (x :: String) | (x :: Int) -> x
 end
@@ -2959,11 +3005,11 @@ fn r6_a_l1_b_l1_record_filter_shared_rep_walk_ctx_and_wildcard_short_circuit() {
     //    through shared `RepWalkCtx`.
     let src_rec_edges = r#"
 record R0 = { a :: Int }
-r1 = mod do
+r1 = module do
     @pub { x }
     x = 10
 end
-r2 = mod do
+r2 = module do
     @pub { x, y }
     x = 20
     y = "hi"
@@ -3008,7 +3054,7 @@ o1 :: { x :: Int, .. } = r2
         .collect::<Vec<_>>()
         .join("\n");
     let src_closed60 = format!(
-        "r60 = mod do\n\
+        "r60 = module do\n\
              @pub {{ {missing_fields} }}\n\
          {rec60_defs}\n\
          end\n\
@@ -4642,7 +4688,8 @@ type Big = (T4, T4)
     let pair_500 = vec!["(1, 1)"; 500].join(" | ");
     let mut src_h2_b = format!(
         "{big_chain_9k}\
-         h2b :: ((Big | (1, 1)) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h2b :: (Big | (1, 1)) -> Int -> Int\n\
+h2b :: 0 -> Int -> Int\n\
          h2b = v flag -> match v do\n"
     );
     for i in 0..16usize {
@@ -4727,7 +4774,8 @@ type Big = (T4, T4)
     let wild_1000 = vec!["_"; 1_000].join(" | ");
     let mut src_h3_wild = format!(
         "{big_chain_9k}\
-         h3w :: ((Big, 1) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h3w :: (Big, 1) -> Int -> Int\n\
+h3w :: 0 -> Int -> Int\n\
          h3w = v flag -> match v do\n"
     );
     for i in 0..20usize {
@@ -4765,7 +4813,8 @@ type Big = (T4, T4)
 
     let mut src_h3_wild_pos = format!(
         "{big_chain_9k}\
-         h3wp :: ((Big, 1) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h3wp :: (Big, 1) -> Int -> Int\n\
+h3wp :: 0 -> Int -> Int\n\
          h3wp = v flag -> match v do\n"
     );
     for i in 0..10usize {
@@ -4797,7 +4846,8 @@ type Big = (T4, T4)
     let tup_wild_300 = vec!["(_, 1)"; 300].join(" | ");
     let mut src_h3_tup = format!(
         "{big_chain_9k}\
-         h3t :: ((Big, 1) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h3t :: (Big, 1) -> Int -> Int\n\
+h3t :: 0 -> Int -> Int\n\
          h3t = v flag -> match v do\n"
     );
     for i in 0..20usize {
@@ -4841,7 +4891,8 @@ type Big = (T4, T4)
          t3 = (t2, t2, t2, t2)\n\
          t4 = (t3, t3, t3, t3)\n\
          big = (t4, t4)\n\
-         h3tp :: ((Big, 1) -> Int -> Int) & (0 -> Int -> Int)\n\
+         h3tp :: (Big, 1) -> Int -> Int\n\
+h3tp :: 0 -> Int -> Int\n\
          h3tp = v flag -> match v do\n"
     );
     for i in 0..10usize {
@@ -5283,7 +5334,8 @@ type Big9k = (T4, T4)
     let zeros_10k = vec!["0"; 10_000].join(" | ");
     let src_r13_h3b = format!(
         "{big_chain_18k}\
-         f4 :: (Big18k -> Int) & (Int -> Int)\n\
+         f4 :: Big18k -> Int\n\
+f4 :: Int -> Int\n\
          f4 = v -> match v do\n\
              | _ | {zeros_10k} -> 0\n\
          end\n\
@@ -5317,7 +5369,8 @@ type Big9k = (T4, T4)
 
     let src_r13_h3b_pos = format!(
         "{big_chain_9k}\
-         f4p :: (Big9k -> Int) & (Int -> Int)\n\
+         f4p :: Big9k -> Int\n\
+f4p :: Int -> Int\n\
          f4p = v -> match v do\n\
              | _ | {zeros_10k} -> 0\n\
          end\n\
@@ -5345,7 +5398,8 @@ type Big9k = (T4, T4)
     let typed_int_3k = vec!["(_ :: Int)"; 3_000].join(" | ");
     let src_r13_h3b_typed = format!(
         "{big_chain_9k}\
-         f4b :: (Big9k -> Int) & (Int -> Int)\n\
+         f4b :: Big9k -> Int\n\
+f4b :: Int -> Int\n\
          f4b = v -> match v do\n\
              | _ | {typed_int_3k} -> 0\n\
          end\n\
@@ -5374,7 +5428,8 @@ type Big9k = (T4, T4)
     //     `| 0 | 1 if flag == i -> i` short-circuits `pat_dom == Ty::Never` in Case 5.
     let mut src_r13_h4a = format!(
         "{big_chain_18k}\
-         f5a :: (Big18k -> Int -> Int) & (0 -> Int -> Int)\n\
+         f5a :: Big18k -> Int -> Int\n\
+f5a :: 0 -> Int -> Int\n\
          f5a = v flag -> match v do\n"
     );
     for i in 0..1_000usize {
@@ -5624,7 +5679,8 @@ type Big9k = (T4, T4)
     let typed_int_16k = vec!["(_ :: Int)"; 16_000].join(" | ");
     let src_r14_h2_disjoint = format!(
         "{big_chain_9k}\
-         f-disj :: (Big9k -> Int) & (Int -> Int)\n\
+         f-disj :: Big9k -> Int\n\
+f-disj :: Int -> Int\n\
          f-disj = v -> match v do\n\
              | _ | {typed_int_16k} -> 0\n\
          end\n\
@@ -5661,7 +5717,8 @@ type Big9k = (T4, T4)
     let typed_int_4k = vec!["(_ :: Int)"; 4_000].join(" | ");
     let src_r14_h2_disjoint_pos = format!(
         "{big_chain_9k}\
-         f-disj-pos :: (Big9k -> Int) & (Int -> Int)\n\
+         f-disj-pos :: Big9k -> Int\n\
+f-disj-pos :: Int -> Int\n\
          f-disj-pos = v -> match v do\n\
              | _ | {typed_int_4k} -> 0\n\
          end\n\
@@ -5692,7 +5749,8 @@ type Big9k = (T4, T4)
     let typed_list_12k = vec!["(_ :: List[String])"; 12_000].join(" | ");
     let src_r14_h2_list = format!(
         "{big_chain_9k}\
-         f-list :: (List[Big9k] -> Int) & (List[String] -> Int)\n\
+         f-list :: List[Big9k] -> Int\n\
+f-list :: List[String] -> Int\n\
          f-list = v -> match v do\n\
              | _ | {typed_list_12k} -> 0\n\
          end\n\
@@ -5713,7 +5771,8 @@ type Big9k = (T4, T4)
     let typed_pair_5k = vec!["(_ :: (Int, String))"; 5_000].join(" | ");
     let src_r14_h2_tup = format!(
         "{b11_chain}\
-         f-tup :: ((B11, Int) -> Int) & ((Int, String) -> Int)\n\
+         f-tup :: (B11, Int) -> Int\n\
+f-tup :: (Int, String) -> Int\n\
          f-tup = v -> match v do\n\
              | _ | {typed_pair_5k} -> 0\n\
          end\n\
@@ -5735,7 +5794,8 @@ type Big9k = (T4, T4)
     let src_r14_h2_rec = format!(
         "{b11_chain}\
          record Rb = {{ b :: Int }}\n\
-         f-rec :: ({{ a :: B11 }} -> Int) & ({{ b :: Int }} -> Int)\n\
+         f-rec :: {{ a :: B11 }} -> Int\n\
+f-rec :: {{ b :: Int }} -> Int\n\
          f-rec = v -> match v do\n\
              | _ | {typed_rec_5k} -> 0\n\
          end\n\
@@ -5810,7 +5870,8 @@ big9k = (v4, v4)
     let typed_int_5k = vec!["(_ :: Int)"; 5_000].join(" | ");
     let src_r15_h1_typed = format!(
         "{big_chain_9k}\
-         f-open-typed :: ({{ a :: Big9k, .. }} -> Int) & (Int -> Int)\n\
+         f-open-typed :: {{ a :: Big9k, .. }} -> Int\n\
+f-open-typed :: Int -> Int\n\
          f-open-typed = v -> match v do\n\
              | _ | {typed_int_5k} -> 0\n\
          end\n\
@@ -5847,7 +5908,8 @@ big9k = (v4, v4)
     let zeros_5k = vec!["0"; 5_000].join(" | ");
     let src_r15_h1_lit = format!(
         "{big_chain_9k}\
-         f-open-lit :: ({{ a :: Big9k, .. }} -> Int) & (Int -> Int)\n\
+         f-open-lit :: {{ a :: Big9k, .. }} -> Int\n\
+f-open-lit :: Int -> Int\n\
          f-open-lit = v -> match v do\n\
              | _ | {zeros_5k} -> 0\n\
          end\n\
@@ -6276,12 +6338,12 @@ fn r16_m1_l1_large_string_neg_metering_and_shared_dag_record_constraint() {
         "{dag18}\
          u-val :: Int | String\n\
          u-val = 1\n\
-         m-bidir = mod do\n\
+         m-bidir = module do\n\
              @pub {{ a, b }}\n\
              a = id d18\n\
              b = u-val\n\
          end\n\
-         m-plain = mod do\n\
+         m-plain = module do\n\
              @pub {{ a, b }}\n\
              a = id d18\n\
              b = 10\n\
@@ -6505,7 +6567,7 @@ big31k = id (v4, v4, v4, v4, v4, v4, v4)
          {same_lines_1k}\n\
                  _ = same s b\n\
                  1\n\
-             end) (mod do\n\
+             end) (module do\n\
                  @pub {{ x }}\n\
                  x = 1\n\
              end)) (id (big36k :: {big36k_expr}))\n"

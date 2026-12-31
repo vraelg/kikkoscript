@@ -231,13 +231,14 @@ fn uninitialized_hoisted_capture_returns_trace_not_panic() {
 fn arithmetic_negation_concat_and_comparisons() {
     let cases: &[(&str, Data)] = &[
         ("1 + 3 - 2", Data::Integer(2)),
-        ("3.0 % 2.0", Data::rat(kikkoscript::Rat::from_int(1))),
-        ("3e0 % 2e0", Data::Float(1.0)),
+        ("3.0 rem 2.0", Data::rat(kikkoscript::Rat::from_int(1))),
+        ("3e0 rem 2e0", Data::Float(1.0)),
         ("0.1 + 0.2 == 0.3", Data::Boolean(true)),
         ("rat 1 10 + rat 2 10 == 0.3", Data::Boolean(true)),
         ("1/2 == 0", Data::Boolean(true)),
         ("10/2 == 5", Data::Boolean(true)),
-        ("(-3) % 5", Data::Integer(-3)),
+        ("(-3) rem 5", Data::Integer(-3)),
+        ("(-3) mod 5", Data::Integer(2)),
         ("x = -4\n(-x)", Data::Integer(4)),
         ("-2 ** 2", Data::Integer(4)),
         ("-(2 ** 2)", Data::Integer(-4)),
@@ -264,7 +265,7 @@ fn arithmetic_negation_concat_and_comparisons() {
 
 #[test]
 fn division_by_zero_and_type_mismatch_return_trace() {
-    for src in ["1 / 0", "1.0 / 0.0", "5 % 0", "1 + 2.0", "2 ** -1"] {
+    for src in ["1 / 0", "1.0 / 0.0", "5 rem 0", "5 mod 0", "1 + 2.0", "2 ** -1"] {
         let closure = compile(Source::source(src)).expect("should compile");
         assert!(
             run(closure).is_err(),
@@ -624,7 +625,7 @@ fn modules_isolation_mutual_recursion_and_functors() {
     let src = r#"
 x = 10
 
-math = mod do
+math = module do
     @pub { x, y, count, square, cube, even, odd, derived }
     x = 20
     y = x + 1
@@ -639,15 +640,15 @@ math = mod do
     end
 end
 
-make_adder = base -> mod do
+make_adder = base -> module do
     @pub { add, twice }
     add = n -> n + base
     twice = n -> add (add n)
 end
 
-outer = mod do
+outer = module do
     @pub { inner }
-    inner = mod do
+    inner = module do
         @pub { value }
         value = x + 5
     end
@@ -691,7 +692,7 @@ add10 = make_adder 10
 
     // Transient `match`-arm bindings inside `mod` must NOT leak into module exports
     let src_no_leak = r#"
-m = mod do
+m = module do
     val = match 5 do
         | secret -> secret + 1
     end
@@ -706,22 +707,22 @@ m.secret
 #[test]
 fn use_imports_named_aliased_wildcard_and_scoped() {
     let src = r#"
-math = mod do
+math = module do
     @pub { pi, square }
     pi = 3
     square = n -> n * n
 end
 
-outer = mod do
+outer = module do
     @pub { inner }
-    inner = mod do
+    inner = module do
         @pub { secret, bump }
         secret = 7
         bump = n -> n + secret
     end
 end
 
-reexport = mod do
+reexport = module do
     @pub { quad }
     use math.{..}
     quad = n -> square (square n)
@@ -743,7 +744,7 @@ use_inside_fn = -> do
 end
 
 ; Explicit `use` also works on functor-returned runtime records
-make_adder = base -> mod do
+make_adder = base -> module do
     @pub { add, twice }
     add = n -> n + base
     twice = n -> add (add n)
@@ -780,7 +781,7 @@ use add5.{add, twice as add_twice}
 
     // Wildcard import of a module that exports an `effect`
     let src_eff = r#"
-io = mod do
+io = module do
     @pub { Write, say }
     effect Write
     say = msg -> Write msg
@@ -1137,7 +1138,7 @@ countdown 25
         // 6. Mutual recursion exported from a parameterized module functor
         (
             r#"
-make_parity = -> mod do
+make_parity = -> module do
     @pub { even, odd }
     even = n -> if n == 0 do true else odd (n - 1) end
     odd  = n -> if n == 0 do false else even (n - 1) end
@@ -1280,7 +1281,7 @@ fn cross_file_and_module_macro_exports() {
     // 1. Inline `mod { ... }` exporting both macros and runtime functions,
     //    imported selectively, with aliases, and via wildcard `use m.{..}`.
     let src_inline = r#"
-helpers = mod do
+helpers = module do
     @pub { when, unless, triple }
     macro when = [cond, body] -> Form [
         Iden "if", cond, Block [[body], [Iden "else"], [Lit ()]],
@@ -1498,7 +1499,7 @@ fn quote_automatic_module_qualification_and_hygiene() {
     // 1. Inline module, nested module, aliased module, caller shadowing immunity,
     //    same-module self-invocation, and module-scoped `effect` auto-qualification.
     let src = r#"
-math-mac = mod do
+math-mac = module do
     @pub { scale, offset, Ask-Bias, affine, ask-biased, inside }
     scale = n -> n * 2
     offset = 1
@@ -1517,9 +1518,9 @@ math-mac = mod do
     inside = affine 5
 end
 
-outer = mod do
+outer = module do
     @pub { inner }
-    inner = mod do
+    inner = module do
         @pub { triple, trip-plus }
         triple = x -> x * 3
         macro trip-plus = [x] -> quote do triple ($x) + 1 end

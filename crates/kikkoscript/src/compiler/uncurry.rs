@@ -137,7 +137,9 @@ pub(crate) fn uncurry_sst(sst: &mut Spanned<SST>) {
                     uncurry_sst(x);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     uncurry_sst(v);
                 }

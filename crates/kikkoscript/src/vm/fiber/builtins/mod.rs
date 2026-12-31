@@ -112,6 +112,8 @@ impl Fiber {
             | Builtin::BytesIndexOfFrom
             | Builtin::BytesLastIndexOf
             | Builtin::BytesLastIndexOfFrom
+            | Builtin::BytesIndexOfByte
+            | Builtin::BytesLastIndexOfByte
             | Builtin::SecretFromBytes
             | Builtin::SecretFromStr
             | Builtin::SecretExpose
@@ -140,6 +142,8 @@ impl Fiber {
             | Builtin::U64Rem
             | Builtin::DivEuclid
             | Builtin::RemEuclid
+            | Builtin::ModEuclid
+            | Builtin::Abs
             | Builtin::Floor
             | Builtin::Ceil
             | Builtin::Round
@@ -235,12 +239,12 @@ impl Fiber {
             | Builtin::OpaqueScopeNew
             | Builtin::SealOpaqueRecord
             | Builtin::SealOpaqueLabel
-            | Builtin::PrimToString => self
+            | Builtin::PrimToString
+            | Builtin::PrimEq => self
                 .call_builtin_strings(builtin, arg, &span)
                 .map(BuiltinOutcome::Value),
 
-            Builtin::Abs
-            | Builtin::Min
+            Builtin::Min
             | Builtin::Max
             | Builtin::Clamp
             | Builtin::Sqrt

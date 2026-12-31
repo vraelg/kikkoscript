@@ -5,7 +5,7 @@ record Byte-Span = {
 
 record Tag-Rec = { label :: String }
 
-vault = mod do
+vault = module do
     @pub { Secret, make-secret, open-secret }
     opaque record Secret = { raw :: String }
     make-secret = s -> Secret { raw = s }

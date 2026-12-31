@@ -609,7 +609,7 @@ fn nested_inline_mod_dotted_paths_spread_and_lexical_scoping() {
         r#"
 @pub { inner }
 
-inner = mod do
+inner = module do
     @pub { Calc }
 
     grammar Hidden do
@@ -888,7 +888,7 @@ end
     // Inline module grammar persisted across prompts (with `@pub`; private without `@pub` stays hidden).
     sess.eval_str(
         r#"
-m = mod do
+m = module do
     @pub { G }
     grammar Private-G do
         token p { 'p' }
@@ -928,7 +928,7 @@ end
     // Inline mod without any `@pub` exports zero grammars.
     sess.eval_str(
         r#"
-closed-m = mod do
+closed-m = module do
     grammar Secret do
         token s { 's' }
     end
@@ -1077,11 +1077,11 @@ fn grammar_schema_exponential_reexport_bomb_hits_budget_cleanly() {
     // (`m0` -> `m1` -> ... -> `m20`) and verify the parser's pre-charged schema
     // budget rejects it cleanly instead of exhausting memory.
     let mut src = String::from(
-        "m0 = mod do\n    @pub { G }\n    grammar G do\n        token a { 'a' }\n        token b { 'b' }\n    end\nend\n",
+        "m0 = module do\n    @pub { G }\n    grammar G do\n        token a { 'a' }\n        token b { 'b' }\n    end\nend\n",
     );
     for i in 1..=20 {
         src.push_str(&format!(
-            "m{i} = mod do\n    @pub {{ m{p} as left, m{p} as right }}\n    use m{p}\nend\n",
+            "m{i} = module do\n    @pub {{ m{p} as left, m{p} as right }}\n    use m{p}\nend\n",
             i = i,
             p = i - 1
         ));
@@ -1127,14 +1127,14 @@ g-outer = grammar G0 do
 end
 
 ;; 3. Chained inline module assignments (unparenthesized and parenthesized)
-m1 = m2 = mod do
+m1 = m2 = module do
     @pub { G }
     grammar G do
         flags #{:a}
         token num { \d+ }
     end
 end
-m3 = (m4 = mod do
+m3 = (m4 = module do
     @pub { G }
     grammar G do
         flags #{:a}
@@ -2554,7 +2554,7 @@ end
         ])
     );
 
-    // 2. [A-M1 & B2-H2] Map-value grammars across `#:ns{ :g ... }`, `{ "g" ... }`,
+    // 2. [A-M1 & B2-H2] Map-value grammars across `{ :app/g ... }`, `{ "g" ... }`,
     //    `{ 0 ... }` work cleanly, while user-defined `return` is NOT a keyword
     //    so `return grammar do flags #{:foo} end` runs as a regular call + block.
     let am1_b2h2_code = r#"
@@ -2565,7 +2565,7 @@ end
 
 macro dbl = [x] -> quote do $x + $x end
 
-ns-map = #:app{ :g grammar do
+ns-map = { :app/g grammar do
     flags #{:a}
     token num { \d+ }
 end }
@@ -4629,7 +4629,7 @@ end
     end }
     g-map-first = match map-get :g m-first do | Some g -> g | None -> Base end
 
-    m-ns = #:ns{ :a Base, :g grammar do
+    m-ns = { :ns/a Base, :ns/g grammar do
         flags #{:a}
         token top { \d+ }
     end }

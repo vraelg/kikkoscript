@@ -1,18 +1,18 @@
 ;;;; KikkoScript Comparator Combinators & Value-Level Functor (`std.ord`).
 ;;;;
 ;;;; Import with `use std.ord.{..}` or `use std.ord.{ compare-int, compare-str, compare-by, then-compare, reverse, make-ops, sort-by }`.
-;;;; Composable total-order comparators (`a -> a -> Int`, returning `-1`, `0`, `1`)
-;;;; and the value-level `make-ops` functor taking any `{ compare :: a -> a -> Int can e, .. }`
-;;;; record or `mod` and producing `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`.
+;;;; Composable total-order comparators (`a -> a -> Ordering`, returning `LT`, `EQ`, `GT`)
+;;;; and the value-level `make-ops` functor taking any `{ compare :: a -> a -> Ordering can e, .. }`
+;;;; record or `module` and producing `{ compare, lt, le, gt, ge, eq, min, max, clamp, sort, is-sorted, min-in, max-in }`.
 
 ;;; Comparator specification record accepted by `make-ops`.
 record Ord-Spec[c] = {
     compare :: c,
 }
 
-std = mod do
+std = module do
     @pub { ord }
-    ord = mod do
+    ord = module do
         @pub {
             compare-num, compare-int, compare-float, compare-rat, compare-bool,
             compare-str, compare-str-nfc, compare-keyword,
@@ -24,39 +24,48 @@ std = mod do
 
         ;;; Polymorphic numeric comparator across `Int`, `Float`, and `Rat` with
         ;;; total ordering (`NaN == NaN`, `NaN > +Inf`, `-0.0 == 0.0`).
-        compare-num = a b -> if a < b do -1 else if a > b do 1 else 0 end
+        compare-num = a b -> if a < b do LT else if a > b do GT else EQ end
 
-        ;;; Total ordering comparator on `Int` values (`-1`, `0`, or `1`).
-        compare-int :: Int -> Int -> Int
-        compare-int = a b -> if a < b do -1 else if a > b do 1 else 0 end
+        ;;; Total ordering comparator on `Int` values (`LT`, `EQ`, or `GT`).
+        compare-int :: Int -> Int -> Ordering
+        compare-int = a b -> if a < b do LT else if a > b do GT else EQ end
 
         ;;; Total ordering comparator on `Float` (`NaN == NaN`, `NaN > +Inf`, `-0.0 == 0.0`).
-        compare-float :: Float -> Float -> Int
-        compare-float = a b -> if a < b do -1 else if a > b do 1 else 0 end
+        compare-float :: Float -> Float -> Ordering
+        compare-float = a b -> if a < b do LT else if a > b do GT else EQ end
 
         ;;; Total ordering comparator on exact `Rat` rationals.
-        compare-rat :: Rat -> Rat -> Int
-        compare-rat = a b -> if a < b do -1 else if a > b do 1 else 0 end
+        compare-rat :: Rat -> Rat -> Ordering
+        compare-rat = a b -> if a < b do LT else if a > b do GT else EQ end
 
         ;;; Total ordering comparator on `Bool` (`false < true`).
-        compare-bool :: Bool -> Bool -> Int
+        compare-bool :: Bool -> Bool -> Ordering
         compare-bool = a b -> match (a, b) do
-            | (false, true) -> -1
-            | (true, false) -> 1
-            | _ -> 0
+            | (false, true) -> LT
+            | (true, false) -> GT
+            | _ -> EQ
         end
 
         ;;; Lexicographic UTF-8 comparator on `String`.
-        compare-str :: String -> String -> Int
-        compare-str = a b -> str-compare a b
+        compare-str :: String -> String -> Ordering
+        compare-str = a b -> do
+            c = str-compare a b
+            if c < 0 do LT else if c > 0 do GT else EQ end
+        end
 
         ;;; Unicode 17.0 canonical (NFC) lexicographic comparator on `String`.
-        compare-str-nfc :: String -> String -> Int
-        compare-str-nfc = a b -> str-canon-cmp a b
+        compare-str-nfc :: String -> String -> Ordering
+        compare-str-nfc = a b -> do
+            c = str-canon-cmp a b
+            if c < 0 do LT else if c > 0 do GT else EQ end
+        end
 
         ;;; Lexicographic comparator on interned `Keyword` values.
-        compare-keyword :: Keyword -> Keyword -> Int
-        compare-keyword = a b -> str-compare (to-string a) (to-string b)
+        compare-keyword :: Keyword -> Keyword -> Ordering
+        compare-keyword = a b -> do
+            c = str-compare (to-string a) (to-string b)
+            if c < 0 do LT else if c > 0 do GT else EQ end
+        end
 
         ;; --- Comparator Combinators ------------------------------------------
 
@@ -69,23 +78,24 @@ std = mod do
 
         ;;; Chains a secondary tie-breaker comparator in data-last pipeline order:
         ;;; `compare-by .host compare-str |> then-compare (compare-by .port compare-int)`.
-        then-compare = secondary primary -> a b -> do
-            r = primary a b
-            if r == 0 do secondary a b else r end
+        then-compare = secondary primary -> a b -> match primary a b do
+            | EQ -> secondary a b
+            | ord -> ord
         end
 
-        ;;; Stable O(N log N) merge sort parameterized by a 3-way comparator.
-        sort-with = cmp coll -> list-sort-by (a b -> cmp a b <= 0) coll
+        ;;; Stable O(N log N) merge sort parameterized by a 3-way `Ordering` comparator.
+        sort-with = cmp coll ->
+            list-sort-by (a b -> match cmp a b do | GT -> false | _ -> true end) coll
 
         ;;; Stable O(N log N) sort by projected key and comparator.
         sort-by = key-fn cmp coll -> sort-with (compare-by key-fn cmp) coll
 
         ;; --- Value-Level Functor (`make-ops`) --------------------------------
 
-        ;;; Accepts any `{ compare :: a -> a -> Int can e, .. }` (an `Ord-Spec` record
-        ;;; or a user `mod do @pub { compare }; compare = ... end`) and returns a first-class `mod` of
+        ;;; Accepts any `{ compare :: a -> a -> Ordering can e, .. }` (an `Ord-Spec` record
+        ;;; or a user `module do @pub { compare }; compare = ... end`) and returns a first-class `module` of
         ;;; ordering operations, propagating any `can e` effect automatically.
-        make-ops = spec -> mod do
+        make-ops = spec -> module do
             @pub {
                 compare, lt, le, gt, ge, eq,
                 min, max, clamp, sort, is-sorted, min-in, max-in,
@@ -93,39 +103,60 @@ std = mod do
 
             compare = spec.compare
 
-            lt = a b -> spec.compare a b < 0
-
-            le = a b -> spec.compare a b <= 0
-
-            gt = a b -> spec.compare a b > 0
-
-            ge = a b -> spec.compare a b >= 0
-
-            eq = a b -> spec.compare a b == 0
-
-            min = a b -> if spec.compare a b <= 0 do a else b end
-
-            max = a b -> if spec.compare a b >= 0 do a else b end
-
-            clamp = lo hi x -> if spec.compare x lo < 0 do
-                lo
-            else if spec.compare x hi > 0 do
-                hi
-            else
-                x
+            lt = a b -> match spec.compare a b do
+                | LT -> true
+                | _ -> false
             end
 
-            sort = coll -> list-sort-by (a b -> spec.compare a b <= 0) coll
+            le = a b -> match spec.compare a b do
+                | GT -> false
+                | _ -> true
+            end
+
+            gt = a b -> match spec.compare a b do
+                | GT -> true
+                | _ -> false
+            end
+
+            ge = a b -> match spec.compare a b do
+                | LT -> false
+                | _ -> true
+            end
+
+            eq = a b -> match spec.compare a b do
+                | EQ -> true
+                | _ -> false
+            end
+
+            min = a b -> match spec.compare a b do
+                | GT -> b
+                | _ -> a
+            end
+
+            max = a b -> match spec.compare a b do
+                | LT -> b
+                | _ -> a
+            end
+
+            clamp = lo hi x -> match spec.compare x lo do
+                | LT -> lo
+                | _ -> match spec.compare x hi do
+                    | GT -> hi
+                    | _ -> x
+                end
+            end
+
+            sort = coll ->
+                list-sort-by (a b -> match spec.compare a b do | GT -> false | _ -> true end) coll
 
             is-sorted = coll -> match coll do
                 | [] -> true
                 | [first-item, ..rest-items] -> do
                     go = prev remaining -> match remaining do
                         | [] -> true
-                        | [next-item, ..tail] -> if spec.compare prev next-item <= 0 do
-                            go next-item tail
-                        else
-                            false
+                        | [next-item, ..tail] -> match spec.compare prev next-item do
+                            | GT -> false
+                            | _ -> go next-item tail
                         end
                     end
                     go first-item rest-items
@@ -135,14 +166,14 @@ std = mod do
             min-in = coll -> match coll do
                 | [] -> None
                 | [first-item, ..rest-items] -> Some (reduce (
-                    best item -> if spec.compare item best < 0 do item else best end
+                    best item -> match spec.compare item best do | LT -> item | _ -> best end
                 ) first-item rest-items)
             end
 
             max-in = coll -> match coll do
                 | [] -> None
                 | [first-item, ..rest-items] -> Some (reduce (
-                    best item -> if spec.compare item best > 0 do item else best end
+                    best item -> match spec.compare item best do | GT -> item | _ -> best end
                 ) first-item rest-items)
             end
         end

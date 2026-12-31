@@ -11,7 +11,7 @@ inner-val = do
     v * 2
 end
 
-trunc-rems = (-7 % 3, 7 % -3, (-7 / 3) * 3 + (-7 % 3))
+trunc-rems = (-7 rem 3, 7 rem -3, (-7 / 3) * 3 + (-7 rem 3), -7 mod 3)
 euclid-vals = (div-euclid -7 3, rem-euclid -7 3, div-euclid 7 -3, rem-euclid 7 -3)
 
 nan-v = sqrt (-1.0e0)

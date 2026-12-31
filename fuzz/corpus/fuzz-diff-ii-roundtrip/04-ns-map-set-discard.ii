@@ -1,7 +1,7 @@
-#:db{
-  :host "localhost",
-  :port 5432,
-  :_/tags #{:primary, :tls},
+{
+  :db/host "localhost",
+  :db/port 5432,
+  :tags #{:primary, :tls},
   #_ :ignored #_ [1, 2, 3]
-  :_/opt Some (None)
+  :opt Some (None)
 }

@@ -131,7 +131,7 @@ mod tests {
         let ii_file = dir.join("config.ii");
         fs::write(
             &ii_file,
-            "; config\n#:db{\n:host \"127.0.0.1\",\n:cfg Server-Cfg {port=5432}\n}\n",
+            "; config\n{\n:db/host \"127.0.0.1\",\n:db/cfg Server-Cfg {port=5432}\n}\n",
         )
         .unwrap();
         assert!(fmt(ii_file.clone(), true).is_err());
@@ -139,7 +139,7 @@ mod tests {
         let ii_after = fs::read_to_string(&ii_file).unwrap();
         assert_eq!(
             ii_after,
-            "; config\n#:db{\n    :host \"127.0.0.1\",\n    :cfg Server-Cfg { port = 5432 }\n}\n"
+            "; config\n{\n    :db/host \"127.0.0.1\",\n    :db/cfg Server-Cfg { port = 5432 }\n}\n"
         );
         fmt(dir.clone(), true).unwrap();
 

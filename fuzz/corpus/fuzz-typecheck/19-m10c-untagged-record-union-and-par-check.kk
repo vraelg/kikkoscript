@@ -19,7 +19,7 @@ check-any-rec = v -> match v do
     | n -> n * 2
 end
 
-nfc-spec = mod do
+nfc-spec = module do
     @pub { compare }
     compare = compare-str-nfc
 end

@@ -424,7 +424,7 @@ end) [1, 2, 3, 4]
 fn sec_09_shadowed_opaque_result_sealed_and_outer_prelude_result_preserved() {
     // 1. Shadowing `Result` with `opaque type Result` must still seal its constructors outside the module.
     let leak_src = r#"
-vault = mod do
+vault = module do
     @pub { Result, make, unwrap }
     opaque type Result[a] =
         | Secret a
@@ -439,7 +439,7 @@ vault.Secret 42
 
     // 2. After defining a local opaque `Result`, outer prelude `Ok` / `Err` must remain intact.
     let safe_src = r#"
-vault = mod do
+vault = module do
     @pub { Result, make, unwrap }
     opaque type Result[a] =
         | Secret a
@@ -757,13 +757,13 @@ end
 trait Label[a] = do
     lbl :: a -> String
 end
-m1 = mod do
+m1 = module do
     a = 1
     impl Label for Int = do
         lbl = _ -> "a"
     end
 end
-m2 = mod do
+m2 = module do
     b = 2
     impl Label for Int = do
         lbl = _ -> "b"
@@ -839,7 +839,7 @@ fn reaudit_m01_parser_blocks_all_reserved_compiler_ident_bypasses() {
         "effect __kikko_eff\n1",
         "grammar __kikko_g do\n    regex top { 'a' }\nend\n1",
         "trait T[a] = do\n    __kikko_dep_std :: a -> Int\nend\n1",
-        "m = mod do\n    x = 1\n    @pub { x as __kikko_dep_std }\nend\n1",
+        "m = module do\n    x = 1\n    @pub { x as __kikko_dep_std }\nend\n1",
     ];
     for code in cases {
         let mut host = Host::new();

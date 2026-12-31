@@ -415,7 +415,9 @@ fn collect_hard_captured_locals(
                     collect_hard_captured_locals(x, captured, include_scoped_bodies);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     collect_hard_captured_locals(v, captured, include_scoped_bodies);
                 }
@@ -546,7 +548,9 @@ fn count_sites_and_def_init(
                     );
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     count_sites_and_def_init(
                         v,
@@ -750,7 +754,9 @@ fn mark_symbols_live(sst: &Spanned<SST>, live: &mut HashSet<UniqueSymbol>) {
                     mark_symbols_live(x, live);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     mark_symbols_live(v, live);
                 }
@@ -917,7 +923,9 @@ fn is_pure_non_reentrant_expr(
             Base::List(xs) | Base::Tuple(xs) => xs.iter().all(|x| {
                 is_pure_non_reentrant_expr(x, target_sym, scope, def_init, field_slots)
             }),
-            Base::Record(fs) | Base::NominalRecord(_, fs) => fs.iter().all(|(_, v)| {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => fs.iter().all(|(_, v)| {
                 is_pure_non_reentrant_expr(v, target_sym, scope, def_init, field_slots)
             }),
             Base::TypeAscribe(inner, _) | Base::UnaryOp(UnaryOp::Pos, inner) => {
@@ -1118,7 +1126,9 @@ fn analyze_backward(
                     analyze_backward(x, live, take_ctx, ctx);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs.iter().rev() {
                     analyze_backward(v, live, take_ctx, ctx);
                 }

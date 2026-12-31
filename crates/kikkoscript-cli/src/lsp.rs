@@ -1224,7 +1224,7 @@ fn is_reserved_rename_name(name: &str) -> bool {
             | "match"
             | "with"
             | "where"
-            | "mod"
+            | "module"
             | "use"
             | "as"
             | "type"
@@ -1248,6 +1248,8 @@ fn is_reserved_rename_name(name: &str) -> bool {
             | "not"
             | "and"
             | "or"
+            | "mod"
+            | "rem"
             | "true"
             | "false"
             | "can"
@@ -2373,7 +2375,7 @@ mod tests {
             "impl Show for Port do\n",                                      // line 4
             "    show = p -> to-string p\n",                                // line 5
             "end\n",                                                        // line 6
-            "net = mod do\n",                                               // line 7
+            "net = module do\n",                                               // line 7
             "    @pub { make }\n",                                          // line 8
             "    ;;; Builds a port.\n",                                     // line 9
             "    make :: (Int -> Port can Condition) = n -> n\n",           // line 10
@@ -3286,9 +3288,9 @@ mod tests {
             "record Box-Item = { val :: Int }\n",                                                // line 5
             "make-port :: Int -> Port can Condition\n",                                          // line 6
             "make-port = n -> Port { value = n }\n",                                             // line 7
-            "sub = mod do\n",                                                    // line 8
+            "sub = module do\n",                                                 // line 8
             "    @pub { deep }\n",                                               // line 9
-            "    deep = mod do\n",                                               // line 10
+            "    deep = module do\n",                                            // line 10
             "        @pub { ping }\n",                                           // line 11
             "        ping = -> 42\n",                                            // line 12
             "    end\n",                                                         // line 13

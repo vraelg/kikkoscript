@@ -224,7 +224,7 @@ capture run-hygienic
     let opaque_err = typecheck_with_prelude(Source::source(
         r#"
 use std.os.{ cmd }
-vault = mod do
+vault = module do
     @pub { Secret, make }
     opaque type Secret = | Secret String
     make = s -> Secret s
@@ -287,8 +287,7 @@ fn wave1_clojure_hash_family_sets_discard_and_ns_maps() {
         );
     }
 
-    // 2. `#_` structural discard across lists, maps, sets, blocks, stacked `#_#_`, unary, ns-maps.
-    // 3. `#:ns{...}` auto-namespaced map literals with opt-out `:_/k`, explicit `:other/k`, spread, empty.
+    // 2. `#_` structural discard across lists, maps, sets, blocks, stacked `#_#_`, unary, maps.
     let val = eval_prelude(
         r#"
 list-res = [1, #_2, 3, #_(10 + 20), 4]
@@ -298,7 +297,7 @@ stacked = #_#_ 1 2 42
 block-res = do
     #_ (raise :never-runs ())
     #_ -5
-    #_ #:ignored{ :x 1 }
+    #_ { :ignored/x 1 }
     #_ /unused_regex/
     99
 end
@@ -306,15 +305,15 @@ end
 base :: Map[Keyword, Int | Bool]
 base = { :db/pool 8, :keep true }
 cfg :: Map[Keyword, String | Int | Bool]
-cfg = #:db{
-    :host "localhost",
-    :port 5432,
-    :_/debug true,
+cfg = {
+    :db/host "localhost",
+    :db/port 5432,
+    :debug true,
     :net/tls false,
 }
 merged :: Map[Keyword, Int | Bool]
-merged = #:db{ ..base, :port 6432 }
-empty-ns = #:empty{}
+merged = { ..base, :db/port 6432 }
+empty-map = {}
 
 (
     list-res,
@@ -331,7 +330,7 @@ empty-ns = #:empty{}
     map-get :db/pool merged,
     map-get :db/port merged,
     map-get :keep merged,
-    map-count empty-ns,
+    map-count empty-map,
 )
 "#,
     );
@@ -387,7 +386,7 @@ end
 type Plain-Box = | Plain-Box Int
 record Host-Cfg = { host :: String }
 
-vault = mod do
+vault = module do
     @pub { Token, make-token }
     opaque type Token = | Token String
     make-token = s -> Token s
@@ -480,7 +479,7 @@ eprintln true
     // Sealed opaque type without `impl To-String` is refused by `to-string`, `"${s}"`, and `println`.
     for bad in [
         r#"
-vault = mod do
+vault = module do
     @pub { Secret, make }
     opaque type Secret = | Secret String
     make = s -> Secret s
@@ -488,7 +487,7 @@ end
 to-string (vault.make "pw")
 "#,
         r#"
-vault = mod do
+vault = module do
     @pub { Secret, make }
     opaque type Secret = | Secret String
     make = s -> Secret s
@@ -498,7 +497,7 @@ s = vault.make "pw"
 "#,
         r#"
 use std.io.{ println }
-vault = mod do
+vault = module do
     @pub { Secret, make }
     opaque type Secret = | Secret String
     make = s -> Secret s
@@ -752,7 +751,7 @@ custom = """"
     outer ${= { :k 1 } =} and literal \${stay}
     """"
 add = a b -> a + b
-cfg = #:app{ :host "127.0.0.1", :_/mode "prod" }
+cfg = { :app/host "127.0.0.1", :mode "prod" }
 xs = [1, #_99, 2] ++ [3]
 rx = /'ok' ';'/
 (
@@ -797,7 +796,7 @@ fn wave1_adversarial_audit_regressions() {
         let err = h
             .eval_str(
                 r#"
-net = mod do
+net = module do
     @pub { Port }
     type Port = Int where n -> n >= 1 and n <= 65535
 end
@@ -991,7 +990,7 @@ record U = { name :: String }
 record C = { offset :: Int }
 u = U { name = "ada" }
 c = C { offset = 5 }
-m = mod do
+m = module do
     #_@pub { hidden }
     @pub { shown }
     hidden = 1
@@ -1048,17 +1047,14 @@ end
         );
     }
 
-    // M6: `Ns-Brace` macro decoding rejects invalid namespace strings.
+    // M6: `Placeholder` macro decoding rejects out-of-range placeholder indices.
     {
-        for bad_ns in ["\"a/b\"", "\"\"", "\"_\""] {
-            let src = format!(
-                "macro bad = [] -> Ns-Brace ({}, [])\nbad\n",
-                bad_ns
-            );
+        for bad_slot in ["-1", "17", "99"] {
+            let src = format!("macro bad = [] -> Placeholder ({})\nbad\n", bad_slot);
             assert!(
                 typecheck_with_prelude(Source::source(&src)).is_err(),
-                "expected invalid Ns-Brace namespace error for {}",
-                bad_ns
+                "expected invalid Placeholder index error for {}",
+                bad_slot
             );
         }
     }

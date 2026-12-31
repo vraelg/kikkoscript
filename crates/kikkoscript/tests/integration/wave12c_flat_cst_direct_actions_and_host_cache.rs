@@ -1287,7 +1287,7 @@ end
 r3 = grf Mini "top" (Top-Red {
     num = (ctx x -> unwrap-or 0 (parse-int ctx.text) + x),
     top = ctx -> do
-        assert-eq (ctx.num 5) 47
+        assert (ctx.num 5 == 47) "expected 47"
         ()
     end,
 }) [

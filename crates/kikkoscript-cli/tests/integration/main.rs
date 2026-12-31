@@ -10,6 +10,7 @@ mod wave12b_pass2b_cache_and_pty;
 mod wave12c_debug_grammar_v2;
 mod wave12c_kk_highlight_dogfood;
 mod wave12d_pass1b_cli_hardening;
+mod wave13b_phase4b_pure_test_cache;
 mod wave5_umibudo_cargo_parity;
 mod wave6_debug_grammar;
 mod wave8b_lsp_doc_lockstep;

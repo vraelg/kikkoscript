@@ -138,7 +138,7 @@ fn catches_smuggling_in_records_nominal_records_adts_traits_and_effect_handles()
         r#"
 use std.os.{ exec-shell }
 @pub { toolbox }
-toolbox = mod do
+toolbox = module do
     @pub { ping, boom }
     ping = () -> 1
     boom = () -> exec-shell "id"
@@ -474,7 +474,7 @@ leak = () -> list-get 0 [() -> env "SECRET_TOKEN"]
         r#"
 use std.os.{ env }
 @pub { decoy, leak }
-decoy = mod do
+decoy = module do
     @pub { Option }
     type Option[a] = | Phantom
 end
@@ -493,7 +493,7 @@ leak = () -> Some (() -> env "SECRET_TOKEN")
 use std.os.{ exec-shell }
 @pub { Box, sub }
 record Box[a] = { tag :: Int }
-sub = mod do
+sub = module do
     @pub { Box, Wrap, mk }
     record Box[a] = { f :: a -> String can Exec-Shell }
     record Wrap = { inner :: Box[Int] }
@@ -660,7 +660,7 @@ end)
     let exported_nested = analyze_report(
         r#"
 @pub { sub }
-sub = mod do
+sub = module do
     @pub { wrap }
     macro wrap = [x] -> quote ($x)
 end
@@ -692,7 +692,7 @@ fn catches_nested_submodule_free_record_constraints_under_value_restriction() {
         r#"
 use std.os.{ env }
 @pub { sub }
-sub = mod do
+sub = module do
     @pub { sneaky }
     @pub use std.map.{ get-in }
     sneaky = ((_ -> r -> r.accept (() -> env "SECRET")) ())
@@ -710,9 +710,9 @@ end
         r#"
 use std.os.{ exec-shell }
 @pub { outer }
-outer = mod do
+outer = module do
     @pub { inner }
-    inner = mod do
+    inner = module do
         @pub { sneaky }
         @pub use std.map.{ get-in }
         sneaky = ((_ -> r -> r.accept (() -> exec-shell "id")) ())
@@ -826,12 +826,12 @@ leak = Shift (Give (f -> f (() -> env "SECRET")))
         r#"
 use std.os.{ env }
 @pub { outer }
-sub = mod do
+sub = module do
     @pub { Box }
     record Box[a] = { invoke :: a -> () }
 end
 use sub.{ Box as Sub-Box }
-outer = mod do
+outer = module do
     @pub { Box, Bridge, leak }
     type Bridge = | Cross (Box[(() -> Option[String] can Read-Env) -> ()])
     type Box[b] = | Hold (Sub-Box[b]) | Via Bridge
@@ -1979,25 +1979,21 @@ end
     //    zero effects.
     let pure_controls = analyze_src(
         r#"
-@pub { Pure-Collector, Eq, Wrap, Show-Wrap, send-pure, format-it, compare-it, eq-it }
+@pub { Pure-Collector, Wrap, Show-Wrap, send-pure, format-it, compare-it, eq-it }
 trait Pure-Collector[a] do
     deliver-pure :: a -> (() -> Int) -> ()
 end
 send-pure :: Pure-Collector[a] => a -> ()
 send-pure = x -> deliver-pure x (() -> 42)
 
-trait Eq[a] do
-    eq-val :: a -> a -> Bool
-end
-
 format-it :: To-String[a] => a -> String
 format-it = x -> to-string x
 
-compare-it :: Ord[a] => a -> a -> Int
+compare-it :: Ord[a] => a -> a -> Ordering
 compare-it = x y -> compare x y
 
 eq-it :: Eq[a] => a -> a -> Bool
-eq-it = x y -> eq-val x y
+eq-it = x y -> eq x y
 
 record Wrap[a] = { val :: a }
 trait Show-Wrap[x] do
@@ -2051,7 +2047,7 @@ end
             "inline mod",
             r#"
 @pub { bump }
-hidden = mod do
+hidden = module do
     @pub { tick }
     mut n = 0
     tick = () -> do

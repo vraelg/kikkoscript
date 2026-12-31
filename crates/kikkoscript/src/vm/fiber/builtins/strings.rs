@@ -1234,71 +1234,12 @@ impl Fiber {
             Builtin::SealOpaqueRecord => {
                 let (ty_data, scope_data, val_data) =
                     expect_tuple3(span, arg, "__seal-opaque-record")?;
-                let ty_name = expect_str_ref(span, &ty_data, "__seal-opaque-record")?;
-                let scope_id = expect_int(span, scope_data, "__seal-opaque-record")? as u64;
-                match val_data {
-                    Data::Record(mut rec) => {
-                        let tag_bytes = core::mem::size_of::<crate::common::OpaqueTag>()
-                            .saturating_add(ty_name.len())
-                            .saturating_add(16);
-                        if Arc::strong_count(&rec) > 1 {
-                            let n = rec.len();
-                            self.charge_work_steps(n.saturating_add(ty_name.len()))?;
-                            let clone_bytes = core::mem::size_of::<crate::common::RecordData>()
-                                .saturating_add(
-                                    n.saturating_mul(core::mem::size_of::<(String, Data)>()),
-                                )
-                                .saturating_add(tag_bytes);
-                            self.charge_bytes(clone_bytes)?;
-                        } else {
-                            self.charge_work_steps(ty_name.len())?;
-                            self.charge_bytes(tag_bytes)?;
-                        }
-                        let tag = crate::common::OpaqueTag::new(ty_name, scope_id);
-                        Arc::make_mut(&mut rec).set_opaque(Some(tag));
-                        Ok(Data::Record(rec))
-                    }
-                    other => Err(type_err(
-                        span,
-                        &format!(
-                            "`__seal-opaque-record` expects a Record, found '{}'",
-                            other.format_preview(256)
-                        ),
-                    )),
-                }
+                self.seal_opaque_direct(builtin, ty_data, scope_data, val_data, span)
             }
             Builtin::SealOpaqueLabel => {
                 let (ty_data, scope_data, val_data) =
                     expect_tuple3(span, arg, "__seal-opaque-label")?;
-                let ty_name = expect_str_ref(span, &ty_data, "__seal-opaque-label")?;
-                let scope_id = expect_int(span, scope_data, "__seal-opaque-label")? as u64;
-                match val_data {
-                    Data::Label(lbl) => {
-                        let tag_bytes = core::mem::size_of::<crate::common::OpaqueTag>()
-                            .saturating_add(ty_name.len())
-                            .saturating_add(16);
-                        let mut work_units = ty_name.len();
-                        let mut alloc_bytes = tag_bytes;
-                        if lbl.strong_count() > 1 {
-                            work_units = work_units.saturating_add(lbl.0.len());
-                            alloc_bytes = alloc_bytes
-                                .saturating_add(core::mem::size_of::<(String, Data)>())
-                                .saturating_add(lbl.0.len())
-                                .saturating_add(16);
-                        }
-                        self.charge_work_steps(work_units)?;
-                        self.charge_bytes(alloc_bytes)?;
-                        let tag = crate::common::OpaqueTag::new(ty_name, scope_id);
-                        Ok(Data::Label(lbl.into_opaque(tag)))
-                    }
-                    other => Err(type_err(
-                        span,
-                        &format!(
-                            "`__seal-opaque-label` expects a Label, found '{}'",
-                            other.format_preview(256)
-                        ),
-                    )),
-                }
+                self.seal_opaque_direct(builtin, ty_data, scope_data, val_data, span)
             }
             Builtin::InspectScoped => {
                 let (scopes_data, val_data) = expect_tuple2(span, arg, "__inspect-scoped")?;
@@ -1380,6 +1321,10 @@ impl Fiber {
                     }
                 }
             },
+            Builtin::PrimEq => {
+                let (a, b) = expect_tuple2(span, arg, "__prim-eq")?;
+                Ok(Data::Boolean(self.eq_bounded(&a, &b)?))
+            }
             _ => unreachable!("non-string builtin routed to strings"),
         }
     }
@@ -1458,5 +1403,253 @@ impl Fiber {
                 )
             }
         }
+    }
+
+    pub(in crate::vm::fiber) fn seal_opaque_from_stack(
+        &mut self,
+        builtin: Builtin,
+    ) -> Result<Data, Trace> {
+        let ty_data = self.stack.pop_data();
+        let scope_data = self.stack.pop_data();
+        let val_data = self.stack.pop_data();
+        let span = self.current_span();
+        self.seal_opaque_direct(builtin, ty_data, scope_data, val_data, &span)
+    }
+
+    pub(in crate::vm::fiber) fn seal_opaque_from_args(
+        &mut self,
+        builtin: Builtin,
+        mut args: Vec<Data>,
+    ) -> Result<Data, Trace> {
+        let val_data = args.pop().unwrap();
+        let scope_data = args.pop().unwrap();
+        let ty_data = args.pop().unwrap();
+        let span = self.current_span();
+        self.seal_opaque_direct(builtin, ty_data, scope_data, val_data, &span)
+    }
+
+    #[inline]
+    pub(in crate::vm::fiber) fn seal_opaque_direct(
+        &mut self,
+        builtin: Builtin,
+        ty_data: Data,
+        scope_data: Data,
+        val_data: Data,
+        span: &Span,
+    ) -> Result<Data, Trace> {
+        let op_name = if builtin == Builtin::SealOpaqueRecord {
+            "__seal-opaque-record"
+        } else {
+            "__seal-opaque-label"
+        };
+        let ty_name = expect_str_ref(span, &ty_data, op_name)?;
+        let scope_id = expect_int(span, scope_data, op_name)? as u64;
+        if builtin == Builtin::SealOpaqueRecord {
+            match val_data {
+                Data::Record(mut rec) => {
+                    if let Some(tag) = rec.opaque() {
+                        if tag.scope_id == scope_id && tag.type_name.len() == ty_name.len() {
+                            if core::ptr::eq(tag.type_name.as_ptr(), ty_name.as_ptr()) {
+                                return Ok(Data::Record(rec));
+                            }
+                            self.charge_work_steps(ty_name.len())?;
+                            if tag.type_name.as_ref() == ty_name {
+                                return Ok(Data::Record(rec));
+                            }
+                        }
+                    }
+                    let tag_bytes = core::mem::size_of::<crate::common::OpaqueTag>()
+                        .saturating_add(ty_name.len())
+                        .saturating_add(16);
+                    if Arc::strong_count(&rec) > 1 {
+                        let n = rec.len();
+                        self.charge_work_steps(n.saturating_add(ty_name.len()))?;
+                        let clone_bytes = core::mem::size_of::<crate::common::RecordData>()
+                            .saturating_add(
+                                n.saturating_mul(core::mem::size_of::<(String, Data)>()),
+                            )
+                            .saturating_add(tag_bytes);
+                        self.charge_bytes(clone_bytes)?;
+                    } else {
+                        self.charge_work_steps(ty_name.len())?;
+                        self.charge_bytes(tag_bytes)?;
+                    }
+                    let tag = crate::common::OpaqueTag::new(ty_name, scope_id);
+                    Arc::make_mut(&mut rec).set_opaque(Some(tag));
+                    Ok(Data::Record(rec))
+                }
+                other => Err(type_err(
+                    span,
+                    &format!(
+                        "`__seal-opaque-record` expects a Record, found '{}'",
+                        other.format_preview(256)
+                    ),
+                )),
+            }
+        } else {
+            match val_data {
+                Data::Label(lbl) => {
+                    if let Some(tag) = lbl.opaque() {
+                        if tag.scope_id == scope_id && tag.type_name.len() == ty_name.len() {
+                            if core::ptr::eq(tag.type_name.as_ptr(), ty_name.as_ptr()) {
+                                return Ok(Data::Label(lbl));
+                            }
+                            self.charge_work_steps(ty_name.len())?;
+                            if tag.type_name.as_ref() == ty_name {
+                                return Ok(Data::Label(lbl));
+                            }
+                        }
+                    }
+                    let tag_bytes = core::mem::size_of::<crate::common::OpaqueTag>()
+                        .saturating_add(ty_name.len())
+                        .saturating_add(16);
+                    let mut work_units = ty_name.len();
+                    let mut alloc_bytes = tag_bytes;
+                    if lbl.strong_count() > 1 {
+                        work_units = work_units.saturating_add(lbl.0.len());
+                        alloc_bytes = alloc_bytes
+                            .saturating_add(core::mem::size_of::<(String, Data)>())
+                            .saturating_add(lbl.0.len())
+                            .saturating_add(16);
+                    }
+                    self.charge_work_steps(work_units)?;
+                    self.charge_bytes(alloc_bytes)?;
+                    let tag = crate::common::OpaqueTag::new(ty_name, scope_id);
+                    Ok(Data::Label(lbl.into_opaque(tag)))
+                }
+                other => Err(type_err(
+                    span,
+                    &format!(
+                        "`__seal-opaque-label` expects a Label, found '{}'",
+                        other.format_preview(256)
+                    ),
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod seal_opaque_tests {
+    use super::*;
+    use crate::common::{lambda::Lambda, Closure, OpaqueTag, RecordData, Source};
+
+    #[test]
+    fn r13_a_high_1_idempotent_seal_opaque_pre_charges_work_steps_before_memcmp() {
+        let span = Span::point(&Source::source(""), 0);
+        let scope_id = 42u64;
+        let big_name = format!("R{}", "a".repeat(65_535));
+        let expected_step_cost = big_name.len() / 64;
+
+        // 1. Idempotent `SealOpaqueRecord` with distinct pointer and 65_536-byte name
+        //    charges `ty_name.len() / 64` steps and exhausts tight step_budget.
+        let mut rec_data = RecordData::from_pairs(vec![("n".to_string(), Data::Integer(1))]);
+        rec_data.set_opaque(Some(OpaqueTag::new(big_name.as_str(), scope_id)));
+        let sealed_rec = Data::Record(Arc::new(rec_data));
+
+        let mut fiber = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(expected_step_cost + 5);
+        let res = fiber
+            .seal_opaque_direct(
+                Builtin::SealOpaqueRecord,
+                Data::string(big_name.as_str()),
+                Data::Integer(scope_id as i64),
+                sealed_rec.clone(),
+                &span,
+            )
+            .expect("single idempotent record seal within budget must succeed");
+        assert!(matches!(res, Data::Record(_)));
+        assert_eq!(
+            fiber.remaining_step_budget(),
+            Some(5),
+            "idempotent SealOpaqueRecord must charge ty_name.len() / 64 work steps"
+        );
+        let err = fiber
+            .seal_opaque_direct(
+                Builtin::SealOpaqueRecord,
+                Data::string(big_name.as_str()),
+                Data::Integer(scope_id as i64),
+                sealed_rec,
+                &span,
+            )
+            .expect_err("second idempotent SealOpaqueRecord exceeding remaining budget must fail");
+        assert!(
+            err.to_string().contains("budget") || err.to_string().contains("Budget"),
+            "expected budget exhaustion error, got {}",
+            err
+        );
+
+        // 2. Idempotent `SealOpaqueLabel` with distinct pointer and 65_536-byte name
+        //    charges `ty_name.len() / 64` steps and exhausts tight step_budget.
+        let Data::Label(lbl) = Data::label("Tag", Data::Integer(7)) else {
+            unreachable!()
+        };
+        let sealed_lbl = Data::Label(lbl.into_opaque(OpaqueTag::new(big_name.as_str(), scope_id)));
+
+        let mut lbl_fiber = Fiber::init(Closure::wrap(Arc::new(Lambda::empty())))
+            .with_step_budget(expected_step_cost + 3);
+        let lbl_res = lbl_fiber
+            .seal_opaque_direct(
+                Builtin::SealOpaqueLabel,
+                Data::string(big_name.as_str()),
+                Data::Integer(scope_id as i64),
+                sealed_lbl.clone(),
+                &span,
+            )
+            .expect("single idempotent label seal within budget must succeed");
+        assert!(matches!(lbl_res, Data::Label(_)));
+        assert_eq!(
+            lbl_fiber.remaining_step_budget(),
+            Some(3),
+            "idempotent SealOpaqueLabel must charge ty_name.len() / 64 work steps"
+        );
+        let lbl_err = lbl_fiber
+            .seal_opaque_direct(
+                Builtin::SealOpaqueLabel,
+                Data::string(big_name.as_str()),
+                Data::Integer(scope_id as i64),
+                sealed_lbl,
+                &span,
+            )
+            .expect_err("second idempotent SealOpaqueLabel exceeding remaining budget must fail");
+        assert!(
+            lbl_err.to_string().contains("budget") || lbl_err.to_string().contains("Budget"),
+            "expected budget exhaustion error, got {}",
+            lbl_err
+        );
+
+        // 3. Short type names (< 64 bytes) on idempotent fast paths charge 0 extra work steps.
+        let short_name = "Queue";
+        let mut short_rec = RecordData::from_pairs(vec![("n".to_string(), Data::Integer(1))]);
+        short_rec.set_opaque(Some(OpaqueTag::new(short_name, scope_id)));
+        let Data::Label(short_lbl) = Data::label("Item", Data::Integer(1)) else {
+            unreachable!()
+        };
+        let short_lbl = Data::Label(short_lbl.into_opaque(OpaqueTag::new(short_name, scope_id)));
+        let mut short_fiber =
+            Fiber::init(Closure::wrap(Arc::new(Lambda::empty()))).with_step_budget(10);
+        short_fiber
+            .seal_opaque_direct(
+                Builtin::SealOpaqueRecord,
+                Data::string(short_name),
+                Data::Integer(scope_id as i64),
+                Data::Record(Arc::new(short_rec)),
+                &span,
+            )
+            .expect("short idempotent record seal must succeed");
+        short_fiber
+            .seal_opaque_direct(
+                Builtin::SealOpaqueLabel,
+                Data::string(short_name),
+                Data::Integer(scope_id as i64),
+                short_lbl,
+                &span,
+            )
+            .expect("short idempotent label seal must succeed");
+        assert_eq!(
+            short_fiber.remaining_step_budget(),
+            Some(10),
+            "short opaque names (< 64 bytes) must charge 0 extra work steps"
+        );
     }
 }

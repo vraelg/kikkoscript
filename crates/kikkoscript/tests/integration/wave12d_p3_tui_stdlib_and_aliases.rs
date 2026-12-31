@@ -311,12 +311,12 @@ find-index-ok =
 tw-dw-ok =
     take-while (n -> n < 4) [1, 2, 3, 4, 2, 1] == [1, 2, 3]
     and drop-while (n -> n < 4) [1, 2, 3, 4, 2, 1] == [4, 2, 1]
-    and take-while (_ -> true) [] == []
+    and take-while (_ -> true) ([] :: List[Int]) == []
     and drop-while (_ -> true) [1, 2] == []
 
 split-by-ok =
     split-by is-even [1, 2, 3, 4, 5, 6] == ([2, 4, 6], [1, 3, 5])
-    and split-by (_ -> true) [] == ([], [])
+    and split-by (_ -> true) ([] :: List[Int]) == ([], [])
 
 (tr-ok-val, tr-ok-steps) = run-state 0 (-> try-reduce (acc x -> do
     modify-state inc
@@ -327,7 +327,7 @@ end) 0 [1, 2, 3, 4])
     if x < 0 do Err "neg" else Ok (acc + x) end
 end) 0 [1, 2, -5, 99, 100])
 try-reduce-ok =
-    tr-ok-val == Ok 10
+    (tr-ok-val :: Result[Int, String]) == Ok 10
     and tr-ok-steps == 4
     and tr-err-val == Err "neg"
     and tr-err-steps == 3
@@ -339,9 +339,9 @@ record Task-Item = {
 }
 
 impl Ord for Task-Item do
-    compare = a b -> do
-        c = compare a.prio b.prio
-        if c == 0 do compare a.name b.name else c end
+    compare = a b -> match compare a.prio b.prio do
+        | EQ -> compare a.name b.name
+        | ord -> ord
     end
 end
 
@@ -365,7 +365,7 @@ sort-ord-ok =
     and list-get 1 sorted-floats == Some 1.0e0
     and list-get 3 sorted-floats == Some inf-val
     and match list-get 4 sorted-floats do | Some f -> is-nan f | None -> false end
-    and compare (-0.0e0) 0.0e0 == 0
+    and compare (-0.0e0) 0.0e0 == EQ
     and map .name sorted-tasks == ["a", "z", "b"]
 
 ;; 2. `std.fmt` additions: padding and signed zero-padded hex.

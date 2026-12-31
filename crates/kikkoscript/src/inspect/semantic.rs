@@ -107,7 +107,7 @@ fn is_keyword_ident(name: &str) -> bool {
             | "in"
             | "do"
             | "end"
-            | "mod"
+            | "module"
             | "use"
             | "as"
             | "type"
@@ -130,6 +130,8 @@ fn is_keyword_ident(name: &str) -> bool {
             | "mut"
             | "and"
             | "or"
+            | "mod"
+            | "rem"
             | "not"
             | "@pub"
     )
@@ -372,8 +374,8 @@ fn skip_curly_group(tokens: &[Spanned<Token>], open_curly_idx: usize) -> usize {
     let mut depth = 1usize;
     while i < tokens.len() && depth > 0 {
         match tokens[i].item {
-            Token::Open(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => depth += 1,
-            Token::Close(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => depth -= 1,
+            Token::Open(Delim::Curly | Delim::Set) => depth += 1,
+            Token::Close(Delim::Curly | Delim::Set) => depth -= 1,
             _ => {}
         }
         i += 1;
@@ -513,7 +515,10 @@ fn scan_type_expr_region(
                 Token::Iden(s)
                     if !prev_is_dot
                         && matches!(mode, TypeStopMode::ColonColon { .. })
-                        && matches!(s.as_str(), "else" | "and" | "or" | "with" | "as") =>
+                        && matches!(
+                            s.as_str(),
+                            "else" | "and" | "or" | "mod" | "rem" | "with" | "as"
+                        ) =>
                 {
                     return i;
                 }
@@ -522,7 +527,6 @@ fn scan_type_expr_region(
                         && (matches!(
                             op.as_str(),
                             "*" | "/"
-                                | "%"
                                 | "**"
                                 | "~"
                                 | "++"
@@ -631,7 +635,7 @@ fn scan_type_expr_region(
                 after_cont_op = false;
                 continue;
             }
-            Token::Open(Delim::Paren) => {
+            Token::Open(Delim::Paren | Delim::FnParen) => {
                 paren_depth += 1;
                 after_cont_op = false;
             }
@@ -960,13 +964,11 @@ pub(super) fn build_semantic_tokens(
             Token::Discard => {
                 line_idx.push_byte_range_tokens(b_start, b_end, TOK_COMMENT, 0, &mut raw);
             }
-            Token::Open(Delim::NsCurly(_)) => {
-                delim_stack.push(DelimFrame::Curly);
-                // Highlight `#:ns` prefix cleanly as namespace.
-                let prefix_end = b_end.saturating_sub(1);
-                if prefix_end > b_start {
-                    line_idx.push_byte_range_tokens(b_start, prefix_end, TOK_NAMESPACE, 0, &mut raw);
+            Token::Placeholder(_) => {
+                if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_atom();
                 }
+                line_idx.push_byte_range_tokens(b_start, b_end, TOK_PARAMETER, 0, &mut raw);
             }
             Token::Open(Delim::Curly | Delim::Set) => {
                 delim_stack.push(DelimFrame::Curly);

@@ -158,13 +158,14 @@ fn valid_kk_program_strategy() -> impl Strategy<Value = String> {
         move |(a, b, flag, s, ind, cmt)| {
             let b_nonzero = if b == 0 { 1 } else { b };
             prop_oneof![
-                // Wave 1: booleans, strict ops, heredocs, custom `${= ... =}`, `#:ns{}`, `#_`
+                // Wave 1: booleans, strict ops, heredocs, custom `${= ... =}`, `#(...)`, `#_`
                 Just(format!(
                     "{ind}x = {a}{cmt}\n{ind}y = {b_nonzero}\n{ind}flag = {flag}\n\
                      {ind}doc = \"\"\"\n  v=${{= to-string (x + y) =}}\n  \"\"\"\n\
-                     {ind}m = #:db{{ :a x, :_/b #_ 999 y }}\n\
+                     {ind}m = {{ :db/a x, :b #_ 999 y }}\n\
                      {ind}s = \"p\" ~ \"{s}\"\n\
-                     {ind}(flag, -x, x + y - 1, doc, m, s, [1,2]++[3])\n"
+                     {ind}inc = #(% + 1)\n\
+                     {ind}(flag, -x, inc (x + y - 1), doc, m, s, [1,2]++[3])\n"
                 )),
                 // Wave 2: effects, conditions, defer
                 Just(format!(
@@ -201,7 +202,7 @@ fn valid_kk_program_strategy() -> impl Strategy<Value = String> {
                      {ind}  rule top {{ '(' ~ ')' [ <ident> & <[a..z]>+ ] }}\n\
                      {ind}  token ident {{ <[a..z0..9]>+ }}\n\
                      {ind}end\n\
-                     {ind}p = match parse \"#:cfg{{ :n {a}, :ok {flag} }}\" do\n\
+                     {ind}p = match parse \"{{ :cfg/n {a}, :cfg/ok {flag} }}\" do\n\
                      {ind}  | Ok v -> stringify v\n\
                      {ind}  | Err e -> e\n\
                      {ind}end\n\
@@ -363,7 +364,7 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
             children: vec![(
                 "a",
                 "@pub { sub }\n\
-                 sub = mod do\n\
+                 sub = module do\n\
                      @pub { Ask, run-ask }\n\
                      effect Ask\n\
                      run-ask = x -> x + Ask ()\n\
@@ -387,7 +388,7 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
                 ),
             ],
             main: "use a.{ total, check-all, parse-cfg }\nuse std.pred.{ Accepts }\n\
-                   (total [1, 2, 3, 4], check-all [\"ab\", \"99\"] [/<alpha>+/, /<digit>+/], parse-cfg \"#:db{ :p 5432 }\")\n",
+                   (total [1, 2, 3, 4], check-all [\"ab\", \"99\"] [/<alpha>+/, /<digit>+/], parse-cfg \"{ :db/p 5432 }\")\n",
             no_prelude_capable: false,
             expect_ok: true,
         },
@@ -398,7 +399,7 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
                     "a",
                     "@pub { double-it, get-a }\n\
                      secret-fn = x -> x * 2\n\
-                     sub = mod do\n\
+                     sub = module do\n\
                          @pub { v }\n\
                          priv = 10\n\
                          v = priv + 1\n\
@@ -409,7 +410,7 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
                 (
                     "b",
                     "@pub { get-b }\n\
-                     sub = mod do\n\
+                     sub = module do\n\
                          @pub { v }\n\
                          priv = 20\n\
                          v = priv + 2\n\
@@ -568,10 +569,10 @@ fn oracle_2_separate_compilation_matches_whole_program_across_dag_matrix() {
             assert!(data_semantically_equivalent(&vu, &vc));
             assert!(data_semantically_equivalent(&vc, &vw));
 
-            // Compare against inlined single-file monolithic compilation (`mod do ... end`).
+            // Compare against inlined single-file monolithic compilation (`module do ... end`).
             let mut inlined = String::new();
             for (cname, csrc) in &case.children {
-                inlined.push_str(&format!("{} = mod do\n", cname));
+                inlined.push_str(&format!("{} = module do\n", cname));
                 for line in csrc.lines() {
                     inlined.push_str("    ");
                     inlined.push_str(line);
@@ -726,7 +727,7 @@ proptest! {
 #[test]
 fn oracle_3_ii_rust_and_std_ii_vm_differential_parity() {
     let samples = [
-        "#:db{ :host \"localhost\", :port 5432, :_/tags #{:a, :b}, :_/ratio #rat \"1/3\" }",
+        "{ :db/host \"localhost\", :db/port 5432, :tags #{:a, :b}, :ratio #rat \"1/3\" }",
         "Rule { action = :allow, opt = Some 42, empty = None, ts = #inst \"2026-12-18T06:00:00Z\" }",
         "[(), true, false, -99, 0.25, 1.5e-2, 'raw ${x}', #_ :discarded \"ok\"]",
     ];
@@ -885,7 +886,7 @@ p = Pt { x = 3, y = 4 }
 #[test]
 fn wave9_fuzz_regressions_formatter_heredoc_cr_and_operator_adjacency() {
     // 1. Bare CR between tokens must not split a single line into a broken newline.
-    let cr_src = "tags = #{:prod, :staging}\ncfg = #:db{ :host \"localhost\", :p\rrt 5432, :_/env :prod }\n";
+    let cr_src = "tags = #{:prod, :staging}\ncfg = { :db/host \"localhost\", :p\rrt 5432, :env :prod }\n";
     let cr_fmt = format_source(cr_src).expect("format bare CR");
     assert_eq!(format_source(&cr_fmt).unwrap(), cr_fmt);
     assert!(parse_syntax(Source::source(&cr_fmt)).is_ok());
@@ -1014,7 +1015,7 @@ fn wave9_reaudit_r1_hoister_unifier_type_soundness_regressions() {
     // fail statically at compile time.
     for (name, src) in [
         ("eager_after_closure", "f = () -> x\ny = x\nx = 42\ny\n"),
-        ("eager_in_mod", "m = mod do\n    y = x\nend\nx = 42\nm.y\n"),
+        ("eager_in_mod", "m = module do\n    y = x\nend\nx = 42\nm.y\n"),
         ("eager_in_handle", "y = handle x with k do | raise _ -> 0 end\nx = 42\ny\n"),
         ("eager_in_restart", "y = restart x do | :retry _ -> 0 end\nx = 42\ny\n"),
         ("eager_in_defer", "defer x\nx = 42\n0\n"),
@@ -1026,7 +1027,7 @@ fn wave9_reaudit_r1_hoister_unifier_type_soundness_regressions() {
         );
     }
     // Lazy lambda inside `mod` referencing later outer binding still works.
-    let h1_lazy_in_mod = "m = mod do\n    @pub { f }\n    f = () -> x\nend\nx = 42\nm.f ()\n";
+    let h1_lazy_in_mod = "m = module do\n    @pub { f }\n    f = () -> x\nend\nx = 42\nm.f ()\n";
     assert_eq!(host.eval_str(h1_lazy_in_mod).unwrap(), Data::Integer(42));
 
     // C2: Nested `type` declarations must restore `canonical_type_defs` and use
@@ -1080,7 +1081,9 @@ end
     // C3: Shadowed `not` must not bypass Castagna singleton typechecking.
     let c3_shadow_not = r#"
 not = (b: Bool) -> "boom"
-f :: (true -> false) & (false -> true) = x -> not x
+f :: true -> false
+f :: false -> true
+f = x -> not x
 if f true do 1 else 2 end
 "#;
     assert!(
@@ -1091,7 +1094,9 @@ if f true do 1 else 2 end
     // C4: Incompatible static trait dictionaries across Castagna intersection
     // arms must be rejected, while properly branched dispatch succeeds.
     let c4_conflict = r#"
-f :: (Int -> String) & (Bool -> String) = x -> to-string x
+f :: Int -> String
+f :: Bool -> String
+f = x -> to-string x
 f 42
 "#;
     assert!(
@@ -1099,7 +1104,9 @@ f 42
         "C4 conflicting static trait dispatch across intersection arms must fail"
     );
     let c4_branched = r#"
-f :: (Int -> String) & (Bool -> String) = x ->
+f :: Int -> String
+f :: Bool -> String
+f = x ->
     match x do
         | n if is-int n -> to-string n
         | b if is-bool b -> to-string b
@@ -1201,7 +1208,7 @@ to-string (Box { val = 7 })
     let h2_contract_hijack = r#"
 type Pos = Int where (x -> x > 0)
 f = () -> do
-    m = mod do
+    m = module do
         type Pos = Int where (x -> x > 10)
     end
     m
@@ -1261,14 +1268,14 @@ p
         "H4 separate compile must also reject unimported Foo"
     );
 
-    let h4_effect_leak = "m = mod do\n    @pub { x }\n    effect SecretEff\n    x = 1\nend\nf :: Int -> Int can SecretEff = n -> n\nf 1\n";
+    let h4_effect_leak = "m = module do\n    @pub { x }\n    effect SecretEff\n    x = 1\nend\nf :: Int -> Int can SecretEff = n -> n\nf 1\n";
     assert!(
         typecheck_with_prelude(Source::source(h4_effect_leak)).is_err(),
         "H4 private module effect must not leak into outer can-annotation"
     );
 
     let h4_renamed_trait = r#"
-m = mod do
+m = module do
     @pub { LocalShow as PubShow, local-show }
     trait LocalShow[a] do
         local-show :: a -> String
@@ -1435,11 +1442,12 @@ fn wave9_reaudit_r1_regex_ii_and_formatter_regressions() {
         .expect_err("S5 shared-DAG bomb must hit memory budget");
     assert!(matches!(err, ii::IIError::MemoryLimit(_)));
 
-    // S9: `#:ns{...}` expansion must enforce step and byte budgets (and skip discarded maps).
+    // S9: Large explicit namespaced keyword maps enforce byte budgets (and skip discarded maps),
+    // while `#:ns{...}` is cleanly rejected.
     let big_ns = "a".repeat(8192);
-    let mut ns_doc = format!("#:{}{{ ", big_ns);
-    for i in 0..200 {
-        ns_doc.push_str(&format!(":k{} {} ", i, i));
+    let mut ns_doc = String::from("{ ");
+    for i in 0..20 {
+        ns_doc.push_str(&format!(":{}/k{} {} ", big_ns, i, i));
     }
     ns_doc.push('}');
     let opts = ii::ParseOptions {
@@ -1451,13 +1459,14 @@ fn wave9_reaudit_r1_regex_ii_and_formatter_regressions() {
             ii::parse_with_options(&ns_doc, &opts),
             Err(ii::IIError::MemoryLimit(_))
         ),
-        "S9 namespaced keyword expansion must hit max_bytes before allocating"
+        "S9 large namespaced keyword map must hit max_bytes before allocating"
     );
     let discarded_ns = format!("#_{} 42", ns_doc);
     assert_eq!(
-        ii::parse_with_options(&discarded_ns, &opts).expect("discarded #:ns map must not allocate"),
+        ii::parse_with_options(&discarded_ns, &opts).expect("discarded map must not allocate"),
         ii::IIValue::Int(42)
     );
+    assert!(ii::parse("#:db{ :host \"localhost\" }").is_err());
 
     // L2: `ii::try_stringify` / `ii::try_stringify_pretty` enforce keyword/tag/record validators.
     assert!(ii::try_stringify(&ii::IIValue::Keyword("bad space".into())).is_err());
@@ -1598,7 +1607,9 @@ end
     // R2-C3 (Part 2): Local constrained helper inside a valid Castagna intersection lambda
     // must canonicalize its per-arm synthetic dict param symbols cleanly.
     let r2_c3_inter_helper = r#"
-f :: (Int -> String) & (Bool -> String) = x -> do
+f :: Int -> String
+f :: Bool -> String
+f = x -> do
     g = y -> to-string y
     match x do
         | n if is-int n -> g n
@@ -1615,7 +1626,9 @@ end
 
     // R2-C4: Conflicting `Rat` vs `Float` decimal literal across intersection arms must fail.
     let r2_c4 = r#"
-f :: (Int -> Rat) & (String -> Float) = _ -> 0.5
+f :: Int -> Rat
+f :: String -> Float
+f = _ -> 0.5
 r :: Rat = f 1
 r + 1.0
 "#;
@@ -1750,7 +1763,7 @@ end
     // R2-H1: Inline `mod` without `@pub` must never leak un-rebound `DictAccess::Local` contracts.
     let r2_h1_lambda = r#"
 f = () -> do
-    m = mod do
+    m = module do
         type Pos = Int where (x -> x > 0)
     end
     m
@@ -1763,7 +1776,7 @@ x
         "R2-H1 inner lambda inline mod contract must not escape to outer scope or panic"
     );
     let r2_h1_unassigned = r#"
-mod do
+module do
     type Pos = Int where (x -> x > 0)
 end
 x :: Pos = 5
@@ -2746,8 +2759,9 @@ run ()
         .eval_str(defer_overflow_src)
         .expect_err("integer overflow must still fail cleanly");
     assert!(
-        err.to_string().contains("Arithmetic"),
-        "defer must NOT fail with Type error on Data::Unit; expected Arithmetic error, got: {}",
+        err.to_string().contains(":std/arithmetic-overflow")
+            && err.to_string().contains("Integer overflow"),
+        "defer must NOT fail with Type error on Data::Unit; expected :std/arithmetic-overflow, got: {}",
         err
     );
 
@@ -2993,7 +3007,7 @@ loop-d 400
         m3_fail_err
     );
 
-    // --- M6: Canonical total-order Float `min`/`max`/`clamp` & truncating Float/Rat `%` ---
+    // --- M6: Canonical total-order Float `min`/`max`/`clamp` & `rem`/`mod` across Float/Rat/Int ---
     let m6_ok: bool = Host::sandbox(100_000)
         .eval_str_as(
             r#"
@@ -3006,16 +3020,19 @@ nan = sqrt (-1.0e0)
     clamp 0.0e0 10.0e0 nan == 10.0e0,
     clamp 0.0e0 nan 5.0e0 == 5.0e0,
     is-nan (clamp nan nan 5.0e0),
-    -7.5e0 % 2.0e0 == -1.5e0,
-    7.5e0 % -2.0e0 == 1.5e0,
-    -7.5 % 2.0 == -1.5,
-    7.5 % -2.0 == 1.5,
-    -7 % 2 == -1,
+    -7.5e0 rem 2.0e0 == -1.5e0,
+    7.5e0 rem -2.0e0 == 1.5e0,
+    -7.5e0 mod 2.0e0 == 0.5e0,
+    -7.5 rem 2.0 == -1.5,
+    7.5 rem -2.0 == 1.5,
+    -7.5 mod 2.0 == 0.5,
+    -7 rem 2 == -1,
+    -7 mod 2 == 1,
     rem-euclid -7 2 == 1,
-) == (true, true, true, true, true, true, true, true, true, true, true, true, true)
+) == (true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true)
 "#,
         )
-        .expect("M6 Float min/max/clamp and truncating Float/Rat/Int % must align");
+        .expect("M6 Float min/max/clamp and Float/Rat/Int rem/mod must align");
     assert!(m6_ok);
 
     // --- L1: `NormError::StepBudgetExceeded` reports `"Budget"`, not `"Resource"` ---
@@ -3441,7 +3458,8 @@ f (make-shape "boom")
     let err_c2_rec = compile_with_vault(
         r#"
 use vault.{ Secret-Rec, make-rec }
-f :: (Secret-Rec -> String) & ({ x :: Int } -> Int)
+f :: Secret-Rec -> String
+f :: { x :: Int } -> Int
 f = x -> if is-record x do 42 else "ok" end
 f (make-rec 1)
 "#,
@@ -3458,12 +3476,14 @@ f (make-rec 1)
     let ok_c2 = eval_with_vault(
         r#"
 use vault.{ Secret-Adt, make-adt }
-f :: (Secret-Adt -> String) & (1 -> Int)
+f :: Secret-Adt -> String
+f :: 1 -> Int
 f = x -> match x do
     | 1 -> 42
     | _ -> "ok"
 end
-g :: (Secret-Adt -> String) & (Int -> Int)
+g :: Secret-Adt -> String
+g :: Int -> Int
 g = x -> if is-int x do 42 else "ok" end
 (f (make-adt "hi"), f 1, g (make-adt "hi"), g 7)
 "#,
@@ -3983,12 +4003,14 @@ make-rec = n -> Secret-Rec { x = n, raw = "classified" }
         eval_with_vault(
             r#"
 use vault.{ Secret-Adt, Secret-Rec, make-adt, make-rec }
-f :: (0 -> String) & (not 0 -> Int)
+f :: 0 -> String
+f :: not 0 -> Int
 f = match do
     | 0 -> "zero"
     | _ -> 1
 end
-g :: (Int -> String) & (not Int -> Int)
+g :: Int -> String
+g :: not Int -> Int
 g = x -> if is-int x do "int" else 2 end
 b :: Int = f (make-adt 0)
 c :: Int = f true
@@ -4118,7 +4140,7 @@ end
     assert_eq!(
         eval_standalone(
             r#"
-m = mod do
+m = module do
     @pub { OList, mk, head-or }
     opaque type OList[a] = | ONil | OCons (a, OList[a])
     mk = x -> OCons (x, ONil)
@@ -4219,7 +4241,8 @@ end
             r#"
 record A = { x :: Int }
 record B = { a :: Int, x :: Int }
-f :: ({ x :: Int, .. } -> Int) & (A -> Int)
+f :: { x :: Int, .. } -> Int
+f :: A -> Int
 f = r -> r.x
 (f (A { x = 10 }), f (B { a = 99, x = 42 }))
 "#,
@@ -4790,7 +4813,8 @@ f /abc/
     // CE4: Singleton `:foo` upcast to `Map Keyword Int -> Option Int`.
     let err_c4_4 = compile_standalone(
         r#"
-f :: (:foo -> String) & (not :foo -> Int)
+f :: :foo -> String
+f :: not :foo -> Int
 f = x -> match x do
     | :foo -> "hit"
     | _ -> 1
@@ -4895,7 +4919,8 @@ end
         eval_standalone(
             r#"
 record A = { x :: Int }
-f :: (((Int, A) | (String, A)) -> Int) & ((Bool, A) -> Int)
+f :: ((Int, A) | (String, A)) -> Int
+f :: (Bool, A) -> Int
 f = p -> match p do
     | (v, A { x }) -> if is-bool v do (if v do x + 100 else x end) else x + 1 end
 end
@@ -4914,7 +4939,8 @@ end
         eval_standalone(
             r#"
 record A = { x :: Int }
-f :: (((Int, A) | (String, A)) -> Int) & ((Bool, A) -> Int)
+f :: ((Int, A) | (String, A)) -> Int
+f :: (Bool, A) -> Int
 f = p -> match p do
     | (_, A { x }) -> x + 1
 end
@@ -5376,7 +5402,8 @@ f Some
     // CE2: `(Option Int -> String) & ((Int -> Option Int) -> Int)` with `| Some _ -> "some"`.
     let err_c3_2 = compile_standalone(
         r#"
-f :: (Option[Int] -> String) & ((Int -> Option[Int]) -> Int)
+f :: Option[Int] -> String
+f :: (Int -> Option[Int]) -> Int
 f = x -> match x do
     | Some _ -> "some"
     | None -> "none"
@@ -5776,7 +5803,7 @@ fn wave9b_r6_c2_c3_m1_type_graph_memoization_and_scan_polarity_regressions() {
     // --- R6-C2: 10-level 8-way transparent alias union DAG passed to `deep-merge` ---
     // Must hit complexity budget cleanly in sub-second time without OOM.
     let mut r6_c2_non_map = String::from(
-        "m = mod do\n    type A0 = Int\n    type B0 = String\n",
+        "m = module do\n    type A0 = Int\n    type B0 = String\n",
     );
     for i in 1..=10 {
         let p = i - 1;
@@ -5806,7 +5833,7 @@ fn wave9b_r6_c2_c3_m1_type_graph_memoization_and_scan_polarity_regressions() {
 
     // Map-wrapping leaf DAG must complete in sub-second time without OOM.
     let mut r6_c2_map = String::from(
-        "m = mod do\n    type A0 = Map[String, Int]\n    type B0 = String\n",
+        "m = module do\n    type A0 = Map[String, Int]\n    type B0 = String\n",
     );
     for i in 1..=10 {
         let p = i - 1;
@@ -7506,7 +7533,7 @@ make-pair (record-merge (T1 { t1 = 1 }) (Box { f = pf }))
 
     // --- R8-H4: Boxed `Scheme::mono` + DAG-preserving, budgeted `infer_set_match_hybrid` ---
     let mut r8_h4 = String::from(
-        "f :: (Int -> Int) & (String -> Int)\nf = x ->\n  match (x, x) do\n    | x0 ->\n",
+        "f :: Int -> Int\nf :: String -> Int\nf = x ->\n  match (x, x) do\n    | x0 ->\n",
     );
     for i in 1..=7 {
         let prev = i - 1;
@@ -8029,12 +8056,12 @@ _ = v
     );
 
     // --- R9-C2: `Arc<ModuleExports>` + `Arc<ModuleShape>` + budgeted/deduped recursive contract rebinding ---
-    // 1. Panel A's 4-way `m0..m12` nested `mod do ... end` re-export DAG with monomorphic `mut` fields
+    // 1. Panel A's 4-way `m0..m12` nested `module do ... end` re-export DAG with monomorphic `mut` fields
     //    (keeps `Ty` boxed in DAG form so `ModuleExports` / `ModuleShape` sharing is exercised directly).
-    let mut c2_src = String::from("mut m0 = mod do\n    @pub { x }\n    x = 1\nend\n");
+    let mut c2_src = String::from("mut m0 = module do\n    @pub { x }\n    x = 1\nend\n");
     for k in 0..12 {
         c2_src.push_str(&format!(
-            "mut m{} = mod do\n    @pub {{ a, b, c, d }}\n    mut a = m{}\n    mut b = m{}\n    mut c = m{}\n    mut d = m{}\nend\n",
+            "mut m{} = module do\n    @pub {{ a, b, c, d }}\n    mut a = m{}\n    mut b = m{}\n    mut c = m{}\n    mut d = m{}\nend\n",
             k + 1,
             k,
             k,
@@ -8054,12 +8081,12 @@ _ = v
         t0.elapsed()
     );
 
-    // 2. Pure (generalized) 4-way `m0..m12` nested `mod do ... end` DAG fails fast with a clean
+    // 2. Pure (generalized) 4-way `m0..m12` nested `module do ... end` DAG fails fast with a clean
     //    complexity error instead of OOM or CPU hang.
-    let mut c2_pure_src = String::from("m0 = mod do\n    @pub { x }\n    x = 1\nend\n");
+    let mut c2_pure_src = String::from("m0 = module do\n    @pub { x }\n    x = 1\nend\n");
     for k in 0..12 {
         c2_pure_src.push_str(&format!(
-            "m{} = mod do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
+            "m{} = module do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
             k + 1,
             k,
             k,
@@ -8086,11 +8113,11 @@ _ = v
     //    Each immutable `mod` pins monomorphic DAG sharing via a local `mut _pin = 0` (`is_pure_init = false`)
     //    while staying registered as a first-class module binding for `use m12...{ Pos }`.
     let mut c2_contract_src = String::from(
-        "m0 = mod do\n    @pub { Pos, v }\n    mut _pin = 0\n    type Pos = Int where n -> n > 0\n    v = 7\nend\n",
+        "m0 = module do\n    @pub { Pos, v }\n    mut _pin = 0\n    type Pos = Int where n -> n > 0\n    v = 7\nend\n",
     );
     for k in 0..12 {
         c2_contract_src.push_str(&format!(
-            "m{} = mod do\n    @pub {{ a, b, c, d }}\n    mut _pin = 0\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
+            "m{} = module do\n    @pub {{ a, b, c, d }}\n    mut _pin = 0\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
             k + 1,
             k,
             k,
@@ -8137,7 +8164,7 @@ _ = v
 
     // --- R9-H1: `Ty::EffectHandle` `box_mono_ty` pruning on `use m.{ Ask }` and re-registration ---
     let h1_exact = r#"
-m = mod do
+m = module do
     @pub { Ask }
     effect Ask
 end
@@ -8156,9 +8183,9 @@ end
     );
     // Renamed import + nested submodule re-export of effect handle.
     let h1_nested = r#"
-outer = mod do
+outer = module do
     @pub { inner }
-    inner = mod do
+    inner = module do
         @pub { Ping }
         effect Ping
     end
@@ -8180,7 +8207,8 @@ end
     // --- R9-H2: Pattern-guided bounded pruning before `exhaust::uncovered_union_members` ---
     // 1. Panel B exact reproducer.
     let h2_exact = r#"
-f :: (Option[Int] -> Int) & (Option[String] -> Int)
+f :: Option[Int] -> Int
+f :: Option[String] -> Int
 f = opt -> match (opt, 0) do
     | (Some _, _) -> 1
     | (None, _) -> 0
@@ -8197,19 +8225,22 @@ end
     let h2_nested = r#"
 record R[a] = { flag :: Bool, val :: a }
 
-f-rec :: (R[Int] -> Int) & (R[String] -> Int)
+f-rec :: R[Int] -> Int
+f-rec :: R[String] -> Int
 f-rec = r -> match (r, 0) do
     | (R { flag = true, .. }, _) -> 1
     | (R { flag = false, .. }, _) -> 0
 end
 
-f-list :: (List[Int] -> Int) & (List[String] -> Int)
+f-list :: List[Int] -> Int
+f-list :: List[String] -> Int
 f-list = xs -> match (xs, 0) do
     | ([], _) -> 0
     | ([_, .._], _) -> 1
 end
 
-f-opt2 :: (Option[Option[Bool]] -> Int) & (Option[Option[Bool]] -> Int)
+f-opt2 :: Option[Option[Bool]] -> Int
+f-opt2 :: Option[Option[Bool]] -> Int
 f-opt2 = o -> match (o, 0) do
     | (Some (Some true), _) -> 1
     | (Some (Some false), _) -> 2
@@ -8227,7 +8258,8 @@ end
     );
     // 3. Non-exhaustive negative controls must still be rejected.
     let h2_non_exh = r#"
-f :: (Option[Int] -> Int) & (Option[String] -> Int)
+f :: Option[Int] -> Int
+f :: Option[String] -> Int
 f = opt -> match (opt, 0) do
     | (Some _, _) -> 1
 end
@@ -8239,7 +8271,8 @@ f (Some 1)
     );
     let h2_non_exh_rec = r#"
 record R[a] = { flag :: Bool, val :: a }
-f :: (R[Int] -> Int) & (R[String] -> Int)
+f :: R[Int] -> Int
+f :: R[String] -> Int
 f = r -> match (r, 0) do
     | (R { flag = true, .. }, _) -> 1
 end
@@ -8256,7 +8289,8 @@ f (R { flag = true, val = 1 })
     }
     h2_dag.push_str(
         r#"
-f :: (Option[Int] -> Int) & (Option[String] -> Int)
+f :: Option[Int] -> Int
+f :: Option[String] -> Int
 f = opt -> match (opt, x14) do
     | (Some _, _) -> 1
     | (None, _) -> 0
@@ -8381,14 +8415,10 @@ end
     for i in 0..500 {
         m1_src.push_str(&format!("b{} = {}\n", i, i));
     }
-    m1_src.push_str("f :: ");
     for i in 0..1000 {
-        if i > 0 {
-            m1_src.push_str(" & ");
-        }
-        m1_src.push_str(&format!("({} -> Int)", i));
+        m1_src.push_str(&format!("f :: {} -> Int\n", i));
     }
-    m1_src.push_str("\nf = x -> x + b499\nf 1\n");
+    m1_src.push_str("f = x -> x + b499\nf 1\n");
     let t5 = Instant::now();
     assert_eq!(
         Host::sandbox(500_000)
@@ -8759,7 +8789,7 @@ f = () -> do
     impl LocalTag for Int = do
         local-tag = n -> n + 1
     end
-    m = mod do
+    m = module do
         u :: Int | String
         u = 7
         v = u
@@ -8778,7 +8808,7 @@ f ()
     let c2_repro_b = r#"
 f = () -> do
     type LocalPos = Int where n -> n > 0
-    m = mod do
+    m = module do
         u :: Int | String
         u = 1
     end
@@ -8801,7 +8831,7 @@ bad
     // 3. Nested lambda inside `mod` inside outer lambda: inner local decl rolls back while mod opaque stays sealed.
     let c2_nested_mod_lambda = r#"
 mk = () -> do
-    m = mod do
+    m = module do
         @pub { Secret, wrap, read }
         opaque type Secret = | Secret Int
         helper = () -> do
@@ -8829,7 +8859,7 @@ m.read (m.wrap 41)
     // 1. Opaque record inside lambda's inline `mod`.
     let c3_opaque_rec_bad = r#"
 mk = () -> do
-    m = mod do
+    m = module do
         @pub { Secret, make }
         opaque record Secret = { x :: Int }
         make = n -> Secret { x = n }
@@ -8849,7 +8879,7 @@ s.x
     // 2. Opaque type ADT inside lambda's `mod`.
     let c3_opaque_adt_bad = r#"
 mk = () -> do
-    m = mod do
+    m = module do
         @pub { Secret, make }
         opaque type Secret = | Secret Int
         make = n -> Secret n
@@ -8872,7 +8902,7 @@ match v do | Secret n -> n end
     // 3. Existential `@pub { make }` (type name `Secret` not even exported) inside lambda must stay sealed.
     let c3_opaque_inline_bad = r#"
 mk = () -> do
-    m = mod do
+    m = module do
         @pub { make }
         opaque record Secret = { x :: Int }
         make = n -> Secret { x = n }
@@ -8892,7 +8922,7 @@ s.x
     // 4. Positive control: module-provided accessor works cleanly on sealed value.
     let c3_opaque_ok = r#"
 mk = () -> do
-    m = mod do
+    m = module do
         @pub { Secret, make, get }
         opaque record Secret = { x :: Int }
         make = n -> Secret { x = n }
@@ -8922,10 +8952,11 @@ impl MyShow for String = do
     my-show = _ -> "str"
 end
 
-f :: (Int -> String) & (String -> String)
+f :: Int -> String
+f :: String -> String
 f = x -> do
     g = y -> do
-        m = mod do
+        m = module do
             trait MyShow[a] = do
                 private-show :: a -> Int
             end
@@ -8948,11 +8979,12 @@ end
     );
     // Speculative rollback of `mod` inside a failing union/intersection trial must not leak `canonical_type_defs`.
     let m1_rollback = r#"
-f :: (Int -> Int) & (String -> Int)
+f :: Int -> Int
+f :: String -> Int
 f = x -> match x do
     | n if is-int n -> do
         g = () -> do
-            m = mod do
+            m = module do
                 @pub { T, mk }
                 opaque type T = | T Int
                 mk :: Int -> T
@@ -8968,7 +9000,7 @@ end
 u :: String | Int
 u = do
     g = () -> do
-        m = mod do
+        m = module do
             @pub { Leak, mk }
             opaque type Leak = | Leak Int
             mk :: Int -> Leak
@@ -9188,14 +9220,14 @@ widen-dict = d -> d
 
     // --- R10-H1: Budget `hoist.rs::to_portable_bounded` and `interface_bridge.rs::extract_exports_recursive` ---
     // 1. Separate-compilation 6-level 4-way DAG exporting a 1,500-ctor ADT must hit complexity limit rapidly.
-    let mut h1_adt_src = String::from("@pub { m6 }\nm0 = mod do\n    @pub { Big, v }\n    type Big =\n");
+    let mut h1_adt_src = String::from("@pub { m6 }\nm0 = module do\n    @pub { Big, v }\n    type Big =\n");
     for i in 0..1500 {
         h1_adt_src.push_str(&format!("        | C{}\n", i));
     }
     h1_adt_src.push_str("    v = C0\nend\n");
     for k in 0..6 {
         h1_adt_src.push_str(&format!(
-            "m{} = mod do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
+            "m{} = module do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
             k + 1, k, k, k, k
         ));
     }
@@ -9219,7 +9251,7 @@ widen-dict = d -> d
         t_h1.elapsed()
     );
     // 2. Separate-compilation 6-level 4-way DAG with 100 `type_exports` hits `to_portable_bounded` budget.
-    let mut h1_types_src = String::from("@pub { m6 }\nm0 = mod do\n    @pub { ");
+    let mut h1_types_src = String::from("@pub { m6 }\nm0 = module do\n    @pub { ");
     for i in 0..100 {
         if i > 0 {
             h1_types_src.push_str(", ");
@@ -9233,7 +9265,7 @@ widen-dict = d -> d
     h1_types_src.push_str("end\n");
     for k in 0..6 {
         h1_types_src.push_str(&format!(
-            "m{} = mod do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
+            "m{} = module do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
             k + 1, k, k, k, k
         ));
     }
@@ -9260,14 +9292,14 @@ widen-dict = d -> d
         t_h1b.elapsed()
     );
     // 3. Separate-compilation 6-level 4-way DAG exporting a large resolved scheme hits scheme-node budget.
-    let mut h1_sch_src = String::from("@pub { m6 }\nm0 = mod do\n    @pub { big }\n    x0 = (1, 2)\n");
+    let mut h1_sch_src = String::from("@pub { m6 }\nm0 = module do\n    @pub { big }\n    x0 = (1, 2)\n");
     for i in 0..9 {
         h1_sch_src.push_str(&format!("    x{} = (x{}, x{})\n", i + 1, i, i));
     }
     h1_sch_src.push_str("    big = x9\nend\n");
     for k in 0..6 {
         h1_sch_src.push_str(&format!(
-            "m{} = mod do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
+            "m{} = module do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
             k + 1, k, k, k, k
         ));
     }
@@ -9712,7 +9744,7 @@ fn wave9b_r11_c1_c2_c3_c4_h1_h2_typechecker_and_interface_regressions() {
     // --- R11-C1: Seal ALL module-local opaque `qualified_name`s even when bare names are shadowed ---
     // 1. Opaque type ADT shadowed by a later same-module `type` declaration.
     let c1_adt_shadow_bad = r#"
-m = mod do
+m = module do
     @pub { mk, S }
     opaque type S = | S Int
     mk = x -> S x
@@ -9733,7 +9765,7 @@ match m.mk 42 do | S n -> n end
 
     // 2. Opaque record shadowed by a later same-module `type` declaration.
     let c1_rec_shadow_bad = r#"
-m = mod do
+m = module do
     @pub { mk, Secret }
     opaque record Secret = { x :: Int }
     mk = () -> Secret { x = 42 }
@@ -9753,11 +9785,11 @@ end
 
     // 3. Opaque record shadowed by a later `use other.{ Secret }` import.
     let c1_rec_use_shadow_bad = r#"
-other = mod do
+other = module do
     @pub { Secret }
     record Secret = { pin :: Int }
 end
-m = mod do
+m = module do
     @pub { mk }
     opaque record Secret = { pin :: Int }
     mk = x -> Secret { pin = x }
@@ -9777,11 +9809,11 @@ end
 
     // 4. Opaque record contract shadowed by a later `use other.{ Pos }` import.
     let c1_contract_use_shadow_bad = r#"
-other = mod do
+other = module do
     @pub { Pos }
     type Pos = Int
 end
-m = mod do
+m = module do
     @pub { use-pos }
     opaque record Pos = { val :: Int } where p -> p.val > 0
     use-pos = (p :: Pos) -> p.val
@@ -9802,7 +9834,7 @@ m.use-pos (-5)
 
     // 5. `narrow.rs` R10-H2 refinement: unsealed opaque ADT and opaque record contract expand inside their own defining module.
     let c1_unsealed_narrow_bad = r#"
-m = mod do
+m = module do
     opaque type PairBox[a] = | PairBox (a, Bool)
     type Wrap[a] = | Mk (PairBox[a])
     check-nonexh = () -> do
@@ -9823,7 +9855,7 @@ end
         c1_narrow_err
     );
     let c1_unsealed_narrow_ok = r#"
-m = mod do
+m = module do
     @pub { run }
     opaque record PairBox[a] = { fst :: a, snd :: Bool } where _ -> true
     type Wrap[a] = | Mk (PairBox[a])
@@ -9979,12 +10011,12 @@ end\n",
     // --- R11-C3: Restore overwritten pre-existing `canonical_type_defs` on module exit ---
     // 1. Panel B C1 live counterexample (plain).
     let c3_plain = r#"
-m0 = mod do
+m0 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
 use m0.{ Pos }
-m1 = mod do
+m1 = module do
     local-alias = m0
     use local-alias.{ Pos }
     x :: Pos
@@ -10006,12 +10038,12 @@ end
     );
     // Negative control: `Sub-Pos` still enforces BOTH `Pos` (> 0) and `< 10` at runtime.
     let c3_contract_fail = r#"
-m0 = mod do
+m0 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
 use m0.{ Pos }
-m1 = mod do
+m1 = module do
     local-alias = m0
     use local-alias.{ Pos }
     x :: Pos
@@ -10032,14 +10064,14 @@ end
 
     // 2. Panel B C1 inside a speculative `String | Int` union trial rollback.
     let c3_speculative = r#"
-m0 = mod do
+m0 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
 use m0.{ Pos }
 u :: String | Int
 u = do
-    m1 = mod do
+    m1 = module do
         local-alias = m0
         use local-alias.{ Pos }
         x :: Pos
@@ -10068,11 +10100,11 @@ end
 
     // 3. `self.instantiate` error path inside `infer_module_detailed` restores all tables cleanly.
     let mut c3_inst_err_src = String::from(
-        "m0 = mod do\n    @pub { Pos }\n    type Pos = Int where x -> x > 0\nend\n\
+        "m0 = module do\n    @pub { Pos }\n    type Pos = Int where x -> x > 0\nend\n\
 use m0.{ Pos }\n\
 u :: Int | String\n\
 u = do\n\
-    m-big = mod do\n\
+    m-big = module do\n\
         local-alias = m0\n\
         use local-alias.{ Pos }\n\
         dup = x -> (x, x)\n\
@@ -10103,21 +10135,17 @@ end\n",
     );
 
     // --- R11-H2: Zero whole-table cloning in `infer_module_detailed` ---
-    // Panel A H4: 1,000-ctor `type Big` + 15-arm intersection + 50 empty `mod do end` blocks.
+    // Panel A H4: 1,000-ctor `type Big` + 15-arm intersection + 50 empty `module do end` blocks.
     let mut h2_src = String::from("type Big =\n");
     for i in 0..1000 {
         h2_src.push_str(&format!("    | BigC{}\n", i));
     }
-    h2_src.push_str("f :: ");
     for i in 0..15 {
-        if i > 0 {
-            h2_src.push_str(" & ");
-        }
-        h2_src.push_str(&format!("({} -> Int)", i));
+        h2_src.push_str(&format!("f :: {} -> Int\n", i));
     }
-    h2_src.push_str("\nf = x -> do\n");
+    h2_src.push_str("f = x -> do\n");
     for _ in 0..50 {
-        h2_src.push_str("    _ = mod do end\n");
+        h2_src.push_str("    _ = module do end\n");
     }
     h2_src.push_str("    match x do\n");
     for i in 0..15 {
@@ -10139,7 +10167,7 @@ end\n",
     // --- R11-C4: Forward-referenced type variance shadowing soundness ---
     // 1. Panel B C3 live runtime-crash counterexample: earlier `mod` shadows covariant `B`.
     let c4_shadow_bad = r#"
-m = mod do
+m = module do
     @pub { bad }
     type B[b] = | Cov b
     bad :: A[Int] -> A[Int | String]
@@ -10164,13 +10192,13 @@ end
 
     // 2. Imported `use other.{ B }` + nested `do` block + inner `mod` shadowing `type B`.
     let c4_use_shadow_bad = r#"
-other = mod do
+other = module do
     @pub { B }
     type B[b] = | Mk-B (b -> Int)
 end
 use other.{ B }
 do
-    m = mod do
+    m = module do
         @pub { bad }
         type B[b] = | Cov b
         bad :: A[Int] -> A[Int | String]
@@ -10190,7 +10218,7 @@ end
 
     // 2b. Mutually recursive forward-ref invariant/contravariant ADTs shadowed by covariant `mod` decls.
     let c4_mutual_contra_bad = r#"
-m = mod do
+m = module do
     @pub { bad }
     type B[b] = | Cov b
     bad :: A[Int] -> A[Int | String]
@@ -10230,14 +10258,14 @@ end
 
     // --- R11-H1: Export budget and free-var re-resolution closure in `interface_bridge.rs` & `hoist.rs` ---
     // 1. Panel A H3: 13-level re-export DAG sharing a constrained free `mut` variable tuple `(s0..s4)`.
-    let mut h1_mut_src = String::from("@pub { m13 }\nm0 = mod do\n    @pub { bag }\n");
+    let mut h1_mut_src = String::from("@pub { m13 }\nm0 = module do\n    @pub { bag }\n");
     for s in 0..5 {
         h1_mut_src.push_str(&format!("    mut s{} = x -> x.f0\n", s));
     }
     h1_mut_src.push_str("    mut bag = (s0, s1, s2, s3, s4)\nend\n");
     for k in 0..13 {
         h1_mut_src.push_str(&format!(
-            "m{} = mod do\n    @pub {{ a, b }}\n    a = m{}\n    b = m{}\nend\n",
+            "m{} = module do\n    @pub {{ a, b }}\n    a = m{}\n    b = m{}\nend\n",
             k + 1,
             k,
             k
@@ -10310,12 +10338,12 @@ end
     // 3. Long exported identifier string-weight accounting in `hoist.rs::to_portable_bounded`.
     let long_name = format!("long_{}", "a".repeat(2048));
     let mut h1_str_src = format!(
-        "@pub {{ m7 }}\nm0 = mod do\n    @pub {{ {} }}\n    {} = 1\nend\n",
+        "@pub {{ m7 }}\nm0 = module do\n    @pub {{ {} }}\n    {} = 1\nend\n",
         long_name, long_name
     );
     for k in 0..7 {
         h1_str_src.push_str(&format!(
-            "m{} = mod do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
+            "m{} = module do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
             k + 1, k, k, k, k
         ));
     }
@@ -10619,7 +10647,7 @@ end
 
     // 2. 8-line `Int -> String` cast via intervening `use m.{ B }` between Pass 1b and Pass 2.
     let c1_use_cast = r#"
-m = mod do
+m = module do
     @pub { B }
     type B = String
 end
@@ -10664,7 +10692,7 @@ str-len (cast (f 1))
 
     // 4. Variance flip via intervening `use m.{ B }` (covariant `B` replaced by contravariant `m.B`).
     let c1_var_flip = r#"
-m = mod do
+m = module do
     @pub { B }
     type B[b] = | MkB (b -> Int)
 end
@@ -10714,7 +10742,7 @@ emit-two ()
 
     // 6. Positive controls: valid `use m.{ MyType }; type Wrapper = | Wrap MyType` and mutual recursion.
     let c1_use_ok = r#"
-m = mod do
+m = module do
     @pub { MyType }
     type MyType = Int
 end
@@ -10753,11 +10781,11 @@ depth-a (NextA (NextB StopA))
 
     // 7. Opaque sealing of Pass-2 re-allocated `qname2` after `use m.{ B }` inside a module.
     let c1_opaque_qname2 = r#"
-m = mod do
+m = module do
     @pub { B }
     type B = Int
 end
-vault = mod do
+vault = module do
     @pub { mk }
     type B = String
     use m.{ B }
@@ -10777,7 +10805,7 @@ end
     // --- R12-C2: Rebind ALL `@pub`, nested, private, and private-submodule contracts ---
     // 1. `@pub { Pos, SubPos }` + `use m0.{ SubPos }`.
     let c2_pub_subpos_ok = r#"
-m0 = mod do
+m0 = module do
     @pub { Pos, SubPos }
     type Pos = Int where x -> x > 0
     type SubPos = Pos where x -> x < 10
@@ -10801,7 +10829,7 @@ x
 
     // 2. `@pub { Pos, Box }` + `use outer.{ Box }`.
     let c2_pub_box_ok = r#"
-outer = mod do
+outer = module do
     @pub { Pos, Box }
     type Pos = Int where x -> x > 0
     type Box = | Box Pos
@@ -10825,7 +10853,7 @@ end
 
     // 3. `@pub { Alias-Pos }` with PRIVATE `type Pos = Int where x -> x > 0`.
     let c2_priv_alias_ok = r#"
-outer = mod do
+outer = module do
     @pub { Alias-Pos }
     type Pos = Int where x -> x > 0
     type Alias-Pos = Pos
@@ -10847,7 +10875,7 @@ y
         "R12-C2 #3: Alias-Pos over private Pos must reject -5 at runtime"
     );
     let c2_priv_direct_import = r#"
-outer = mod do
+outer = module do
     @pub { Alias-Pos }
     type Pos = Int where x -> x > 0
     type Alias-Pos = Pos
@@ -10862,13 +10890,13 @@ use outer.{ Pos }
 
     // 4. Nested `@pub { inner, mid }` (`use outer.{ mid }; use mid.{ Alias-Pos }`).
     let c2_nested_mid_ok = r#"
-outer = mod do
+outer = module do
     @pub { inner, mid }
-    inner = mod do
+    inner = module do
         @pub { Pos }
         type Pos = Int where x -> x > 0
     end
-    mid = mod do
+    mid = module do
         @pub { Alias-Pos }
         use inner.{ Pos }
         type Alias-Pos = Pos
@@ -10892,11 +10920,11 @@ y
         "R12-C2 #4: nested Alias-Pos must reject -5 at runtime"
     );
 
-    // 5. Nested `m1 = mod do @pub { m0 } m0 = mod do @pub { Pos, SubPos } ... end end; use m1.m0.{ SubPos }`.
+    // 5. Nested `m1 = module do @pub { m0 } m0 = module do @pub { Pos, SubPos } ... end end; use m1.m0.{ SubPos }`.
     let c2_nested_m1_m0_ok = r#"
-m1 = mod do
+m1 = module do
     @pub { m0 }
-    m0 = mod do
+    m0 = module do
         @pub { Pos, SubPos }
         type Pos = Int where x -> x > 0
         type SubPos = Pos where x -> x < 10
@@ -10921,9 +10949,9 @@ x
 
     // 6. Private nested `inner` inside `outer` with `@pub { Alias-Pos }` (neither `inner` nor `Pos` in `@pub`).
     let c2_priv_nested_ok = r#"
-outer = mod do
+outer = module do
     @pub { Alias-Pos }
-    inner = mod do
+    inner = module do
         @pub { Pos }
         type Pos = Int where x -> x > 0
     end
@@ -10947,9 +10975,9 @@ y
         "R12-C2 #6: private nested inner behind Alias-Pos must reject -5 at runtime"
     );
     let c2_priv_nested_import_inner = r#"
-outer = mod do
+outer = module do
     @pub { Alias-Pos }
-    inner = mod do
+    inner = module do
         @pub { Pos }
         type Pos = Int where x -> x > 0
     end
@@ -11076,14 +11104,14 @@ use outer.{ inner }
     // --- R12-H1: Meter ALL embedded string lengths in `interface_bridge.rs` & `resolve_ty_export` ---
     // Panel A: 6-level 4-way re-export DAG with 4 x 256 KiB string-literal type aliases.
     let big_str = "a".repeat(256 * 1024);
-    let mut h1_src = String::from("@pub { m6 }\nm0 = mod do\n    @pub { T0, T1, T2, T3 }\n");
+    let mut h1_src = String::from("@pub { m6 }\nm0 = module do\n    @pub { T0, T1, T2, T3 }\n");
     for i in 0..4 {
         h1_src.push_str(&format!("    type T{} = \"{}\"\n", i, big_str));
     }
     h1_src.push_str("end\n");
     for k in 0..6 {
         h1_src.push_str(&format!(
-            "m{} = mod do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
+            "m{} = module do\n    @pub {{ a, b, c, d }}\n    a = m{}\n    b = m{}\n    c = m{}\n    d = m{}\nend\n",
             k + 1, k, k, k, k
         ));
     }
@@ -11154,7 +11182,7 @@ use outer.{ inner }
 
     // --- R12-L1: Guard `ctor_to_adt` export with `if !adt.sealed` in inline non-`@pub` `mod` ---
     let l1_inline_opaque_ctor = r#"
-m = mod do
+m = module do
     opaque type Secret = | Secret Int
     mk = x -> Secret x
 end
@@ -11671,7 +11699,7 @@ end
     // 1. Panel A empirical timeout reproducer #1: 8-level 4-way contract `use` DAG (`m0..m8`).
     let mut r13_c3_contract_dag = String::from(
         r#"
-m0 = mod do
+m0 = module do
     @pub { T }
     type Pos = Int where x -> x > 0
     type T = Pos
@@ -11681,7 +11709,7 @@ end
     for i in 1..=8 {
         let p = i - 1;
         r13_c3_contract_dag.push_str(&format!(
-            "m{i} = mod do\n\
+            "m{i} = module do\n\
              \x20   @pub {{ T }}\n\
              \x20   use m{p}.{{ T as T1 }}\n\
              \x20   use m{p}.{{ T as T2 }}\n\
@@ -11723,7 +11751,7 @@ end
 trait Tag[a] do
     tag :: a -> Int
 end
-m0 = mod do
+m0 = module do
     @pub { x1 }
     impl Tag for Int do
         tag = n -> n + 1
@@ -11735,7 +11763,7 @@ end
     for i in 1..=7 {
         let p = i - 1;
         r13_c3_impl_dag.push_str(&format!(
-            "m{i} = mod do\n\
+            "m{i} = module do\n\
              \x20   @pub use m{p}.{{ x1 as x1 }}\n\
              \x20   @pub use m{p}.{{ x1 as x2 }}\n\
              \x20   @pub use m{p}.{{ x1 as x3 }}\n\
@@ -11839,12 +11867,12 @@ end
     // 1. Panel A `compile.rs:213` reproducer #1: `use outer.{ sub }`.
     check_c4_contract_pair(
         r#"
-top = mod do
+top = module do
     @pub { sub }
-    outer = mod do
+    outer = module do
         @pub { sub }
         type Pos = Int where x -> x > 0
-        sub = mod do
+        sub = module do
             @pub { Alias-Pos }
             type Alias-Pos = Pos
         end
@@ -11858,12 +11886,12 @@ end
     // 2. Panel A `compile.rs:213` reproducer #2: `sub = outer.sub`.
     check_c4_contract_pair(
         r#"
-top = mod do
+top = module do
     @pub { sub }
-    outer = mod do
+    outer = module do
         @pub { sub }
         type Pos = Int where x -> x > 0
-        sub = mod do
+        sub = module do
             @pub { Alias-Pos }
             type Alias-Pos = Pos
         end
@@ -11877,11 +11905,11 @@ end
     // 3. Forward declaration order: `type Pos` declared AFTER `sub` inside `outer`.
     check_c4_contract_pair(
         r#"
-top = mod do
+top = module do
     @pub { sub }
-    outer = mod do
+    outer = module do
         @pub { sub }
-        sub = mod do
+        sub = module do
             @pub { Alias-Pos }
             type Alias-Pos = Pos
         end
@@ -11895,13 +11923,13 @@ end
 
     // 4. Multi-hop re-export: `top2` -> `top` -> `outer` -> `sub` (only `top2` live at root).
     let r13_c4_multihop_ok = r#"
-top2 = mod do
+top2 = module do
     @pub { sub }
-    top = mod do
+    top = module do
         @pub { sub }
-        outer = mod do
+        outer = module do
             @pub { sub }
-            sub = mod do
+            sub = module do
                 @pub { Alias-Pos }
                 type Alias-Pos = Pos
             end
@@ -11930,11 +11958,11 @@ x
 
     // 5. Forward-declared regex contract declared AFTER `sub` inside `outer`.
     let r13_c4_regex_ok = r#"
-top = mod do
+top = module do
     @pub { sub }
-    outer = mod do
+    outer = module do
         @pub { sub }
-        sub = mod do
+        sub = module do
             @pub { Alias-Digits }
             type Alias-Digits = Digits
         end
@@ -12070,7 +12098,7 @@ s
     ));
     for i in 0..64 {
         m2_src.push_str(&format!(
-            "m{i} = mod do\n  @pub {{ Alias-Big }}\n  type Alias-Big = Private-Big\nend\n"
+            "m{i} = module do\n  @pub {{ Alias-Big }}\n  type Alias-Big = Private-Big\nend\n"
         ));
     }
     let m2_root = Module::from_parts(
@@ -12096,7 +12124,7 @@ s
 run = (x :: Int) -> do
     val :: String | Int
     val = do
-        m = mod do
+        m = module do
             @pub { Pos }
             type Pos = Int where n -> n > 0
         end
@@ -12409,7 +12437,7 @@ fn wave9b_r14_c1_c2_c3_h1_h2_m1_m2_l1_l2_regressions() {
 
     // 2. Panel A cubic CPU reproducer: M=200 mut vars, F=500 fields, B=200 local effect blocks.
     let mut c1_cpu_src = String::with_capacity(200_000);
-    c1_cpu_src.push_str("r = mod do\n  @pub { ");
+    c1_cpu_src.push_str("r = module do\n  @pub { ");
     for i in 0..500 {
         if i > 0 {
             c1_cpu_src.push_str(", ");
@@ -12616,7 +12644,7 @@ v1 + v2
     // --- R14-C3: Deduplicate boundary contracts by qualified_name, not bare name ---
     // 1. Panel B counterexample #1: `m1.Pos` -> `type Pos = M1Pos where x -> x < 10`.
     let c3_pos_ok = r#"
-m1 = mod do
+m1 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
@@ -12629,7 +12657,7 @@ x
     assert_eq!(run_checked(c3_pos_ok, "R14-C3 Pos valid"), Data::Integer(5));
 
     let c3_pos_fail_upper = r#"
-m1 = mod do
+m1 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
@@ -12642,7 +12670,7 @@ x
     expect_contract_failed(c3_pos_fail_upper, "R14-C3 Pos x=100 upper bound");
 
     let c3_pos_fail_lower = r#"
-m1 = mod do
+m1 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
@@ -12656,7 +12684,7 @@ x
 
     // 2. Panel B counterexample #2: `m1.R` -> `type R = M1R where r -> r.x < 10`.
     let c3_rec_ok = r#"
-m1 = mod do
+m1 = module do
     @pub { R }
     record R = { x :: Int } where r -> r.x > 0
 end
@@ -12669,7 +12697,7 @@ v.x
     assert_eq!(run_checked(c3_rec_ok, "R14-C3 Record R valid"), Data::Integer(5));
 
     let c3_rec_fail_upper = r#"
-m1 = mod do
+m1 = module do
     @pub { R }
     record R = { x :: Int } where r -> r.x > 0
 end
@@ -12682,7 +12710,7 @@ v.x
     expect_contract_failed(c3_rec_fail_upper, "R14-C3 Record R x=100 upper bound");
 
     let c3_rec_fail_lower = r#"
-m1 = mod do
+m1 = module do
     @pub { R }
     record R = { x :: Int } where r -> r.x > 0
 end
@@ -12696,11 +12724,11 @@ v.x
 
     // 3. Cross-module `m2` refining `m1.Pos` into `m2.Pos`.
     let c3_cross_ok = r#"
-m1 = mod do
+m1 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
-m2 = mod do
+m2 = module do
     @pub { Pos }
     use m1.{ Pos as M1Pos }
     type Pos = M1Pos where x -> x < 10
@@ -12713,11 +12741,11 @@ x
     assert_eq!(run_checked(c3_cross_ok, "R14-C3 cross-module m2.Pos valid"), Data::Integer(5));
 
     let c3_cross_fail_upper = r#"
-m1 = mod do
+m1 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
-m2 = mod do
+m2 = module do
     @pub { Pos }
     use m1.{ Pos as M1Pos }
     type Pos = M1Pos where x -> x < 10
@@ -12730,11 +12758,11 @@ x
     expect_contract_failed(c3_cross_fail_upper, "R14-C3 cross-module m2.Pos x=100");
 
     let c3_cross_fail_lower = r#"
-m1 = mod do
+m1 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
-m2 = mod do
+m2 = module do
     @pub { Pos }
     use m1.{ Pos as M1Pos }
     type Pos = M1Pos where x -> x < 10
@@ -12759,7 +12787,7 @@ end
     expect_contract_failed(c3_shadow_fail, "R14-C3 shadowed local Pos x=100");
 
     // --- R14-H1: Arm-scoped contract/impl/use declarations must not leak into ModulePubContext ---
-    // 1. Top-level conditional contract + subsequent `sub = mod do ... end`.
+    // 1. Top-level conditional contract + subsequent `sub = module do ... end`.
     let h1_top_cond = r#"
 _ = if false do
     type Pos = Int where x -> x > 0
@@ -12767,7 +12795,7 @@ _ = if false do
 else
     0
 end
-sub = mod do
+sub = module do
     @pub { y }
     y = 1
 end
@@ -12780,7 +12808,7 @@ sub.y
 
     // 2. Module-level conditional contract.
     let h1_mod_cond = r#"
-m = mod do
+m = module do
     @pub { y }
     _ = if false do
         type Pos = Int where x -> x > 0
@@ -12802,7 +12830,7 @@ m.y
 trait Tag[a] do
     tag :: a -> Int
 end
-m = mod do
+m = module do
     @pub { y }
     _ = if false do
         impl Tag for Int do
@@ -12823,7 +12851,7 @@ m.y
 
     // 4. Conditional `use m0.{ Pos }` + subsequent `sub`.
     let h1_cond_use = r#"
-m0 = mod do
+m0 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
@@ -12835,7 +12863,7 @@ _ = if false do
 else
     0
 end
-sub = mod do
+sub = module do
     @pub { y }
     y = 4
 end
@@ -12855,7 +12883,7 @@ _ = match 0 do
     end
     | _ -> 0
 end
-sub = mod do
+sub = module do
     @pub { y }
     y = 5
 end
@@ -12870,7 +12898,7 @@ sub.y
     let h1_both_branches = r#"
 pick = flag -> if flag do
     type Pos = Int where x -> x > 0
-    mod do
+    module do
         @pub { v }
         p :: Pos
         p = 10
@@ -12878,7 +12906,7 @@ pick = flag -> if flag do
     end
 else
     type Neg = Int where x -> x < 0
-    mod do
+    module do
         @pub { v }
         n :: Neg
         n = -20
@@ -12894,7 +12922,7 @@ end
 
     // 7. Wildcard `use m0.{..}` inside an `if` arm + subsequent `sub`, and `@pub` inside arm rejected.
     let h1_cond_wildcard_use = r#"
-m0 = mod do
+m0 = module do
     @pub { Pos }
     type Pos = Int where x -> x > 0
 end
@@ -12906,7 +12934,7 @@ _ = if false do
 else
     0
 end
-sub = mod do
+sub = module do
     @pub { y }
     y = 6
 end
@@ -12919,7 +12947,7 @@ sub.y
 
     let h1_arm_pub_err = compile_standalone(
         r#"
-m = mod do
+m = module do
     _ = if true do
         @pub { x }
         x = 1
@@ -12938,10 +12966,10 @@ m
     );
 
     // --- R14-H2: Remove check_sym from upcoming_contracts before walking its own where predicate ---
-    // 1. Type contract with inline `mod do ... end` inside `where`.
+    // 1. Type contract with inline `module do ... end` inside `where`.
     let h2_type_ok = r#"
 type Pos = Int where do
-    sub = mod do
+    sub = module do
         @pub { y }
         y = 1
     end
@@ -12955,7 +12983,7 @@ x
 
     let h2_type_fail = r#"
 type Pos = Int where do
-    sub = mod do
+    sub = module do
         @pub { y }
         y = 1
     end
@@ -12967,10 +12995,10 @@ x
 "#;
     expect_contract_failed(h2_type_fail, "R14-H2 type where inline mod x=-5");
 
-    // 2. Record contract with inline `mod do ... end` inside `where`.
+    // 2. Record contract with inline `module do ... end` inside `where`.
     let h2_rec_ok = r#"
 record Pos = { x :: Int } where do
-    sub = mod do
+    sub = module do
         @pub { y }
         y = 1
     end
@@ -12982,7 +13010,7 @@ end
 
     let h2_rec_fail = r#"
 record Pos = { x :: Int } where do
-    sub = mod do
+    sub = module do
         @pub { y }
         y = 1
     end
@@ -12995,7 +13023,7 @@ end
     // 3. Inline mod inside `where` followed by a later top-level contract.
     let h2_with_later = r#"
 type Pos = Int where do
-    sub = mod do
+    sub = module do
         @pub { y }
         y = 1
     end
@@ -13043,7 +13071,7 @@ a + b
 
     // 2. 3,000-field `@pub` `mod` record + 1,000 `mut m_i = r`.
     let mut m1_rec_src = String::with_capacity(200_000);
-    m1_rec_src.push_str("r = mod do\n  @pub { ");
+    m1_rec_src.push_str("r = module do\n  @pub { ");
     for i in 0..3000 {
         if i > 0 {
             m1_rec_src.push_str(", ");
@@ -13235,7 +13263,7 @@ end
     // 3. Sealed `opaque record Box a = { v :: a } where _ -> true`.
     expect_escape_err(
         r#"
-m = mod do
+m = module do
     @pub { Box, mk }
     opaque record Box[a] = { v :: a } where _ -> true
     mk :: a -> Box[a] can Condition
@@ -13253,7 +13281,7 @@ end
     // 4. Sealed `opaque type SealedBox a = | SealedBox a`.
     expect_escape_err(
         r#"
-m = mod do
+m = module do
     @pub { SealedBox, mk }
     opaque type SealedBox[a] = | SealedBox a
     mk :: a -> SealedBox[a]
@@ -13271,7 +13299,7 @@ end
     // 5. Sealed `opaque record SealedRec a = { h :: a }`.
     expect_escape_err(
         r#"
-m = mod do
+m = module do
     @pub { SealedRec, mk }
     opaque record SealedRec[a] = { h :: a }
     mk :: a -> SealedRec[a]
@@ -13289,7 +13317,7 @@ end
     // 6. Defining-module opaque ADT escaping via `@pub` function before sealing.
     expect_escape_err(
         r#"
-m = mod do
+m = module do
     @pub { Box, leak }
     opaque type Box[a] = | Box a
     mk :: a -> Box[a]
@@ -13778,7 +13806,7 @@ foo [1, 2] + get_x (Pt { x = 10, y = "hi" }) + b.val + run (() -> 23)
     {
         let mut src = String::with_capacity(32_000);
         src.push_str(
-            "big = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)\ng :: (Int -> Int) & (String -> String)\ng = x -> if is-int x do\n  f = p -> do\n",
+            "big = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)\ng :: Int -> Int\ng :: String -> String\ng = x -> if is-int x do\n  f = p -> do\n",
         );
         for _ in 0..40 {
             src.push_str("    _ = big ~~ p\n");
@@ -14002,7 +14030,7 @@ foo [1, 2] + get_x (Pt { x = 10, y = "hi" }) + b.val + run (() -> 23)
     // --- R15-M1: Boundary contracts enforced through unsealed opaque ADT / record wrappers ---
     let m1_pure_err = compile_standalone(
         r#"
-m = mod do
+m = module do
     @pub { SecretPos, mk }
     type Pos = Int where x -> x > 0
     opaque type SecretPos = | SecretPos Pos
@@ -14018,7 +14046,7 @@ m.mk 5
         "R15-M1 expected Condition effect requirement, got: {m1_pure_err}"
     );
     let m1_ok = r#"
-m = mod do
+m = module do
     @pub { SecretPos, mk, read }
     type Pos = Int where x -> x > 0
     opaque type SecretPos = | SecretPos Pos
@@ -14031,7 +14059,7 @@ m.read (m.mk 5)
 "#;
     assert_eq!(run_checked(m1_ok, "R15-M1 unsealed opaque ADT contract valid"), Data::Integer(5));
     let m1_bad = r#"
-m = mod do
+m = module do
     @pub { SecretPos, mk }
     type Pos = Int where x -> x > 0
     opaque type SecretPos = | SecretPos Pos
@@ -14042,7 +14070,7 @@ m.mk (-5)
 "#;
     expect_contract_failed(m1_bad, "R15-M1 unsealed opaque ADT contract violation");
     let m1_rec_ok = r#"
-m = mod do
+m = module do
     @pub { SecretPos, mk, read }
     opaque record SecretPos = { v :: Int } where r -> r.v > 0
     mk :: Int -> SecretPos can Condition
@@ -14057,7 +14085,7 @@ m.read (m.mk 5)
         Data::Integer(5)
     );
     let m1_rec_bad = r#"
-m = mod do
+m = module do
     @pub { SecretPos, mk }
     opaque record SecretPos = { v :: Int } where r -> r.v > 0
     mk :: Int -> SecretPos can Condition
@@ -14207,7 +14235,7 @@ end
     // 4. Closure-captured `mut` exported from `mod` retains monitoring across scope exit.
     expect_escape_err(
         r#"
-cell = mod do
+cell = module do
     @pub { set-fn, get-fn }
     mut y = None
     set-fn = f -> y := Some f
@@ -14230,7 +14258,7 @@ end
     // 1. Panel B C2 live counterexample: `type Bad a = | Leaf a | Rec (Bad (OpaqueWrap a))`.
     expect_escape_err(
         r#"
-m = mod do
+m = module do
     @pub { OpaqueWrap, wrap }
     opaque type OpaqueWrap[a] = | OpaqueWrap a
     wrap :: a -> OpaqueWrap[a]
@@ -14405,7 +14433,7 @@ end
     // 3. Panel B C3 #2: Module with private `effect Secret`, exported `Trap` + `mk`, and distinct outer `effect Secret`.
     expect_escape_err(
         r#"
-m = mod do
+m = module do
     @pub { Trap, mk }
     effect Secret
     record Trap = { run :: () -> Int can Secret }
@@ -14422,7 +14450,7 @@ end
     // 4. Even when `m` DOES export `Secret`, an outer distinct `effect Secret` must NOT discharge `m`'s `Secret` inside a pure function.
     let c3_distinct_err = expect_reject(
         r#"
-m = mod do
+m = module do
     @pub { Trap, mk, Secret }
     effect Secret
     record Trap = { run :: () -> Int can Secret }
@@ -14444,7 +14472,7 @@ run-pure ()
 
     // 5. Positive control: `@pub { Trap, mk, Secret }` + `use m.{ Secret }` matches exact generative ID and evaluates to 42.
     let c3_pos = r#"
-m = mod do
+m = module do
     @pub { Trap, mk, Secret }
     effect Secret
     record Trap = { run :: () -> Int can Secret }
@@ -14933,7 +14961,7 @@ a + b + c
         let big = "y".repeat(65_536);
         let mut src = String::with_capacity(160_000);
         src.push_str(&format!(
-            "s :: \"{big}\"\ns = \"{big}\"\nbig = (s, s, s, s, s, s, s, s, s, s)\ng :: (Int -> Int) & (String -> String)\ng = x -> if is-int x do\n  f = p -> do\n"
+            "s :: \"{big}\"\ns = \"{big}\"\nbig = (s, s, s, s, s, s, s, s, s, s)\ng :: Int -> Int\ng :: String -> String\ng = x -> if is-int x do\n  f = p -> do\n"
         ));
         for _ in 0..15 {
             src.push_str("    _ = big ~~ p\n");
@@ -14993,7 +15021,7 @@ make
 
     // 2. Panel B C1 #2: nested `do effect Secret; () end` inside `mod` exporting `f = () -> Secret ()`.
     let c1_nested_mod = r#"
-m = mod do
+m = module do
     @pub { f }
     do
         effect Secret
@@ -15099,10 +15127,10 @@ end
 trait Boom[a] can e = do
     boom :: a -> Int can e
 end
-outer = mod do
+outer = module do
     @pub { sub }
     effect Secret
-    sub = mod do
+    sub = module do
         @pub { x }
         x = 1
         impl Boom for Int can Secret = do
@@ -15126,12 +15154,12 @@ boom x
 trait Boom[a] can e = do
     boom :: a -> Int can e
 end
-outer = mod do
+outer = module do
     @pub { mid }
     effect Secret
-    mid = mod do
+    mid = module do
         @pub { sub }
-        sub = mod do
+        sub = module do
             @pub { x }
             x = 1
             impl Boom for Int can Secret = do
@@ -15157,10 +15185,10 @@ boom x
 trait Boom[a] can e = do
     boom :: a -> Int can e
 end
-outer = mod do
+outer = module do
     @pub { sub, Secret }
     effect Secret
-    sub = mod do
+    sub = module do
         @pub { x }
         x = 1
         impl Boom for Int can Secret = do
@@ -15830,7 +15858,7 @@ end
 trait Run[a] do
     run :: a -> Int
 end
-m = mod do
+m = module do
     @pub { dummy }
     effect Secret
     dummy = 1
@@ -15851,7 +15879,7 @@ end
 trait B[a] do
     fb :: a -> Int
 end
-m = mod do
+m = module do
     @pub { dummy }
     effect Secret
     dummy = 1
@@ -15866,7 +15894,7 @@ end
     expect_escape(
         "R18-C2 exported type alias capturing private effect",
         r#"
-m = mod do
+m = module do
     @pub { Leak }
     effect Secret
     type Leak = () -> () can Secret
@@ -15878,7 +15906,7 @@ end
     expect_escape(
         "R18-C2 exported trait capturing private effect",
         r#"
-m = mod do
+m = module do
     @pub { Leak-Tr }
     effect Secret
     trait Leak-Tr[a] do
@@ -15892,7 +15920,7 @@ end
     expect_escape(
         "R18-C2 exported effect alias capturing private effect",
         r#"
-m = mod do
+m = module do
     @pub { Pub-Alias }
     effect Secret
     effect Pub-Alias = (Secret)
@@ -15904,10 +15932,10 @@ end
     expect_escape(
         "R18-C2 nested module exported type alias capturing outer private effect",
         r#"
-outer = mod do
+outer = module do
     @pub { sub }
     effect Secret
-    sub = mod do
+    sub = module do
         @pub { Leak }
         type Leak = () -> () can Secret
     end
@@ -15921,10 +15949,10 @@ end
 trait Run[a] do
     run :: a -> Int
 end
-outer = mod do
+outer = module do
     @pub { sub }
     effect Secret
-    sub = mod do
+    sub = module do
         @pub { dummy }
         dummy = 1
         impl Run for (() -> () can Secret) do
@@ -15940,7 +15968,7 @@ end
 trait Run[a] do
     run :: a -> Int
 end
-m = mod do
+m = module do
     @pub { Secret, Leak, Pub-Alias }
     effect Secret
     type Leak = () -> Int can Secret
@@ -16034,7 +16062,7 @@ end
 trait Inner[a] do
     i :: a -> Int
 end
-m = mod do
+m = module do
     @pub { dummy }
     dummy = 1
     impl Outer for Int do
@@ -16421,7 +16449,7 @@ end
 
         // 3. `@pub` 1,500x effect-alias re-export bomb.
         let pub_eff_bomb = format!(
-            "{top_effs}m = mod do\n  effect All = ({all_list})\n  @pub {{ {} }}\nend\n0\n",
+            "{top_effs}m = module do\n  effect All = ({all_list})\n  @pub {{ {} }}\nend\n0\n",
             (0..1_500)
                 .map(|i| format!("All as A{i}"))
                 .collect::<Vec<_>>()
@@ -16440,7 +16468,7 @@ end
             .collect::<Vec<_>>()
             .join(" ");
         let pub_adt_bomb = format!(
-            "m = mod do\n  type Big = {ctors2k}\n  @pub {{ {} }}\nend\n0\n",
+            "m = module do\n  type Big = {ctors2k}\n  @pub {{ {} }}\nend\n0\n",
             (0..500)
                 .map(|i| format!("Big as B{i}"))
                 .collect::<Vec<_>>()
@@ -16454,7 +16482,7 @@ end
         );
 
         let use_adt_bomb = format!(
-            "m = mod do\n  type Big = {ctors2k}\n  @pub {{ Big }}\nend\nuse m.{{ {} }}\n0\n",
+            "m = module do\n  type Big = {ctors2k}\n  @pub {{ Big }}\nend\nuse m.{{ {} }}\n0\n",
             (0..500)
                 .map(|i| format!("Big as B{i}"))
                 .collect::<Vec<_>>()
@@ -16515,8 +16543,8 @@ end
     // --- R18-A-M1: Linearithmic `Ty::union`/`Ty::intersection` + pre-charge + `BTreeSet` in `parse_type_constraints` ---
     {
         let big_union = format!(
-            "x :: ([|] {})\nx = 0\nx\n",
-            (0..24_000).map(|i| i.to_string()).collect::<Vec<_>>().join(" ")
+            "x :: ({})\nx = 0\nx\n",
+            (0..24_000).map(|i| i.to_string()).collect::<Vec<_>>().join(" | ")
         );
         let t0 = Instant::now();
         let err = compile_standalone(&big_union)
@@ -16577,7 +16605,7 @@ fn wave9b_r19_regressions() {
     expect_local_escape(
         "R19-B-C1 sealed opaque make-box",
         r#"
-m = mod do
+m = module do
     @pub { make-box }
     opaque type Hidden[a] = | Box a
     make-box = -> do
@@ -16604,7 +16632,7 @@ end
     expect_local_escape(
         "R19-B-C1 sealed opaque set-and-return",
         r#"
-m = mod do
+m = module do
     @pub { make-box }
     opaque type Hidden[a] = | Box a
     make-box = -> do
@@ -16816,9 +16844,9 @@ end
     expect_local_escape(
         "R19 bonus private nested module escape",
         r#"
-m = mod do
+m = module do
     @pub { boom }
-    hidden = mod do
+    hidden = module do
         @pub { Secret }
         effect Secret
     end
@@ -16830,9 +16858,9 @@ end
     assert_eq!(
         eval_standalone(
             r#"
-m = mod do
+m = module do
     @pub { boom, hidden }
-    hidden = mod do
+    hidden = module do
         @pub { Secret }
         effect Secret
     end
@@ -16937,9 +16965,9 @@ end)
                     ("map_d100".into(), gen_nested("{ :a ", " }", "1", 100)),
                     ("map_d200".into(), gen_nested("{ :a ", " }", "1", 200)),
                     ("set_d100".into(), gen_nested("#{ ", " }", "1", 100)),
-                    ("mod_d35".into(), gen_nested("mod do ", " end", "x = 1", 35)),
-                    ("mod_d100".into(), gen_nested("mod do ", " end", "x = 1", 100)),
-                    ("mod_d128".into(), gen_nested("mod do ", " end", "x = 1", 128)),
+                    ("mod_d35".into(), gen_nested("module do ", " end", "x = 1", 35)),
+                    ("mod_d100".into(), gen_nested("module do ", " end", "x = 1", 100)),
+                    ("mod_d128".into(), gen_nested("module do ", " end", "x = 1", 128)),
                     (
                         "handle_d35".into(),
                         gen_nested("handle do ", " end with do | raise _ -> 0 end", "0", 35),
@@ -17060,7 +17088,7 @@ end)
 
         // 1. O(1) dedup for repeated imports of same trait method/impl origin.
         let mut dedup_src = format!(
-            "m = mod do\n    @pub {{ Big, m0, v }}\n    trait Big[a] do\n{methods400}\n    end\n    impl Big for Int do\n{impl400}\n    end\n    v = 1\nend\n"
+            "m = module do\n    @pub {{ Big, m0, v }}\n    trait Big[a] do\n{methods400}\n    end\n    impl Big for Int do\n{impl400}\n    end\n    v = 1\nend\n"
         );
         for k in 0..200 {
             dedup_src.push_str(&format!("use m.{{ m0 as f{k} }}\n"));
@@ -17076,7 +17104,7 @@ end)
 
         // 2. Distinct local aliases for a huge TraitDef must hit `resolve_type_budget`.
         let mut alias_bomb = format!(
-            "m = mod do\n    @pub {{ Big, v }}\n    trait Big[a] do\n{methods400}\n    end\n    v = 1\nend\n"
+            "m = module do\n    @pub {{ Big, v }}\n    trait Big[a] do\n{methods400}\n    end\n    v = 1\nend\n"
         );
         for k in 0..300 {
             alias_bomb.push_str(&format!("use m.{{ Big as Big{k} }}\n"));
@@ -17095,7 +17123,7 @@ end)
             .collect::<Vec<_>>()
             .join(", ");
         let mut rebind_src = format!(
-            "m = mod do\n    @pub {{ Huge, x }}\n    record Huge = {{ {fields500} }} where _ -> true\n    x = 1\nend\n"
+            "m = module do\n    @pub {{ Huge, x }}\n    record Huge = {{ {fields500} }} where _ -> true\n    x = 1\nend\n"
         );
         for k in 0..300 {
             rebind_src.push_str(&format!("a{k} = m\n"));
@@ -17236,7 +17264,8 @@ end
     expect_local_escape(
         "R20-B-C1 Castagna intersection row-var",
         r#"
-f :: ((() -> Int can e) -> Int can Condition) & (Int -> Int)
+f :: (() -> Int can e) -> Int can Condition
+f :: Int -> Int
 f = x -> if is-int x do
     x
 else
@@ -17417,7 +17446,7 @@ end
         );
 
         s_pre
-            .eval_str("m = mod do\n    @pub { boom }\n    boom = x -> raise x\nend")
+            .eval_str("m = module do\n    @pub { boom }\n    boom = x -> raise x\nend")
             .expect("define module m in prelude session");
         let err_mod = s_pre
             .eval_str(
@@ -17477,7 +17506,7 @@ end
     expect_local_escape(
         "R20-B-C2 module-private ADT",
         r#"
-m = mod do
+m = module do
     @pub { pair }
     type HiddenWrap[a, b] = | HiddenWrap (a, b)
     effect Secret
@@ -17490,7 +17519,7 @@ end
     expect_local_escape(
         "R20-B-C2 module-private struct-variant ADT",
         r#"
-m = mod do
+m = module do
     @pub { pair }
     type HiddenWrap[a, b] = | HiddenWrap { h :: a, f :: b }
     effect Secret
@@ -17517,7 +17546,7 @@ leak ()
         "R20-B-C2 lambda-local module ADT",
         r#"
 leak = () -> do
-    inner = mod do
+    inner = module do
         @pub { Wrap }
         type Wrap[a, b] = | Wrap (a, b)
     end
@@ -17533,7 +17562,7 @@ leak ()
     expect_local_escape(
         "R20-B-C2 cross-module private ADT via ctor fn",
         r#"
-m = mod do
+m = module do
     @pub { make-wrap }
     type SecretBox[a, b] = | SecretBox (a, b)
     make-wrap = (h, f) -> SecretBox (h, f)
@@ -17550,7 +17579,7 @@ leak ()
     assert_eq!(
         eval_standalone(
             r#"
-m = mod do
+m = module do
     @pub { PublicWrap, pair }
     type PublicWrap[a, b] = | PublicWrap (a, b)
     effect Secret
@@ -17571,7 +17600,7 @@ end
     assert_eq!(
         eval_standalone(
             r#"
-m = mod do
+m = module do
     @pub { pair }
     record PrivateRec[a, b] = { h :: a, f :: b }
     effect Secret
@@ -18227,7 +18256,7 @@ fn wave9b_r21_regressions() {
                     (
                         "castagna_inter_if",
                         format!(
-                            "f :: (Int -> Int) & (String -> String)\nf = x -> {}\nf 1\n",
+                            "f :: Int -> Int\nf :: String -> String\nf = x -> {}\nf 1\n",
                             wrap_n(d, "1", &|inner| format!(
                                 "if is-int x do {inner} else x end"
                             ))
@@ -18245,7 +18274,7 @@ fn wave9b_r21_regressions() {
                     (
                         "castagna_inter_guard_match",
                         format!(
-                            "f :: (Int -> Int) & (String -> String)\nf = x -> {}\nf 1\n",
+                            "f :: Int -> Int\nf :: String -> String\nf = x -> {}\nf 1\n",
                             wrap_n(d, "1", &|inner| format!(
                                 "match x do | y if is-int y -> {inner} | y if is-string y -> y end"
                             ))
@@ -18280,7 +18309,7 @@ fn wave9b_r21_regressions() {
         let err = eval_standalone(
             r#"
 leak = () -> do
-    inner = mod do
+    inner = module do
         @pub { Wrap }
         type Wrap[a] = | Wrap a
     end
@@ -18303,7 +18332,7 @@ leak ()
         // Opaque outer ADT shadowed by an inner non-opaque type must also stay blocked.
         let err_opaque = eval_standalone(
             r#"
-m = mod do
+m = module do
     @pub { Box, mk }
     opaque type Box[a] = | Box a
     mk = x -> Box x
@@ -18330,7 +18359,7 @@ leak ()
         assert_eq!(
             eval_standalone(
                 r#"
-outer = mod do
+outer = module do
     @pub { OuterWrap, mk }
     type OuterWrap[a] = | OuterWrap a
     mk = x -> OuterWrap x
@@ -18560,7 +18589,8 @@ end
             (
                 "Castagna intersection (not Int) -> ()",
                 r#"
-sink :: (Int -> ()) & (not Int -> () can Condition)
+sink :: Int -> ()
+sink :: not Int -> () can Condition
 sink = x -> if is-int x do () else raise x end
 handle (do
     effect Secret
@@ -18598,7 +18628,7 @@ leak ()
             (
                 "module export val :: not Int",
                 r#"
-m = mod do
+m = module do
     @pub { val }
     effect Secret
     val :: not Int
@@ -18671,7 +18701,8 @@ leak ()
                 r#"
 leak = () -> do
     effect Secret
-    f :: (Option[Int] -> ()) & (Int -> () can Secret)
+    f :: Option[Int] -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     g :: Int | not Int
     g = f
@@ -18687,7 +18718,8 @@ leak ()
 record R = { a :: Int }
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     g :: R | not R
     g = f
@@ -18702,7 +18734,8 @@ leak ()
                 r#"
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     g :: (String -> ()) | Int
     g = f
@@ -18717,7 +18750,8 @@ leak ()
                 r#"
 handle (do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     g :: String -> ()
     g = f
@@ -18733,7 +18767,8 @@ end
                 r#"
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     g :: String -> ()
     g = f
@@ -18750,7 +18785,8 @@ drop-arm :: ((String -> ()) & (Int -> () can e)) -> (String -> ())
 drop-arm = f -> f
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     drop-arm f
 end
@@ -18763,9 +18799,11 @@ leak ()
                 r#"
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
-    g :: (String -> ()) & (String -> ())
+    g :: String -> ()
+    g :: String -> ()
     g = f
     g
 end
@@ -18778,7 +18816,8 @@ leak ()
                 r#"
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     b :: Bool = true
     p = (f, b)
@@ -18795,7 +18834,8 @@ leak ()
                 r#"
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     b1 :: Bool = true
     b2 :: Bool = false
@@ -18814,7 +18854,8 @@ leak ()
 record R = { a :: Int }
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     b :: Bool = true
     p = (f, b)
@@ -18829,7 +18870,8 @@ leak ()
             (
                 "R23-B-C1 Bonus A: apply_intersection_arrows Case 1 concrete fn into not Int",
                 r#"
-sink :: (Int -> ()) & ((not Int) -> (not Int))
+sink :: Int -> ()
+sink :: (not Int) -> (not Int)
 sink = x -> if is-int x do () else x end
 leak = () -> do
     effect Secret
@@ -18844,11 +18886,13 @@ leak ()
             (
                 "R23-B-C1 Bonus B: apply_intersection_arrows Case 1 intersection conjunct drop",
                 r#"
-sink :: (Int -> ()) & ((String -> ()) -> (String -> ()))
+sink :: Int -> ()
+sink :: (String -> ()) -> (String -> ())
 sink = x -> if is-int x do () else x end
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     sink f
 end
@@ -18859,11 +18903,13 @@ leak ()
             (
                 "R23-B-C1 Bonus C: apply_intersection_arrows Case 2 tuple-wrapped intersection across bool arms",
                 r#"
-sink :: ((String -> (), true) -> (String -> (), true)) & ((String -> (), false) -> (String -> (), false))
+sink :: (String -> (), true) -> (String -> (), true)
+sink :: (String -> (), false) -> (String -> (), false)
 sink = p -> p
 leak = () -> do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     b :: Bool = true
     sink (f, b)
@@ -18902,7 +18948,8 @@ b :: not Int = (-> 42)
                 r#"
 do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
     f "hi"
     42
@@ -18917,9 +18964,11 @@ end
                 r#"
 do
     effect Secret
-    f :: (String -> ()) & (Int -> () can Secret)
+    f :: String -> ()
+    f :: Int -> () can Secret
     f = x -> if is-int x do Secret () else () end
-    g :: (String -> ()) & (Int -> () can Secret)
+    g :: String -> ()
+    g :: Int -> () can Secret
     g = f
     g "hi"
     handle (do
@@ -18937,7 +18986,8 @@ end
         assert_eq!(
             eval_standalone(
                 r#"
-f :: (String -> ()) & (Int -> ())
+f :: String -> ()
+f :: Int -> ()
 f = x -> if is-int x do () else () end
 b :: Bool = true
 p = (f, b)
@@ -19136,7 +19186,7 @@ end
                 "#1a exiting lambda mod retired to dead_mod_syms",
                 r#"
 mk-wrap = (() -> do
-    inner = mod do
+    inner = module do
         @pub { Wrap, mk }
         type Wrap[a] = | Wrap a
         mk = x -> Wrap x
@@ -19154,9 +19204,9 @@ leak ()
             (
                 "#1b exiting enclosing mod retired to dead_mod_syms",
                 r#"
-outer = mod do
+outer = module do
     @pub { mk-wrap }
-    inner = mod do
+    inner = module do
         @pub { Wrap, mk }
         type Wrap[a] = | Wrap a
         mk = x -> Wrap x
@@ -19174,7 +19224,7 @@ leak ()
             (
                 "#2 same-scope m = 42 shadowing retires m",
                 r#"
-m = mod do
+m = module do
     @pub { Wrap, mk }
     type Wrap[a] = | Wrap a
     mk = x -> Wrap x
@@ -19192,7 +19242,7 @@ leak ()
             (
                 "#3 R22-B-C2 same-scope trait method m shadowing retires m",
                 r#"
-m = mod do
+m = module do
     @pub { Wrap, mk }
     type Wrap[a] = | Wrap a
     mk = x -> Wrap x
@@ -19223,7 +19273,7 @@ leak ()
         assert_eq!(
             eval_standalone(
                 r#"
-m = mod do
+m = module do
     @pub { Wrap, mk }
     type Wrap[a] = | Wrap a
     mk = x -> Wrap x

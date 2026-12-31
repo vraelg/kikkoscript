@@ -279,7 +279,16 @@ fn is_if_cond_prefix_tok(tok: &TokenTree) -> bool {
             TokenTree::Iden(s)
                 if matches!(
                     s.as_str(),
-                    "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where"
+                    "and"
+                        | "or"
+                        | "mod"
+                        | "rem"
+                        | "quote"
+                        | "comment"
+                        | "defer"
+                        | "raise"
+                        | "warn"
+                        | "where"
                 )
         )
 }
@@ -300,7 +309,9 @@ fn ast_contains_direct_defer(root: &AST) -> bool {
                         stack.push(&x.item);
                     }
                 }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                Base::Record(fs)
+                | Base::NominalRecord(_, fs)
+                | Base::NominalRecordDefaults(_, fs) => {
                     for (_, v) in fs {
                         stack.push(&v.item);
                     }
@@ -476,7 +487,7 @@ fn find_if_body_block(
                         });
                     }
                 }
-                "handler" | "mod" => {
+                "handler" | "module" => {
                     inner.push(IfInnerOwner::ExpectDo {
                         min_expr_start: None,
                     });
@@ -1031,7 +1042,7 @@ impl Parser {
                             min_expr_start: Some(k + 1),
                         });
                     }
-                    "handler" | "mod" => {
+                    "handler" | "module" => {
                         inner.push(IfInnerOwner::ExpectDo {
                             min_expr_start: None,
                         });
@@ -1248,7 +1259,7 @@ impl Parser {
             if ResIden::try_new(cap_name).is_some()
                 || matches!(
                     cap_name.as_str(),
-                    "else" | "and" | "or" | "with" | "do" | "end" | "_"
+                    "else" | "and" | "or" | "mod" | "rem" | "with" | "do" | "end" | "_"
                 )
             {
                 return Err(Syntax::error(
@@ -1615,14 +1626,15 @@ impl Parser {
             let has_payload = cur.trees.get(cur.idx).is_some_and(|next| match &next.item {
                 TokenTree::Lit(_)
                 | TokenTree::Label(_)
+                | TokenTree::Placeholder(_)
                 | TokenTree::Form(_)
+                | TokenTree::FnForm(_)
                 | TokenTree::List(_)
                 | TokenTree::Brace(_)
-                | TokenTree::NsBrace(_, _)
                 | TokenTree::Set(_)
                 | TokenTree::Block(_) => true,
                 TokenTree::Iden(s) => {
-                    !matches!(s.as_str(), "else" | "and" | "or" | "with" | "as")
+                    !matches!(s.as_str(), "else" | "and" | "or" | "mod" | "rem" | "with" | "as")
                 }
                 TokenTree::Op(op, spacing) => {
                     matches!(op.as_str(), "-" | "+" | ".")
@@ -1852,7 +1864,7 @@ impl Parser {
             if ResIden::try_new(cap_name).is_some()
                 || matches!(
                     cap_name.as_str(),
-                    "else" | "and" | "or" | "with" | "do" | "end" | "_"
+                    "else" | "and" | "or" | "mod" | "rem" | "with" | "do" | "end" | "_"
                 )
             {
                 return Err(Syntax::error(

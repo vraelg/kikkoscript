@@ -56,10 +56,10 @@ use std.spec.{ pred, matching }
 
 record Div-By = { divisor :: Int }
 impl Accepts for [Div-By, Int] do
-    accepts = pat n -> (n % pat.divisor) == 0
+    accepts = pat n -> (n mod pat.divisor) == 0
 end
 
-is-even = n -> (n % 2) == 0
+is-even = n -> (n mod 2) == 0
 port-spec = matching :net/port "TCP port" (in-range 1 65535)
 non-empty-spec = pred :text/non-empty "non-empty string" (s -> str-len s > 0)
 
@@ -365,7 +365,7 @@ make-port = n -> n
     // 8. Private `use` lists `@pub` exports; member typo hides `__*` and suggests closest field.
     let e_pub = expect_type_err(
         r#"
-m = mod do
+m = module do
     @pub { public-fn }
     secret-fn = x -> x + 1
     public-fn = x -> secret-fn x
@@ -381,7 +381,7 @@ secret-fn 1
     );
     let e_field = expect_type_err(
         r#"
-m = mod do
+m = module do
     @pub { compute-total }
     compute-total = x -> x * 2
 end
@@ -419,19 +419,19 @@ fn docgen_cleanly_renders_prelude_arith_std_ii_std_spec_and_std_stream() {
         (
             "crates/kikkoscript/src/std-ii.kk",
             include_str!("../../src/std-ii.kk"),
-            &["### `II`", "mod { ii }", "std.ii.parse", "std.ii.stringify"],
+            &["### `II`", "module { ii }", "std.ii.parse", "std.ii.stringify"],
         ),
         (
             "crates/kikkoscript/src/std-spec.kk",
             include_str!("../../src/std-spec.kk"),
-            &["### `Spec`", "mod { spec }", "std.spec.validate", "std.spec.explain-data"],
+            &["### `Spec`", "module { spec }", "std.spec.validate", "std.spec.explain-data"],
         ),
         (
             "crates/kikkoscript/src/std-stream.kk",
             include_str!("../../src/std-stream.kk"),
             &[
                 "### `Stream-Step`",
-                "mod { stream }",
+                "module { stream }",
                 "std.stream.to-sum",
                 "std.stream.to-product",
                 "Arith",
@@ -514,7 +514,8 @@ fn wave8_r1_audit_c2_intersection_arms_reject_conflicting_smartmatch_dispatch() 
     let e1 = expect_type_err(
         r#"
 use std.pred.{ Accepts, in-range }
-f :: (Int -> Bool) & (Int-Range -> Bool)
+f :: Int -> Bool
+f :: Int-Range -> Bool
 f = p -> 5 ~~ p
 f 5
 "#,
@@ -529,7 +530,8 @@ f 5
     let e2 = expect_type_err(
         r#"
 use std.pred.{ Accepts, in-range }
-f :: (Int-Range -> Bool) & (Int -> Bool)
+f :: Int-Range -> Bool
+f :: Int -> Bool
 f = p -> 5 ~~ p
 f (in-range 1 10)
 "#,
@@ -545,7 +547,8 @@ f (in-range 1 10)
         r#"
 use std.pred.{ Accepts, in-range }
 use std.spec.{ is-valid }
-f :: (Int-Range -> Bool) & (Spec[Int] -> Bool)
+f :: Int-Range -> Bool
+f :: Spec[Int] -> Bool
 f = p -> 5 ~~ p
 f (in-range 1 10)
 "#,
@@ -557,10 +560,11 @@ f (in-range 1 10)
     );
 
     // Positive control: runtime-dispatched native `Opcode::SmartMatch` across
-    // `(String -> Bool) & (Regex -> Bool)` has zero static conflict and works cleanly.
+    // stacked `String -> Bool` / `Regex -> Bool` has zero static conflict and works cleanly.
     let ok = eval_kk(
         r#"
-f :: (String -> Bool) & (Regex -> Bool)
+f :: String -> Bool
+f :: Regex -> Bool
 f = p -> "hello" ~~ p
 (f "hello", f "nope", f /^ 'he' /)
 "#,
@@ -751,7 +755,8 @@ fn wave8_r2_audit_c1_intersection_arms_reject_deferred_smartmatch_dispatch() {
     let e1 = expect_type_err(
         r#"
 use std.pred.{ Accepts, in-range }
-f :: (Int -> List[Bool]) & (Int-Range -> List[Bool])
+f :: Int -> List[Bool]
+f :: Int-Range -> List[Bool]
 f = p -> zip-with (a b -> a ~~ b) [5] [p]
 f 5
 "#,
@@ -765,7 +770,8 @@ f 5
     let e2 = expect_type_err(
         r#"
 use std.pred.{ Accepts, in-range }
-f :: (Int-Range -> List[Bool]) & (Int -> List[Bool])
+f :: Int-Range -> List[Bool]
+f :: Int -> List[Bool]
 f = p -> zip-with (a b -> a ~~ b) [5] [p]
 f (in-range 1 10)
 "#,
@@ -781,7 +787,8 @@ f (in-range 1 10)
     let e3 = expect_type_err(
         r#"
 use std.pred.{ Accepts, in-range }
-f :: (Int -> Bool) & (Int-Range -> Bool)
+f :: Int -> Bool
+f :: Int-Range -> Bool
 f = p -> do
     g = q -> 5 ~~ q
     g p
@@ -798,7 +805,8 @@ f 5
     let e4 = expect_type_err(
         r#"
 use std.pred.{ Accepts, in-range }
-f :: (Int-Range -> Bool) & (Int -> Bool)
+f :: Int-Range -> Bool
+f :: Int -> Bool
 f = p -> do
     g = q -> 5 ~~ q
     g p

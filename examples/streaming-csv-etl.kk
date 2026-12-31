@@ -235,7 +235,7 @@ sample-csv = '''
     DB-4096,Kyoto Data,JPY,4,12.25,0.08
     '''
 
-mod do
+module do
     @pub { run-etl, parse-line, sample }
     run-etl = raw -> run-csv-etl raw
     parse-line = line -> parse-csv-line line

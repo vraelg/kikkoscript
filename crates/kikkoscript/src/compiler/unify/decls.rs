@@ -1,18 +1,21 @@
 use crate::{
     common::{
-        Span, Spanned,
+        Builtin, Lit, Span, SpanKey, Spanned,
         EffectRow, EffectTag, FieldRow, RecordConstraint, RowVarId, Scheme, Ty, TyVarId, VarKind,
     },
     compat::*,
     compiler::{
-        interface::{PortableEffectRow, PortableEffectTail, PortableTypeExpr},
+        interface::{
+            PortableConst, PortableEffectRow, PortableEffectTail, PortableTypeExpr,
+            MAX_RECORD_DEFAULT_DEPTH, MAX_RECORD_DEFAULT_NODES,
+        },
         syntax::Syntax,
     },
     construct::{
         symbol::{SharedSymbol, UniqueSymbol},
         tree::{
             Base, BinOp, HandleArmKind, HandleArmMatch, Pattern, ScopedModule, TypeDecl,
-            TypeDeclBody, TypeEffectTail, TypeExpr, SST,
+            TypeDeclBody, TypeEffectTail, TypeExpr, UnaryOp, SST,
         },
     },
 };
@@ -24,6 +27,8 @@ use super::{
 
 type InstantiatedRecord = (BTreeMap<String, Ty>, Ty, Ty, Vec<ContractCheck>);
 type ResolvedNamedRecord = (BTreeMap<String, Ty>, bool);
+pub(super) type PendingBlockRecordDecls<'a> =
+    HashMap<String, (&'a TypeDecl<Spanned<SST>, UniqueSymbol>, &'a Span)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParamDelivery {
@@ -73,6 +78,7 @@ macro_rules! define_builtin_nominal_type_names {
 define_builtin_nominal_type_names!(
     "Option",
     "Result",
+    "Ordering",
     "Cond-Msg",
     "Op-Cond",
     "Index-Cond",
@@ -132,6 +138,7 @@ define_builtin_nominal_type_names!(
     "Dir-Walk-Entry",
     "Task-Handle",
     "Scope-Handle",
+    "Async-Queue",
     "Queue",
     "Scope-Token",
     "Coop-Sig",
@@ -478,6 +485,10 @@ impl Unifier {
                 self.charge_ty_nodes(&res, &te.span)?;
                 Ok(res)
             }
+            TypeExpr::InferIntersection => Err(Syntax::error(
+                "`<&>` is only allowed as a standalone function signature above pattern-matching equations (e.g. `f :: <&>`)",
+                &te.span,
+            )),
             TypeExpr::Constrained {
                 constraints,
                 has_fields,
@@ -763,7 +774,7 @@ impl Unifier {
         Ok(())
     }
 
-    fn charge_ty_nodes(&mut self, ty: &Ty, span: &Span) -> Result<(), Syntax> {
+    pub(in crate::compiler::unify) fn charge_ty_nodes(&mut self, ty: &Ty, span: &Span) -> Result<(), Syntax> {
         Self::charge_ty_nodes_budget(
             ty,
             &self.arena.ty_vars,
@@ -2211,7 +2222,9 @@ impl Unifier {
                     kind: ContractKind::Fn,
                 }
             }
-            TypeDeclBody::Record { fields, contract } => {
+            TypeDeclBody::Record {
+                fields, contract, ..
+            } => {
                 let mut portable_fields = Vec::with_capacity(fields.len());
                 for (k, fte) in fields {
                     Self::debit_resolve_type_budget(
@@ -2233,6 +2246,7 @@ impl Unifier {
                     qualified_name: qualified_name_owned,
                     param_count: td.params.len(),
                     fields: portable_fields,
+                    defaults: Arc::new(BTreeMap::new()),
                     is_opaque: td.is_opaque,
                     sealed: false,
                     contract: contract.as_ref().map(|c| {
@@ -2613,7 +2627,8 @@ impl Unifier {
                     | TypeExpr::LitBool(_)
                     | TypeExpr::LitInt(_)
                     | TypeExpr::LitString(_)
-                    | TypeExpr::LitKeyword(_) => {}
+                    | TypeExpr::LitKeyword(_)
+                    | TypeExpr::InferIntersection => {}
                 },
                 Work::Portable(pte, param_count, sp, _) => match pte {
                     PortableTypeExpr::Var(idx) => {
@@ -3009,6 +3024,33 @@ impl Unifier {
             }
         }
 
+        // Defense-in-depth: scan every still-pending deferred tuple-index
+        // constraint for local effect tags, matching `smartmatch_stack` so an
+        // unresolved projection cannot silently bridge a local effect out of
+        // its declaring scope.
+        for ti_frame in &self.traits.tuple_index_stack {
+            for ti in ti_frame {
+                Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
+                if self.traits.solved_tuple_indices.contains_key(&ti.id) {
+                    continue;
+                }
+                self.collect_effect_handles_and_fn_tags_inner(
+                    &ti.target_ty,
+                    None,
+                    None,
+                    0,
+                    &mut ctx,
+                )?;
+                self.collect_effect_handles_and_fn_tags_inner(
+                    &ti.elem_ty,
+                    None,
+                    None,
+                    0,
+                    &mut ctx,
+                )?;
+            }
+        }
+
         // Scan the scope's direct return value(s) into `result_fn_tags` with its
         // own `visited_named` / `visited` maps so `result_ty` cannot poison the
         // side-channel walk (and vice versa).
@@ -3161,7 +3203,8 @@ impl Unifier {
         for payload in &self.effects.escape_payloads[payload_log_start..] {
             Self::charge_escape_steps(ctx.unify_steps, 1, ctx.span)?;
             match payload {
-                super::EscapePayload::Ty(payload_ty) => {
+                super::EscapePayload::Ty(payload_ty)
+                | super::EscapePayload::LocalOnlyTy(payload_ty) => {
                     self.collect_effect_handles_and_fn_tags_inner(
                         payload_ty, None, None, 0, &mut ctx,
                     )?;
@@ -3263,7 +3306,28 @@ impl Unifier {
             scan_res?;
         } else {
             let total_pending: usize = self.traits.smartmatch_stack.iter().map(Vec::len).sum();
-            if total_pending == 0 {
+            let has_pending_ti = total_pending == 0 && self.has_pending_tuple_indices();
+            let mut has_pending_wanted = false;
+            if total_pending == 0 && !has_pending_ti {
+                'scan_wanted: for f in &self.traits.wanted_stack {
+                    for wc in f {
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            1,
+                            "Type inference exceeded unification complexity limit while checking escaping local effects",
+                            span,
+                        )?;
+                        if !self.is_constraint_blocked_by_active_decl_scopes(
+                            wc.origin_id,
+                            &wc.trait_name,
+                        ) {
+                            has_pending_wanted = true;
+                            break 'scan_wanted;
+                        }
+                    }
+                }
+            }
+            if total_pending == 0 && !has_pending_ti && !has_pending_wanted {
                 let mut unify_steps = self.limits.unify_steps;
                 let scan_res = self.scan_local_effect_escape_channels(
                     &frame,
@@ -3285,8 +3349,10 @@ impl Unifier {
                 self.limits.unify_steps = unify_steps;
                 scan_res?;
             } else {
-                self.charge_pending_smartmatches_cost(span)?;
-                let all_pending: Vec<super::traits::DeferredSmartMatch> = self
+                if total_pending > 0 {
+                    self.charge_pending_smartmatches_cost(span)?;
+                }
+                let mut pending_sm: Vec<super::traits::DeferredSmartMatch> = self
                     .traits
                     .smartmatch_stack
                     .iter()
@@ -3294,13 +3360,71 @@ impl Unifier {
                     .collect();
                 let probe_mark = self.begin_trail();
                 let mut probe_wanted = Vec::new();
-                let probe_res =
-                    self.drain_resolved_smartmatches(all_pending, &mut probe_wanted, true);
+                let probe_res: Result<Vec<super::traits::DeferredSmartMatch>, Syntax> = (|| {
+                    loop {
+                        let ti_changed = self.drain_active_tuple_indices_progress(span)?;
+                        let sm_changed = if !pending_sm.is_empty() {
+                            let (still_pending, changed) = self
+                                .drain_resolved_smartmatches_progress(
+                                    core::mem::take(&mut pending_sm),
+                                    &mut probe_wanted,
+                                    true,
+                                )?;
+                            pending_sm = still_pending;
+                            changed
+                        } else {
+                            false
+                        };
+                        let probe_wanted_changed =
+                            self.improve_wanted_slice_progress(&probe_wanted)?;
+                        let mut active_wanted_changed = false;
+                        let wanted_frame_count = self.traits.wanted_stack.len();
+                        for w_idx in (0..wanted_frame_count).rev() {
+                            if self.traits.wanted_stack[w_idx].is_empty() {
+                                continue;
+                            }
+                            let frame_w = core::mem::take(&mut self.traits.wanted_stack[w_idx]);
+                            let imp_res = self.improve_wanted_slice_progress(&frame_w);
+                            let extra =
+                                core::mem::replace(&mut self.traits.wanted_stack[w_idx], frame_w);
+                            self.traits.wanted_stack[w_idx].extend(extra);
+                            if imp_res? {
+                                active_wanted_changed = true;
+                            }
+                        }
+                        let any_changed = ti_changed
+                            || sm_changed
+                            || probe_wanted_changed
+                            || active_wanted_changed;
+                        if !any_changed {
+                            break;
+                        }
+                        super::cost::charge_unify_steps(
+                            &mut self.limits.unify_steps,
+                            1,
+                            "Type inference exceeded unification complexity limit while resolving smartmatches",
+                            span,
+                        )?;
+                    }
+                    Ok(pending_sm)
+                })();
                 match probe_res {
                     Ok(still_pending) => {
+                        // Expose all probe-created wanted constraints to
+                        // `scan_local_effect_escape_channels` before rolling
+                        // back `probe_mark` (`rollback_trail` restores
+                        // `wanted_stack` cleanly to `probe_mark.wanted_top_len`).
+                        if !probe_wanted.is_empty() {
+                            if let Some(top_w) = self.traits.wanted_stack.last_mut() {
+                                top_w.extend(probe_wanted);
+                            } else {
+                                self.traits.wanted_stack.push(probe_wanted);
+                            }
+                        }
                         let mut unify_steps = self.limits.unify_steps;
                         // Scan every escaping channel BEFORE rolling back `probe_mark`
-                        // so links resolved by `drain_resolved_smartmatches` are observed.
+                        // so links and wanted constraints produced by fixed-point
+                        // tuple-index and smartmatch probing are observed.
                         let collect_res = self.scan_local_effect_escape_channels(
                             &frame,
                             result_tys,
@@ -5369,9 +5493,12 @@ impl Unifier {
     ) -> Result<(), Syntax> {
         let (mut wanted, smartmatches, tuple_indices) = self.pop_wanted_frame();
         self.default_fractional_vars_above(outer_level);
-        let mut pending_ti = self.drain_resolved_tuple_indices(tuple_indices)?;
-        let pending_sm = self.drain_resolved_smartmatches(smartmatches, &mut wanted, false)?;
-        pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+        let (pending_ti, pending_sm) = self.drain_deferred_ti_and_sm_fixed_point(
+            tuple_indices,
+            smartmatches,
+            &mut wanted,
+            false,
+        )?;
         for sm in pending_sm {
             let has_outer_var = self.ty_has_var_below_idx(&sm.rhs_ty, ty_vars_before)
                 || self.ty_has_var_below_idx(&sm.lhs_ty, ty_vars_before);
@@ -5380,13 +5507,22 @@ impl Unifier {
                 self.push_deferred_smartmatch(sm);
             } else {
                 self.clear_smartmatch_site(sm.span.key());
-                let w_lt = self.widen_singleton_or_refinement(&sm.lhs_ty);
-                let w_rt = self.widen_singleton_or_refinement(&sm.rhs_ty);
-                self.unify(&w_lt, &w_rt, &sm.span)?;
+                self.check_eq_binop_into_wanted(
+                    &sm.lhs_ty,
+                    &sm.rhs_ty,
+                    &sm.span,
+                    false,
+                    Some(sm.id),
+                    Some(&mut wanted),
+                )?;
             }
         }
-        self.improve_wanted_slice(&wanted)?;
-        pending_ti = self.drain_resolved_tuple_indices(pending_ti)?;
+        let (pending_ti, _) = self.drain_deferred_ti_and_sm_fixed_point(
+            pending_ti,
+            Vec::new(),
+            &mut wanted,
+            false,
+        )?;
         let mut unresolved_local_ti = Vec::new();
         for ti in pending_ti {
             let has_outer_var = self.ty_has_var_below_idx(&ti.target_ty, ty_vars_before)
@@ -5406,6 +5542,7 @@ impl Unifier {
                 &target,
                 wc.effect.as_ref(),
                 wc.method_name.as_deref(),
+                wc.eq_sig_filter,
                 &wc.span,
                 0,
             )? {
@@ -5420,7 +5557,12 @@ impl Unifier {
                 if let Some(parent) = self.traits.wanted_stack.last_mut() {
                     parent.push(wc);
                     self.mark_session_dep_capture_overflow();
-                } else if self.has_potential_impl_for(&wc.trait_name, &target, 0) {
+                } else if self.has_potential_impl_for(
+                    &wc.trait_name,
+                    &target,
+                    0,
+                    wc.eq_sig_filter,
+                ) {
                     return Err(Syntax::error(
                         &format!(
                             "Ambiguous type `{}` for trait `{}` inside contract `{}`",
@@ -5632,6 +5774,2502 @@ impl Unifier {
         // Bind `check_sym` so module export records include `__contract_*` cleanly.
         self.note_non_module_binding(*check_sym);
         self.scopes.env.insert(*check_sym, Scheme::mono(Ty::Unit));
+        Ok(())
+    }
+
+    /// Returns the validated Variant A constant default field values for an
+    /// in-scope unsealed nominal `record`, or `None` for non-records and sealed
+    /// opaque records.
+    pub(super) fn record_defaults_for(
+        &self,
+        rec_name: &str,
+    ) -> Option<&Arc<BTreeMap<String, Arc<PortableConst>>>> {
+        match self.scopes.type_defs.get(rec_name) {
+            Some(TypeDef::Record(def)) if !(def.is_opaque && def.sealed) => Some(&def.defaults),
+            _ => None,
+        }
+    }
+
+    fn charge_record_default_pte_budget(
+        &mut self,
+        budget: &mut usize,
+        cost: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let charge = cost.max(1);
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            charge,
+            "Type alias expansion in record field default exceeded unification complexity limit",
+            span,
+        )?;
+        if charge > *budget {
+            return Err(Syntax::error(
+                "Type alias expansion in record field default exceeded complexity limit",
+                span,
+            ));
+        }
+        *budget -= charge;
+        Ok(())
+    }
+
+    fn charge_record_default_precheck_budget(
+        &mut self,
+        budget: &mut usize,
+        cost: usize,
+        rec_name: &str,
+        field_name: &str,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if cost == 0 {
+            return Ok(());
+        }
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            cost,
+            "Record field default precheck exceeded unification complexity limit",
+            span,
+        )?;
+        if cost > *budget {
+            return Err(Syntax::error(
+                &format!(
+                    "Default value of field `{}` in record `{}` exceeded maximum constant size ({})",
+                    field_name, rec_name, MAX_RECORD_DEFAULT_NODES
+                ),
+                span,
+            ));
+        }
+        *budget -= cost;
+        Ok(())
+    }
+
+    fn charge_record_default_const_budget(
+        &mut self,
+        node_budget: &mut usize,
+        per_record_budget: &mut usize,
+        cost: usize,
+        rec_name: &str,
+        field_name: &str,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if cost == 0 {
+            return Ok(());
+        }
+        super::cost::charge_unify_steps(
+            &mut self.limits.unify_steps,
+            cost,
+            "Record field default lowering exceeded unification complexity limit",
+            span,
+        )?;
+        if cost > *node_budget {
+            return Err(Syntax::error(
+                &format!(
+                    "Default value of field `{}` in record `{}` exceeded maximum constant size ({})",
+                    field_name, rec_name, MAX_RECORD_DEFAULT_NODES
+                ),
+                span,
+            ));
+        }
+        if cost > *per_record_budget {
+            return Err(Syntax::error(
+                &format!(
+                    "Default values in record `{}` exceeded maximum cumulative record default budget ({})",
+                    rec_name, super::MAX_RECORD_DEFAULT_PER_RECORD_COST
+                ),
+                span,
+            ));
+        }
+        if cost > self.limits.record_default_const_budget {
+            self.limits.record_default_const_budget = 0;
+            return Err(Syntax::error(
+                &format!(
+                    "Record field defaults in compilation unit exceeded maximum cumulative constant budget ({})",
+                    super::MAX_RECORD_DEFAULT_TOTAL_COST
+                ),
+                span,
+            ));
+        }
+        *node_budget -= cost;
+        *per_record_budget -= cost;
+        self.limits.record_default_const_budget -= cost;
+        Ok(())
+    }
+
+    fn subst_portable_type_expr(
+        &mut self,
+        pte: &PortableTypeExpr,
+        args: &[PortableTypeExpr],
+        depth: usize,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<PortableTypeExpr, Syntax> {
+        if depth >= 32 {
+            return Err(Syntax::error(
+                "Type nesting exceeded maximum depth in record field default",
+                span,
+            ));
+        }
+        if args.is_empty() {
+            let cost = super::cost::portable_type_expr_cost_capped(pte, (*budget).saturating_add(1));
+            self.charge_record_default_pte_budget(budget, cost, span)?;
+            return Ok(pte.clone());
+        }
+        self.charge_record_default_pte_budget(budget, 1, span)?;
+        match pte {
+            PortableTypeExpr::Var(idx) => {
+                if let Some(arg) = args.get(*idx as usize) {
+                    let arg_cost = super::cost::portable_type_expr_cost_capped(
+                        arg,
+                        (*budget).saturating_add(1),
+                    );
+                    self.charge_record_default_pte_budget(budget, arg_cost, span)?;
+                    Ok(arg.clone())
+                } else {
+                    Ok(PortableTypeExpr::Var(*idx))
+                }
+            }
+            PortableTypeExpr::Tuple(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.subst_portable_type_expr(x, args, depth + 1, budget, span)?);
+                }
+                Ok(PortableTypeExpr::Tuple(out))
+            }
+            PortableTypeExpr::List(inner) => Ok(PortableTypeExpr::List(Box::new(
+                self.subst_portable_type_expr(inner, args, depth + 1, budget, span)?,
+            ))),
+            PortableTypeExpr::Record { fields, open } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    self.charge_record_default_pte_budget(
+                        budget,
+                        super::cost::str_cost(k),
+                        span,
+                    )?;
+                    out.push((
+                        k.clone(),
+                        self.subst_portable_type_expr(v, args, depth + 1, budget, span)?,
+                    ));
+                }
+                Ok(PortableTypeExpr::Record {
+                    fields: out,
+                    open: *open,
+                })
+            }
+            PortableTypeExpr::Function { arg, ret, effects } => {
+                if let Some(ref eff) = effects {
+                    let eff_cost = super::cost::portable_effect_row_cost_capped(
+                        eff,
+                        (*budget).saturating_add(1),
+                    );
+                    if eff_cost > 0 {
+                        self.charge_record_default_pte_budget(budget, eff_cost, span)?;
+                    }
+                }
+                Ok(PortableTypeExpr::Function {
+                    arg: Box::new(self.subst_portable_type_expr(
+                        arg,
+                        args,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?),
+                    ret: Box::new(self.subst_portable_type_expr(
+                        ret,
+                        args,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?),
+                    effects: effects.clone(),
+                })
+            }
+            PortableTypeExpr::Named(name, nargs) => {
+                let name_extra = name.len() / 64;
+                if name_extra > 0 {
+                    self.charge_record_default_pte_budget(budget, name_extra, span)?;
+                }
+                let mut out = Vec::with_capacity(nargs.len());
+                for a in nargs {
+                    out.push(self.subst_portable_type_expr(a, args, depth + 1, budget, span)?);
+                }
+                Ok(PortableTypeExpr::Named(name.clone(), out))
+            }
+            PortableTypeExpr::Neg(inner) => Ok(PortableTypeExpr::Neg(Box::new(
+                self.subst_portable_type_expr(inner, args, depth + 1, budget, span)?,
+            ))),
+            PortableTypeExpr::Union(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.subst_portable_type_expr(x, args, depth + 1, budget, span)?);
+                }
+                Ok(PortableTypeExpr::Union(out))
+            }
+            PortableTypeExpr::Intersection(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.subst_portable_type_expr(x, args, depth + 1, budget, span)?);
+                }
+                Ok(PortableTypeExpr::Intersection(out))
+            }
+            PortableTypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } => {
+                for c in constraints {
+                    let mut c_cost = 1usize
+                        .saturating_add(super::cost::str_cost(&c.trait_name))
+                        .saturating_add(c.type_vars.len());
+                    if let Some(ref eff) = c.effect {
+                        c_cost = c_cost.saturating_add(
+                            super::cost::portable_effect_row_cost_capped(
+                                eff,
+                                (*budget).saturating_add(1),
+                            ),
+                        );
+                    }
+                    self.charge_record_default_pte_budget(budget, c_cost, span)?;
+                }
+                let mut out_hf = Vec::with_capacity(has_fields.len());
+                for hf in has_fields {
+                    self.charge_record_default_pte_budget(budget, 1, span)?;
+                    let mut out_fields = Vec::with_capacity(hf.fields.len());
+                    for (k, fte) in &hf.fields {
+                        self.charge_record_default_pte_budget(
+                            budget,
+                            super::cost::str_cost(k),
+                            span,
+                        )?;
+                        let sub =
+                            self.subst_portable_type_expr(fte, args, depth + 1, budget, span)?;
+                        out_fields.push((k.clone(), sub));
+                    }
+                    out_hf.push(crate::compiler::interface::PortableHasFieldsConstraint {
+                        var: hf.var,
+                        fields: out_fields,
+                    });
+                }
+                Ok(PortableTypeExpr::Constrained {
+                    constraints: constraints.clone(),
+                    has_fields: out_hf,
+                    ty: Box::new(self.subst_portable_type_expr(ty, args, depth + 1, budget, span)?),
+                })
+            }
+            PortableTypeExpr::LitString(s) => {
+                let extra = s.len() / 64;
+                if extra > 0 {
+                    self.charge_record_default_pte_budget(budget, extra, span)?;
+                }
+                Ok(PortableTypeExpr::LitString(s.clone()))
+            }
+            PortableTypeExpr::LitKeyword(s) => {
+                let extra = s.len() / 64;
+                if extra > 0 {
+                    self.charge_record_default_pte_budget(budget, extra, span)?;
+                }
+                Ok(PortableTypeExpr::LitKeyword(s.clone()))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+
+    fn peel_alias_portable_type_expr(
+        &mut self,
+        pte: &PortableTypeExpr,
+        preserve_constrained: bool,
+        depth: usize,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<PortableTypeExpr, Syntax> {
+        if depth >= 32 {
+            return Err(Syntax::error(
+                "Type alias nesting exceeded maximum depth in record field default",
+                span,
+            ));
+        }
+        self.charge_record_default_pte_budget(budget, 1, span)?;
+        match pte {
+            PortableTypeExpr::Constrained { ty, .. } if !preserve_constrained => {
+                self.peel_alias_portable_type_expr(ty, false, depth + 1, budget, span)
+            }
+            PortableTypeExpr::Named(name, args) => {
+                let alias_cost = match self
+                    .scopes
+                    .canonical_type_defs
+                    .get(name)
+                    .or_else(|| self.scopes.type_defs.get(name))
+                {
+                    Some(TypeDef::Alias { target, .. }) => Some(
+                        super::cost::portable_type_expr_cost_capped(
+                            target,
+                            (*budget).saturating_add(1),
+                        ),
+                    ),
+                    _ => None,
+                };
+                if let Some(cost) = alias_cost {
+                    self.charge_record_default_pte_budget(budget, cost, span)?;
+                    let target = match self
+                        .scopes
+                        .canonical_type_defs
+                        .get(name)
+                        .or_else(|| self.scopes.type_defs.get(name))
+                    {
+                        Some(TypeDef::Alias { target, .. }) => target.clone(),
+                        _ => unreachable!(),
+                    };
+                    let inst = self.subst_portable_type_expr(&target, args, 0, budget, span)?;
+                    return self.peel_alias_portable_type_expr(
+                        &inst,
+                        preserve_constrained,
+                        depth + 1,
+                        budget,
+                        span,
+                    );
+                }
+                let cost =
+                    super::cost::portable_type_expr_cost_capped(pte, (*budget).saturating_add(1));
+                self.charge_record_default_pte_budget(budget, cost, span)?;
+                Ok(pte.clone())
+            }
+            _ => {
+                let cost =
+                    super::cost::portable_type_expr_cost_capped(pte, (*budget).saturating_add(1));
+                self.charge_record_default_pte_budget(budget, cost, span)?;
+                Ok(pte.clone())
+            }
+        }
+    }
+
+    fn portable_type_expr_has_contract_anywhere(
+        &mut self,
+        pte: &PortableTypeExpr,
+        depth: usize,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<bool, Syntax> {
+        if depth >= 32 {
+            return Ok(true);
+        }
+        self.charge_record_default_pte_budget(budget, 1, span)?;
+        let resolved = self.peel_alias_portable_type_expr(pte, true, 0, budget, span)?;
+        match &resolved {
+            PortableTypeExpr::Named(name, args) => {
+                let mut alias_cost: Option<usize> = None;
+                if let Some(def) = self
+                    .scopes
+                    .canonical_type_defs
+                    .get(name)
+                    .or_else(|| self.scopes.type_defs.get(name))
+                {
+                    match def {
+                        TypeDef::Contract { .. } => return Ok(true),
+                        TypeDef::Record(rdef) if rdef.contract.is_some() => return Ok(true),
+                        TypeDef::Alias { target, .. } => {
+                            alias_cost = Some(super::cost::portable_type_expr_cost_capped(
+                                target,
+                                (*budget).saturating_add(1),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(cost) = alias_cost {
+                    self.charge_record_default_pte_budget(budget, cost, span)?;
+                    let target = match self
+                        .scopes
+                        .canonical_type_defs
+                        .get(name)
+                        .or_else(|| self.scopes.type_defs.get(name))
+                    {
+                        Some(TypeDef::Alias { target, .. }) => target.clone(),
+                        _ => unreachable!(),
+                    };
+                    let inst = self.subst_portable_type_expr(&target, args, 0, budget, span)?;
+                    return self
+                        .portable_type_expr_has_contract_anywhere(&inst, depth + 1, budget, span);
+                }
+                for a in args {
+                    if self.portable_type_expr_has_contract_anywhere(a, depth + 1, budget, span)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PortableTypeExpr::Tuple(xs)
+            | PortableTypeExpr::Union(xs)
+            | PortableTypeExpr::Intersection(xs) => {
+                for x in xs {
+                    if self.portable_type_expr_has_contract_anywhere(x, depth + 1, budget, span)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PortableTypeExpr::List(inner) | PortableTypeExpr::Neg(inner) => {
+                self.portable_type_expr_has_contract_anywhere(inner, depth + 1, budget, span)
+            }
+            PortableTypeExpr::Record { fields, .. } => {
+                for (_, v) in fields {
+                    if self.portable_type_expr_has_contract_anywhere(v, depth + 1, budget, span)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            PortableTypeExpr::Function { arg, ret, .. } => Ok(self
+                .portable_type_expr_has_contract_anywhere(arg, depth + 1, budget, span)?
+                || self
+                    .portable_type_expr_has_contract_anywhere(ret, depth + 1, budget, span)?),
+            PortableTypeExpr::Constrained { has_fields, ty, .. } => {
+                for hf in has_fields {
+                    for (_, fte) in &hf.fields {
+                        if self.portable_type_expr_has_contract_anywhere(
+                            fte,
+                            depth + 1,
+                            budget,
+                            span,
+                        )? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                self.portable_type_expr_has_contract_anywhere(ty, depth + 1, budget, span)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn check_expected_pte_not_contract(
+        &mut self,
+        pte: &PortableTypeExpr,
+        rec_name: &str,
+        field_name: &str,
+        pte_budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let resolved = self.peel_alias_portable_type_expr(pte, true, 0, pte_budget, span)?;
+        match &resolved {
+            PortableTypeExpr::Named(name, _) => {
+                if let Some(def) = self
+                    .scopes
+                    .canonical_type_defs
+                    .get(name)
+                    .or_else(|| self.scopes.type_defs.get(name))
+                {
+                    match def {
+                        TypeDef::Contract { name: cname, .. } => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot declare a constant default on field `{}` of record `{}` because type `{}` has a `where` contract",
+                                    field_name, rec_name, cname
+                                ),
+                                span,
+                            ));
+                        }
+                        TypeDef::Record(rdef) if rdef.contract.is_some() => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot construct record `{}` with a `where` contract inside default value of field `{}` in record `{}`",
+                                    rdef.name, field_name, rec_name
+                                ),
+                                span,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            PortableTypeExpr::Union(_)
+            | PortableTypeExpr::Intersection(_)
+            | PortableTypeExpr::Record { .. }
+            | PortableTypeExpr::Neg(_)
+            | PortableTypeExpr::Constrained { .. }
+                if self.portable_type_expr_has_contract_anywhere(
+                    &resolved,
+                    0,
+                    pte_budget,
+                    span,
+                )? =>
+            {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot declare a constant default on field `{}` of record `{}` because its type contains a `where` contract",
+                        field_name, rec_name
+                    ),
+                    span,
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn lookup_record_default_expected_type_def(&self, exp_name: &str) -> Option<&TypeDef> {
+        self.lookup_canonical_type_def(exp_name).or_else(|| {
+            if exp_name.contains(crate::common::NOMINAL_PROVENANCE_SEP) {
+                None
+            } else {
+                self.scopes.type_defs.get(exp_name)
+            }
+        })
+    }
+
+    fn fail_closed_if_pte_has_contract(
+        &mut self,
+        pte: &PortableTypeExpr,
+        rec_name: &str,
+        field_name: &str,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if self.portable_type_expr_has_contract_anywhere(pte, 0, budget, span)? {
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot validate constant default on field `{}` of record `{}` against type containing a `where` contract",
+                    field_name, rec_name
+                ),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_portable_const_against_expected_pte(
+        &mut self,
+        val: &PortableConst,
+        expected_pte: &PortableTypeExpr,
+        rec_name: &str,
+        field_name: &str,
+        depth: usize,
+        budget: &mut usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        if depth > MAX_RECORD_DEFAULT_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Default value of field `{}` in record `{}` exceeded maximum nesting depth ({})",
+                    field_name, rec_name, MAX_RECORD_DEFAULT_DEPTH
+                ),
+                span,
+            ));
+        }
+        self.charge_record_default_pte_budget(budget, 1, span)?;
+        self.check_expected_pte_not_contract(expected_pte, rec_name, field_name, budget, span)?;
+        let resolved = self.peel_alias_portable_type_expr(expected_pte, false, 0, budget, span)?;
+        match (val, &resolved) {
+            (PortableConst::Tuple(xs), PortableTypeExpr::Tuple(ts)) if xs.len() == ts.len() => {
+                for (x, t) in xs.iter().zip(ts.iter()) {
+                    self.validate_portable_const_against_expected_pte(
+                        x,
+                        t,
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            (PortableConst::List(xs), PortableTypeExpr::List(t)) => {
+                for x in xs {
+                    self.validate_portable_const_against_expected_pte(
+                        x,
+                        t,
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            (PortableConst::List(xs), PortableTypeExpr::Named(n, args))
+                if n == "List" && args.len() == 1 =>
+            {
+                for x in xs {
+                    self.validate_portable_const_against_expected_pte(
+                        x,
+                        &args[0],
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            (PortableConst::Map(entries), PortableTypeExpr::Named(n, args))
+                if n == "Map" && args.len() == 2 =>
+            {
+                for (k, v) in entries {
+                    self.validate_portable_const_against_expected_pte(
+                        k,
+                        &args[0],
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?;
+                    self.validate_portable_const_against_expected_pte(
+                        v,
+                        &args[1],
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            (PortableConst::Set(xs), PortableTypeExpr::Named(n, args))
+                if n == "Set" && args.len() == 1 =>
+            {
+                for x in xs {
+                    self.validate_portable_const_against_expected_pte(
+                        x,
+                        &args[0],
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            (PortableConst::Label(ctor_name), PortableTypeExpr::Named(exp_name, _)) => {
+                let confirmed_nullary = match self.lookup_record_default_expected_type_def(exp_name)
+                {
+                    Some(TypeDef::Adt(adt)) if !(adt.is_opaque && adt.sealed) => {
+                        matches!(adt.constructors.get(ctor_name), Some(None))
+                    }
+                    None => matches!(
+                        (
+                            crate::common::nominal_display_name(exp_name),
+                            ctor_name.as_str()
+                        ),
+                        ("Option", "None") | ("Ordering", "LT" | "EQ" | "GT")
+                    ),
+                    _ => false,
+                };
+                if !confirmed_nullary {
+                    self.fail_closed_if_pte_has_contract(
+                        &resolved,
+                        rec_name,
+                        field_name,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            (PortableConst::CtorApp(ctor_name, inner), PortableTypeExpr::Named(exp_name, args)) => {
+                let payload_cost = self
+                    .lookup_record_default_expected_type_def(exp_name)
+                    .and_then(|def| match def {
+                        TypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) => adt
+                            .constructors
+                            .get(ctor_name)
+                            .and_then(|opt| opt.as_ref())
+                            .map(|pte| {
+                                super::cost::portable_type_expr_cost_capped(
+                                    pte,
+                                    (*budget).saturating_add(1),
+                                )
+                            }),
+                        _ => None,
+                    });
+                let raw_payload = if let Some(cost) = payload_cost {
+                    self.charge_record_default_pte_budget(budget, cost, span)?;
+                    self.lookup_record_default_expected_type_def(exp_name)
+                        .and_then(|def| match def {
+                            TypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) => {
+                                adt.constructors.get(ctor_name).and_then(|opt| opt.clone())
+                            }
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                if let Some(payload_pte) = raw_payload {
+                    let inst =
+                        self.subst_portable_type_expr(&payload_pte, args, 0, budget, span)?;
+                    self.validate_portable_const_against_expected_pte(
+                        inner,
+                        &inst,
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        budget,
+                        span,
+                    )?;
+                } else {
+                    self.fail_closed_if_pte_has_contract(
+                        &resolved,
+                        rec_name,
+                        field_name,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            (
+                PortableConst::NominalRecord(_, fs),
+                PortableTypeExpr::Record {
+                    fields: exp_fields, ..
+                },
+            ) => {
+                for (k, v) in fs {
+                    if let Some((_, exp_ft)) = exp_fields.iter().find(|(ek, _)| ek == k) {
+                        self.validate_portable_const_against_expected_pte(
+                            v,
+                            exp_ft,
+                            rec_name,
+                            field_name,
+                            depth + 1,
+                            budget,
+                            span,
+                        )?;
+                    } else {
+                        self.fail_closed_if_pte_has_contract(
+                            &resolved,
+                            rec_name,
+                            field_name,
+                            budget,
+                            span,
+                        )?;
+                    }
+                }
+            }
+            (
+                PortableConst::NominalRecord(_, fs),
+                PortableTypeExpr::Named(exp_name, args),
+            ) => {
+                let fields_cost = match self.lookup_record_default_expected_type_def(exp_name) {
+                    Some(TypeDef::Record(rdef))
+                        if !(rdef.is_opaque && rdef.sealed) && rdef.contract.is_none() =>
+                    {
+                        Some(super::cost::record_fields_cost_capped(
+                            &rdef.fields,
+                            (*budget).saturating_add(1),
+                        ))
+                    }
+                    _ => None,
+                };
+                let rdef_fields = if let Some(cost) = fields_cost {
+                    self.charge_record_default_pte_budget(budget, cost, span)?;
+                    match self.lookup_record_default_expected_type_def(exp_name) {
+                        Some(TypeDef::Record(rdef))
+                            if !(rdef.is_opaque && rdef.sealed) && rdef.contract.is_none() =>
+                        {
+                            Some(rdef.fields.clone())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if let Some(rdef_fields) = rdef_fields {
+                    for (k, v) in fs {
+                        if let Some((_, fte)) = rdef_fields.iter().find(|(fk, _)| fk == k) {
+                            let inst =
+                                self.subst_portable_type_expr(fte, args, 0, budget, span)?;
+                            self.validate_portable_const_against_expected_pte(
+                                v,
+                                &inst,
+                                rec_name,
+                                field_name,
+                                depth + 1,
+                                budget,
+                                span,
+                            )?;
+                        } else {
+                            self.fail_closed_if_pte_has_contract(
+                                &resolved,
+                                rec_name,
+                                field_name,
+                                budget,
+                                span,
+                            )?;
+                        }
+                    }
+                } else {
+                    self.fail_closed_if_pte_has_contract(
+                        &resolved,
+                        rec_name,
+                        field_name,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            (
+                PortableConst::StructVariant(ctor_name, fs),
+                PortableTypeExpr::Named(exp_name, args),
+            ) => {
+                let payload_cost = self
+                    .lookup_record_default_expected_type_def(exp_name)
+                    .and_then(|def| match def {
+                        TypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) => adt
+                            .constructors
+                            .get(ctor_name)
+                            .and_then(|opt| opt.as_ref())
+                            .map(|pte| {
+                                super::cost::portable_type_expr_cost_capped(
+                                    pte,
+                                    (*budget).saturating_add(1),
+                                )
+                            }),
+                        _ => None,
+                    });
+                let raw_payload = if let Some(cost) = payload_cost {
+                    self.charge_record_default_pte_budget(budget, cost, span)?;
+                    self.lookup_record_default_expected_type_def(exp_name)
+                        .and_then(|def| match def {
+                            TypeDef::Adt(adt) if !(adt.is_opaque && adt.sealed) => {
+                                adt.constructors.get(ctor_name).and_then(|opt| opt.clone())
+                            }
+                            _ => None,
+                        })
+                } else {
+                    None
+                };
+                if let Some(payload_pte) = raw_payload {
+                    let inst =
+                        self.subst_portable_type_expr(&payload_pte, args, 0, budget, span)?;
+                    self.check_expected_pte_not_contract(
+                        &inst,
+                        rec_name,
+                        field_name,
+                        budget,
+                        span,
+                    )?;
+                    if let PortableTypeExpr::Record {
+                        fields: exp_fields, ..
+                    } = self.peel_alias_portable_type_expr(&inst, false, 0, budget, span)?
+                    {
+                        for (k, v) in fs {
+                            if let Some((_, exp_ft)) = exp_fields.iter().find(|(ek, _)| ek == k) {
+                                self.validate_portable_const_against_expected_pte(
+                                    v,
+                                    exp_ft,
+                                    rec_name,
+                                    field_name,
+                                    depth + 1,
+                                    budget,
+                                    span,
+                                )?;
+                            } else {
+                                self.fail_closed_if_pte_has_contract(
+                                    &inst,
+                                    rec_name,
+                                    field_name,
+                                    budget,
+                                    span,
+                                )?;
+                                self.fail_closed_if_pte_has_contract(
+                                    &resolved,
+                                    rec_name,
+                                    field_name,
+                                    budget,
+                                    span,
+                                )?;
+                            }
+                        }
+                    } else {
+                        self.fail_closed_if_pte_has_contract(
+                            &inst,
+                            rec_name,
+                            field_name,
+                            budget,
+                            span,
+                        )?;
+                        self.fail_closed_if_pte_has_contract(
+                            &resolved,
+                            rec_name,
+                            field_name,
+                            budget,
+                            span,
+                        )?;
+                    }
+                } else {
+                    self.fail_closed_if_pte_has_contract(
+                        &resolved,
+                        rec_name,
+                        field_name,
+                        budget,
+                        span,
+                    )?;
+                }
+            }
+            _ => {
+                self.fail_closed_if_pte_has_contract(
+                    &resolved,
+                    rec_name,
+                    field_name,
+                    budget,
+                    span,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn precheck_record_default_expr<'a>(
+        &mut self,
+        expr: &Spanned<SST>,
+        rec_name: &str,
+        field_name: &str,
+        pending_block_records: Option<&PendingBlockRecordDecls<'a>>,
+        depth: usize,
+        budget: &mut usize,
+        pte_budget: &mut usize,
+    ) -> Result<(), Syntax> {
+        if depth > MAX_RECORD_DEFAULT_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Default value of field `{}` in record `{}` exceeded maximum nesting depth ({})",
+                    field_name, rec_name, MAX_RECORD_DEFAULT_DEPTH
+                ),
+                &expr.span,
+            ));
+        }
+        self.charge_record_default_precheck_budget(budget, 1, rec_name, field_name, &expr.span)?;
+
+        match &expr.item {
+            SST::Base(Base::Lit(Lit::Regex(_))) => Err(Syntax::error(
+                &format!(
+                    "Regex literals are not allowed in default value of field `{}` in record `{}`",
+                    field_name, rec_name
+                ),
+                &expr.span,
+            )),
+            SST::Base(Base::Lit(Lit::String(s) | Lit::Keyword(s))) => {
+                let extra = s.len() / 64;
+                self.charge_record_default_precheck_budget(
+                    budget,
+                    extra,
+                    rec_name,
+                    field_name,
+                    &expr.span,
+                )
+            }
+            SST::Base(Base::Lit(_)) => Ok(()),
+            SST::Base(Base::UnaryOp(UnaryOp::Neg | UnaryOp::Pos, inner)) => match &inner.item {
+                SST::Base(Base::Lit(
+                    Lit::Integer(_) | Lit::Float(_) | Lit::Rat(_) | Lit::Decimal(_),
+                )) => Ok(()),
+                _ => Err(Syntax::error(
+                    &format!(
+                        "Unary numeric operators in default value of field `{}` in record `{}` may only wrap numeric literals",
+                        field_name, rec_name
+                    ),
+                    &expr.span,
+                )),
+            },
+            SST::Base(Base::Tuple(xs) | Base::List(xs)) => {
+                for x in xs {
+                    self.precheck_record_default_expr(
+                        x,
+                        rec_name,
+                        field_name,
+                        pending_block_records,
+                        depth + 1,
+                        budget,
+                        pte_budget,
+                    )?;
+                }
+                Ok(())
+            }
+            SST::Base(Base::Label(_, ctor_name)) => {
+                let Some(adt_name) = self.scopes.ctor_to_adt.get(ctor_name).cloned() else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                            ctor_name, field_name, rec_name
+                        ),
+                        &expr.span,
+                    ));
+                };
+                let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(&adt_name) else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                            ctor_name, field_name, rec_name
+                        ),
+                        &expr.span,
+                    ));
+                };
+                if adt.is_opaque || adt.sealed {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot construct opaque ADT `{}` inside default value of field `{}` in record `{}`",
+                            adt.name, field_name, rec_name
+                        ),
+                        &expr.span,
+                    ));
+                }
+                match adt.constructors.get(ctor_name) {
+                    Some(None) => Ok(()),
+                    Some(Some(_)) => Err(Syntax::error(
+                        &format!(
+                            "Constructor `{}` requires a payload argument in default value of field `{}` in record `{}`",
+                            ctor_name, field_name, rec_name
+                        ),
+                        &expr.span,
+                    )),
+                    None => Err(Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                            ctor_name, field_name, rec_name
+                        ),
+                        &expr.span,
+                    )),
+                }
+            }
+            SST::Base(Base::Call(fun, arg)) => match &fun.item {
+                SST::Base(Base::Builtin(
+                    Builtin::BytesEmpty | Builtin::MapEmpty | Builtin::SetEmpty,
+                )) => {
+                    if matches!(&arg.item, SST::Base(Base::Lit(Lit::Unit))) {
+                        Ok(())
+                    } else {
+                        Err(Syntax::error(
+                            &format!(
+                                "Expected `()` argument in constant container/bytes default of field `{}` in record `{}`",
+                                field_name, rec_name
+                            ),
+                            &arg.span,
+                        ))
+                    }
+                }
+                SST::Base(Base::Builtin(Builtin::MapFrom)) => match &arg.item {
+                    SST::Base(Base::List(pairs)) => {
+                        for pair in pairs {
+                            match &pair.item {
+                                SST::Base(Base::Tuple(kv)) if kv.len() == 2 => {
+                                    self.precheck_record_default_expr(
+                                        &kv[0],
+                                        rec_name,
+                                        field_name,
+                                        pending_block_records,
+                                        depth + 1,
+                                        budget,
+                                        pte_budget,
+                                    )?;
+                                    self.precheck_record_default_expr(
+                                        &kv[1],
+                                        rec_name,
+                                        field_name,
+                                        pending_block_records,
+                                        depth + 1,
+                                        budget,
+                                        pte_budget,
+                                    )?;
+                                }
+                                _ => {
+                                    return Err(Syntax::error(
+                                        &format!(
+                                            "Non-constant map literal entry in default value of field `{}` in record `{}`",
+                                            field_name, rec_name
+                                        ),
+                                        &pair.span,
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Syntax::error(
+                        &format!(
+                            "Non-constant `map-from` call in default value of field `{}` in record `{}`",
+                            field_name, rec_name
+                        ),
+                        &expr.span,
+                    )),
+                },
+                SST::Base(Base::Builtin(Builtin::SetFrom)) => match &arg.item {
+                    SST::Base(Base::List(items)) => {
+                        for item in items {
+                            self.precheck_record_default_expr(
+                                item,
+                                rec_name,
+                                field_name,
+                                pending_block_records,
+                                depth + 1,
+                                budget,
+                                pte_budget,
+                            )?;
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Syntax::error(
+                        &format!(
+                            "Non-constant `set-from` call in default value of field `{}` in record `{}`",
+                            field_name, rec_name
+                        ),
+                        &expr.span,
+                    )),
+                },
+                SST::Base(Base::Label(_, ctor_name)) => {
+                    let Some(adt_name) = self.scopes.ctor_to_adt.get(ctor_name).cloned() else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                                ctor_name, field_name, rec_name
+                            ),
+                            &fun.span,
+                        ));
+                    };
+                    let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(&adt_name) else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                                ctor_name, field_name, rec_name
+                            ),
+                            &fun.span,
+                        ));
+                    };
+                    if adt.is_opaque || adt.sealed {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot construct opaque ADT `{}` inside default value of field `{}` in record `{}`",
+                                adt.name, field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                    let payload_cost = match adt.constructors.get(ctor_name) {
+                        Some(Some(payload_pte)) => Some(super::cost::portable_type_expr_cost_capped(
+                            payload_pte,
+                            (*pte_budget).saturating_add(1),
+                        )),
+                        Some(None) => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Nullary constructor `{}` does not accept an argument in default value of field `{}` in record `{}`",
+                                    ctor_name, field_name, rec_name
+                                ),
+                                &expr.span,
+                            ));
+                        }
+                        None => {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                                    ctor_name, field_name, rec_name
+                                ),
+                                &fun.span,
+                            ));
+                        }
+                    };
+                    if let Some(cost) = payload_cost {
+                        self.charge_record_default_pte_budget(pte_budget, cost, &expr.span)?;
+                        let payload_pte = match self.scopes.type_defs.get(&adt_name) {
+                            Some(TypeDef::Adt(adt)) => adt
+                                .constructors
+                                .get(ctor_name)
+                                .and_then(|opt| opt.as_ref())
+                                .cloned(),
+                            _ => None,
+                        };
+                        if let Some(payload_pte) = payload_pte {
+                            self.check_expected_pte_not_contract(
+                                &payload_pte,
+                                rec_name,
+                                field_name,
+                                pte_budget,
+                                &expr.span,
+                            )?;
+                        }
+                    }
+                    self.precheck_record_default_expr(
+                        arg,
+                        rec_name,
+                        field_name,
+                        pending_block_records,
+                        depth + 1,
+                        budget,
+                        pte_budget,
+                    )
+                }
+                _ => Err(Syntax::error(
+                    &format!(
+                        "Arbitrary function calls are not allowed in default value of field `{}` in record `{}` (only constant literals, containers, `bytes-empty ()`, and non-opaque contract-free constructors are allowed)",
+                        field_name, rec_name
+                    ),
+                    &expr.span,
+                )),
+            },
+            SST::Base(Base::NominalRecord(inner_name, fs)) => {
+                if let Some(TypeDef::Record(rdef)) = self.scopes.type_defs.get(inner_name) {
+                    if rdef.is_opaque || rdef.sealed {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot construct opaque record `{}` inside default value of field `{}` in record `{}`",
+                                inner_name, field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                    if rdef.contract.is_some() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot construct record `{}` with a `where` contract inside default value of field `{}` in record `{}`",
+                                inner_name, field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                } else if let Some(adt_name) = self.scopes.ctor_to_adt.get(inner_name).cloned() {
+                    let payload_cost = if let Some(TypeDef::Adt(adt)) =
+                        self.scopes.type_defs.get(&adt_name)
+                    {
+                        if adt.is_opaque || adt.sealed {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot construct opaque ADT `{}` inside default value of field `{}` in record `{}`",
+                                    adt.name, field_name, rec_name
+                                ),
+                                &expr.span,
+                            ));
+                        }
+                        adt.constructors
+                            .get(inner_name)
+                            .and_then(|opt| opt.as_ref())
+                            .map(|pte| {
+                                super::cost::portable_type_expr_cost_capped(
+                                    pte,
+                                    (*pte_budget).saturating_add(1),
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                    if let Some(cost) = payload_cost {
+                        self.charge_record_default_pte_budget(pte_budget, cost, &expr.span)?;
+                        let payload_pte = match self.scopes.type_defs.get(&adt_name) {
+                            Some(TypeDef::Adt(adt)) => adt
+                                .constructors
+                                .get(inner_name)
+                                .and_then(|opt| opt.as_ref())
+                                .cloned(),
+                            _ => None,
+                        };
+                        if let Some(payload_pte) = payload_pte {
+                            self.check_expected_pte_not_contract(
+                                &payload_pte,
+                                rec_name,
+                                field_name,
+                                pte_budget,
+                                &expr.span,
+                            )?;
+                        }
+                    }
+                }
+                for (_, val) in fs {
+                    self.precheck_record_default_expr(
+                        val,
+                        rec_name,
+                        field_name,
+                        pending_block_records,
+                        depth + 1,
+                        budget,
+                        pte_budget,
+                    )?;
+                }
+                Ok(())
+            }
+            SST::Base(Base::NominalRecordDefaults(inner_name, fs)) => {
+                if let Some(TypeDef::Record(rdef)) = self.scopes.type_defs.get(inner_name) {
+                    let inner_qname = rdef.qualified_name.clone();
+                    let is_opaque = rdef.is_opaque;
+                    let sealed = rdef.sealed;
+                    let has_contract = rdef.contract.is_some();
+                    let has_defaults = !rdef.defaults.is_empty();
+                    if is_opaque || sealed {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot construct opaque record `{}` inside default value of field `{}` in record `{}`",
+                                inner_name, field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                    if has_contract {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot construct record `{}` with a `where` contract inside default value of field `{}` in record `{}`",
+                                inner_name, field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                    if self.scopes.visiting_record_defaults.contains(&inner_qname) {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cyclic record field default involving record `{}`",
+                                inner_name
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                    if !has_defaults {
+                        if let Some((pending_td, pending_span)) = pending_block_records
+                            .and_then(|m| m.get(&inner_qname))
+                            .copied()
+                        {
+                            self.validate_and_lower_record_defaults(
+                                pending_td,
+                                &inner_qname,
+                                pending_block_records,
+                                depth + 1,
+                                pending_span,
+                            )?;
+                        }
+                    }
+                } else if self.is_struct_variant_ctor(inner_name) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot use default field fill `..` on ADT struct variant `{}`",
+                            inner_name
+                        ),
+                        &expr.span,
+                    ));
+                }
+                for (_, val) in fs {
+                    self.precheck_record_default_expr(
+                        val,
+                        rec_name,
+                        field_name,
+                        pending_block_records,
+                        depth + 1,
+                        budget,
+                        pte_budget,
+                    )?;
+                }
+                Ok(())
+            }
+            SST::Base(Base::Symbol(sym)) => {
+                let name = self
+                    .scopes
+                    .symbol_names
+                    .get(sym)
+                    .map(String::as_str)
+                    .unwrap_or("<unknown>");
+                Err(Syntax::error(
+                    &format!(
+                        "Free variable `{}` is not allowed in default value of field `{}` in record `{}` (only constant literals, containers, `bytes-empty ()`, and non-opaque contract-free constructors are allowed)",
+                        name, field_name, rec_name
+                    ),
+                    &expr.span,
+                ))
+            }
+            SST::ScopedLambda(_) => Err(Syntax::error(
+                &format!(
+                    "Closures are not allowed in default value of field `{}` in record `{}` (only constant literals and constructors over constants are allowed)",
+                    field_name, rec_name
+                ),
+                &expr.span,
+            )),
+            SST::Base(Base::DeclareMut(_, _) | Base::MutAssign(_, _)) => Err(Syntax::error(
+                &format!(
+                    "Mutable bindings are not allowed in default value of field `{}` in record `{}`",
+                    field_name, rec_name
+                ),
+                &expr.span,
+            )),
+            SST::Base(Base::Raise(_) | Base::Warn(_) | Base::Defer(_))
+            | SST::ScopedHandle(_)
+            | SST::ScopedRestart(_)
+            | SST::ScopedDefer(_) => Err(Syntax::error(
+                &format!(
+                    "Effectful expressions are not allowed in default value of field `{}` in record `{}`",
+                    field_name, rec_name
+                ),
+                &expr.span,
+            )),
+            _ => Err(Syntax::error(
+                &format!(
+                    "Non-constant expression is not allowed in default value of field `{}` in record `{}` (only constant literals, containers, `bytes-empty ()`, and non-opaque contract-free constructors are allowed)",
+                    field_name, rec_name
+                ),
+                &expr.span,
+            )),
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn lower_record_default_to_portable_const(
+        &mut self,
+        expr: &Spanned<SST>,
+        expected_pte: Option<&PortableTypeExpr>,
+        float_decimal_spans: &HashSet<SpanKey>,
+        rec_name: &str,
+        field_name: &str,
+        depth: usize,
+        node_budget: &mut usize,
+        per_record_budget: &mut usize,
+        pte_budget: &mut usize,
+    ) -> Result<PortableConst, Syntax> {
+        if depth > MAX_RECORD_DEFAULT_DEPTH {
+            return Err(Syntax::error(
+                &format!(
+                    "Default value of field `{}` in record `{}` exceeded maximum nesting depth ({})",
+                    field_name, rec_name, MAX_RECORD_DEFAULT_DEPTH
+                ),
+                &expr.span,
+            ));
+        }
+        self.charge_record_default_const_budget(
+            node_budget,
+            per_record_budget,
+            1,
+            rec_name,
+            field_name,
+            &expr.span,
+        )?;
+
+        if let Some(pte) = expected_pte {
+            self.check_expected_pte_not_contract(
+                pte,
+                rec_name,
+                field_name,
+                pte_budget,
+                &expr.span,
+            )?;
+        }
+        let resolved_pte = match expected_pte {
+            Some(pte) => {
+                Some(self.peel_alias_portable_type_expr(pte, false, 0, pte_budget, &expr.span)?)
+            }
+            None => None,
+        };
+
+        match &expr.item {
+            SST::Base(Base::Lit(lit)) => match lit {
+                Lit::Unit => Ok(PortableConst::Unit),
+                Lit::Boolean(b) => Ok(PortableConst::Bool(*b)),
+                Lit::Integer(n) => Ok(PortableConst::Int(*n)),
+                Lit::Float(f) => Ok(PortableConst::float(*f)),
+                Lit::Rat(r) => Ok(PortableConst::Rat(**r)),
+                Lit::Decimal(pair) => {
+                    if float_decimal_spans.contains(&expr.span.key()) {
+                        Ok(PortableConst::float(pair.1))
+                    } else {
+                        Ok(PortableConst::Rat(pair.0))
+                    }
+                }
+                Lit::String(s) => {
+                    self.charge_record_default_const_budget(
+                        node_budget,
+                        per_record_budget,
+                        s.len() / 64,
+                        rec_name,
+                        field_name,
+                        &expr.span,
+                    )?;
+                    Ok(PortableConst::String(s.clone()))
+                }
+                Lit::Keyword(k) => {
+                    self.charge_record_default_const_budget(
+                        node_budget,
+                        per_record_budget,
+                        k.len() / 64,
+                        rec_name,
+                        field_name,
+                        &expr.span,
+                    )?;
+                    Ok(PortableConst::Keyword(k.clone()))
+                }
+                Lit::Regex(_) => Err(Syntax::error(
+                    &format!(
+                        "Regex literals are not allowed in default value of field `{}` in record `{}`",
+                        field_name, rec_name
+                    ),
+                    &expr.span,
+                )),
+            },
+            SST::Base(Base::UnaryOp(UnaryOp::Neg, inner)) => match &inner.item {
+                SST::Base(Base::Lit(Lit::Integer(n))) => {
+                    let neg = n.checked_neg().ok_or_else(|| {
+                        Syntax::error(
+                            &format!(
+                                "Integer literal overflow in default value of field `{}` in record `{}`",
+                                field_name, rec_name
+                            ),
+                            &expr.span,
+                        )
+                    })?;
+                    Ok(PortableConst::Int(neg))
+                }
+                SST::Base(Base::Lit(Lit::Float(f))) => Ok(PortableConst::float(-*f)),
+                SST::Base(Base::Lit(Lit::Rat(r))) => {
+                    let neg = r.checked_neg().ok_or_else(|| {
+                        Syntax::error(
+                            &format!(
+                                "Rational literal overflow in default value of field `{}` in record `{}`",
+                                field_name, rec_name
+                            ),
+                            &expr.span,
+                        )
+                    })?;
+                    Ok(PortableConst::Rat(neg))
+                }
+                SST::Base(Base::Lit(Lit::Decimal(pair))) => {
+                    if float_decimal_spans.contains(&inner.span.key()) {
+                        Ok(PortableConst::float(-pair.1))
+                    } else {
+                        let neg = pair.0.checked_neg().ok_or_else(|| {
+                            Syntax::error(
+                                &format!(
+                                    "Decimal literal overflow in default value of field `{}` in record `{}`",
+                                    field_name, rec_name
+                                ),
+                                &expr.span,
+                            )
+                        })?;
+                        Ok(PortableConst::Rat(neg))
+                    }
+                }
+                _ => Err(Syntax::error(
+                    &format!(
+                        "Unary `-` in default value of field `{}` in record `{}` may only wrap numeric literals",
+                        field_name, rec_name
+                    ),
+                    &expr.span,
+                )),
+            },
+            SST::Base(Base::UnaryOp(UnaryOp::Pos, inner)) => self
+                .lower_record_default_to_portable_const(
+                    inner,
+                    resolved_pte.as_ref(),
+                    float_decimal_spans,
+                    rec_name,
+                    field_name,
+                    depth + 1,
+                    node_budget,
+                    per_record_budget,
+                    pte_budget,
+                ),
+            SST::Base(Base::Tuple(xs)) => {
+                let elem_ptes = match resolved_pte.as_ref() {
+                    Some(PortableTypeExpr::Tuple(ts)) if ts.len() == xs.len() => Some(ts.as_slice()),
+                    _ => None,
+                };
+                let mut out = Vec::with_capacity(xs.len());
+                for (i, x) in xs.iter().enumerate() {
+                    out.push(self.lower_record_default_to_portable_const(
+                        x,
+                        elem_ptes.and_then(|ts| ts.get(i)),
+                        float_decimal_spans,
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        node_budget,
+                        per_record_budget,
+                        pte_budget,
+                    )?);
+                }
+                Ok(PortableConst::Tuple(out))
+            }
+            SST::Base(Base::List(xs)) => {
+                let elem_pte = match resolved_pte.as_ref() {
+                    Some(PortableTypeExpr::List(t)) => Some(t.as_ref()),
+                    Some(PortableTypeExpr::Named(n, args))
+                        if n == "List" && args.len() == 1 =>
+                    {
+                        Some(&args[0])
+                    }
+                    _ => None,
+                };
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.lower_record_default_to_portable_const(
+                        x,
+                        elem_pte,
+                        float_decimal_spans,
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        node_budget,
+                        per_record_budget,
+                        pte_budget,
+                    )?);
+                }
+                Ok(PortableConst::List(out))
+            }
+            SST::Base(Base::Label(_, ctor_name)) => {
+                let adt_name = self.scopes.ctor_to_adt.get(ctor_name).ok_or_else(|| {
+                    Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                            ctor_name, field_name, rec_name
+                        ),
+                        &expr.span,
+                    )
+                })?;
+                let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(adt_name) else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                            ctor_name, field_name, rec_name
+                        ),
+                        &expr.span,
+                    ));
+                };
+                if adt.is_opaque || adt.sealed {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot construct opaque ADT `{}` inside default value of field `{}` in record `{}`",
+                            adt.name, field_name, rec_name
+                        ),
+                        &expr.span,
+                    ));
+                }
+                self.charge_record_default_const_budget(
+                    node_budget,
+                    per_record_budget,
+                    ctor_name.len() / 64,
+                    rec_name,
+                    field_name,
+                    &expr.span,
+                )?;
+                Ok(PortableConst::Label(ctor_name.clone()))
+            }
+            SST::Base(Base::Call(fun, arg)) => match &fun.item {
+                SST::Base(Base::Builtin(Builtin::BytesEmpty))
+                    if matches!(&arg.item, SST::Base(Base::Lit(Lit::Unit))) =>
+                {
+                    Ok(PortableConst::BytesEmpty)
+                }
+                SST::Base(Base::Builtin(Builtin::MapEmpty))
+                    if matches!(&arg.item, SST::Base(Base::Lit(Lit::Unit))) =>
+                {
+                    Ok(PortableConst::Map(Vec::new()))
+                }
+                SST::Base(Base::Builtin(Builtin::SetEmpty))
+                    if matches!(&arg.item, SST::Base(Base::Lit(Lit::Unit))) =>
+                {
+                    Ok(PortableConst::Set(Vec::new()))
+                }
+                SST::Base(Base::Builtin(Builtin::MapFrom)) => {
+                    let SST::Base(Base::List(pairs)) = &arg.item else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Non-constant `map-from` call in default value of field `{}` in record `{}`",
+                                field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    };
+                    let (k_pte, v_pte) = match resolved_pte.as_ref() {
+                        Some(PortableTypeExpr::Named(n, args))
+                            if n == "Map" && args.len() == 2 =>
+                        {
+                            (Some(&args[0]), Some(&args[1]))
+                        }
+                        _ => (None, None),
+                    };
+                    let mut entries = Vec::with_capacity(pairs.len());
+                    for pair in pairs {
+                        let SST::Base(Base::Tuple(kv)) = &pair.item else {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Non-constant map entry in default value of field `{}` in record `{}`",
+                                    field_name, rec_name
+                                ),
+                                &pair.span,
+                            ));
+                        };
+                        if kv.len() != 2 {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Non-constant map entry in default value of field `{}` in record `{}`",
+                                    field_name, rec_name
+                                ),
+                                &pair.span,
+                            ));
+                        }
+                        let k = self.lower_record_default_to_portable_const(
+                            &kv[0],
+                            k_pte,
+                            float_decimal_spans,
+                            rec_name,
+                            field_name,
+                            depth + 1,
+                            node_budget,
+                            per_record_budget,
+                            pte_budget,
+                        )?;
+                        let v = self.lower_record_default_to_portable_const(
+                            &kv[1],
+                            v_pte,
+                            float_decimal_spans,
+                            rec_name,
+                            field_name,
+                            depth + 1,
+                            node_budget,
+                            per_record_budget,
+                            pte_budget,
+                        )?;
+                        entries.push((k, v));
+                    }
+                    Ok(PortableConst::Map(entries))
+                }
+                SST::Base(Base::Builtin(Builtin::SetFrom)) => {
+                    let SST::Base(Base::List(items)) = &arg.item else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Non-constant `set-from` call in default value of field `{}` in record `{}`",
+                                field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    };
+                    let elem_pte = match resolved_pte.as_ref() {
+                        Some(PortableTypeExpr::Named(n, args))
+                            if n == "Set" && args.len() == 1 =>
+                        {
+                            Some(&args[0])
+                        }
+                        _ => None,
+                    };
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        out.push(self.lower_record_default_to_portable_const(
+                            item,
+                            elem_pte,
+                            float_decimal_spans,
+                            rec_name,
+                            field_name,
+                            depth + 1,
+                            node_budget,
+                            per_record_budget,
+                            pte_budget,
+                        )?);
+                    }
+                    Ok(PortableConst::Set(out))
+                }
+                SST::Base(Base::Label(_, ctor_name)) => {
+                    let adt_name = self.scopes.ctor_to_adt.get(ctor_name).cloned().ok_or_else(|| {
+                        Syntax::error(
+                            &format!(
+                                "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                                ctor_name, field_name, rec_name
+                            ),
+                            &fun.span,
+                        )
+                    })?;
+                    let payload_cost = {
+                        let Some(TypeDef::Adt(adt)) = self.scopes.type_defs.get(&adt_name) else {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Unknown constructor `{}` in default value of field `{}` in record `{}`",
+                                    ctor_name, field_name, rec_name
+                                ),
+                                &fun.span,
+                            ));
+                        };
+                        if adt.is_opaque || adt.sealed {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot construct opaque ADT `{}` inside default value of field `{}` in record `{}`",
+                                    adt.name, field_name, rec_name
+                                ),
+                                &expr.span,
+                            ));
+                        }
+                        adt.constructors
+                            .get(ctor_name)
+                            .and_then(|opt| opt.as_ref())
+                            .map(|pte| {
+                                super::cost::portable_type_expr_cost_capped(
+                                    pte,
+                                    (*pte_budget).saturating_add(1),
+                                )
+                            })
+                    };
+                    let raw_payload_pte = if let Some(cost) = payload_cost {
+                        self.charge_record_default_pte_budget(pte_budget, cost, &expr.span)?;
+                        match self.scopes.type_defs.get(&adt_name) {
+                            Some(TypeDef::Adt(adt)) => adt
+                                .constructors
+                                .get(ctor_name)
+                                .and_then(|opt| opt.as_ref())
+                                .cloned(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    self.charge_record_default_const_budget(
+                        node_budget,
+                        per_record_budget,
+                        ctor_name.len() / 64,
+                        rec_name,
+                        field_name,
+                        &expr.span,
+                    )?;
+                    let inst_payload_pte = match raw_payload_pte {
+                        Some(payload_pte) => {
+                            if let Some(PortableTypeExpr::Named(_, args)) = resolved_pte.as_ref() {
+                                Some(self.subst_portable_type_expr(
+                                    &payload_pte,
+                                    args,
+                                    0,
+                                    pte_budget,
+                                    &expr.span,
+                                )?)
+                            } else {
+                                Some(payload_pte)
+                            }
+                        }
+                        None => None,
+                    };
+                    let lowered_arg = self.lower_record_default_to_portable_const(
+                        arg,
+                        inst_payload_pte.as_ref(),
+                        float_decimal_spans,
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        node_budget,
+                        per_record_budget,
+                        pte_budget,
+                    )?;
+                    Ok(PortableConst::CtorApp(
+                        ctor_name.clone(),
+                        Box::new(lowered_arg),
+                    ))
+                }
+                _ => Err(Syntax::error(
+                    &format!(
+                        "Non-constant call expression in default value of field `{}` in record `{}`",
+                        field_name, rec_name
+                    ),
+                    &expr.span,
+                )),
+            },
+            SST::Base(Base::NominalRecord(inner_name, fs)) => {
+                let rec_fields_cost = match self.scopes.type_defs.get(inner_name) {
+                    Some(TypeDef::Record(rdef)) => {
+                        if rdef.is_opaque || rdef.sealed {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot construct opaque record `{}` inside default value of field `{}` in record `{}`",
+                                    inner_name, field_name, rec_name
+                                ),
+                                &expr.span,
+                            ));
+                        }
+                        if rdef.contract.is_some() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot construct record `{}` with a `where` contract inside default value of field `{}` in record `{}`",
+                                    inner_name, field_name, rec_name
+                                ),
+                                &expr.span,
+                            ));
+                        }
+                        Some(super::cost::record_fields_cost_capped(
+                            &rdef.fields,
+                            (*pte_budget).saturating_add(1),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(fields_cost) = rec_fields_cost {
+                    self.charge_record_default_pte_budget(pte_budget, fields_cost, &expr.span)?;
+                    let rdef_fields = match self.scopes.type_defs.get(inner_name) {
+                        Some(TypeDef::Record(rdef)) => rdef.fields.clone(),
+                        _ => unreachable!(),
+                    };
+                    self.charge_record_default_const_budget(
+                        node_budget,
+                        per_record_budget,
+                        inner_name.len() / 64,
+                        rec_name,
+                        field_name,
+                        &expr.span,
+                    )?;
+                    let type_args = match resolved_pte.as_ref() {
+                        Some(PortableTypeExpr::Named(_, args)) => args.as_slice(),
+                        _ => &[],
+                    };
+                    let exp_rec_fields = match resolved_pte.as_ref() {
+                        Some(PortableTypeExpr::Record { fields, .. }) => Some(fields.as_slice()),
+                        _ => None,
+                    };
+                    let mut out_fs = Vec::with_capacity(fs.len());
+                    for (k, v) in fs {
+                        self.charge_record_default_const_budget(
+                            node_budget,
+                            per_record_budget,
+                            1usize.saturating_add(k.len() / 64),
+                            rec_name,
+                            field_name,
+                            &v.span,
+                        )?;
+                        let child_pte = match rdef_fields.iter().find(|(fk, _)| fk == k) {
+                            Some((_, fte)) => Some(self.subst_portable_type_expr(
+                                fte,
+                                type_args,
+                                0,
+                                pte_budget,
+                                &v.span,
+                            )?),
+                            None => None,
+                        };
+                        let lowered = self.lower_record_default_to_portable_const(
+                            v,
+                            child_pte.as_ref(),
+                            float_decimal_spans,
+                            rec_name,
+                            field_name,
+                            depth + 1,
+                            node_budget,
+                            per_record_budget,
+                            pte_budget,
+                        )?;
+                        if let Some((_, exp_ft)) =
+                            exp_rec_fields.and_then(|efs| efs.iter().find(|(ek, _)| ek == k))
+                        {
+                            self.validate_portable_const_against_expected_pte(
+                                &lowered,
+                                exp_ft,
+                                rec_name,
+                                field_name,
+                                depth + 1,
+                                pte_budget,
+                                &v.span,
+                            )?;
+                        }
+                        out_fs.push((k.clone(), lowered));
+                    }
+                    return Ok(PortableConst::NominalRecord(inner_name.clone(), out_fs));
+                }
+                if let Some(adt_name) = self.scopes.ctor_to_adt.get(inner_name).cloned() {
+                    let adt_payload_cost = match self.scopes.type_defs.get(&adt_name) {
+                        Some(TypeDef::Adt(adt)) => {
+                            if adt.is_opaque || adt.sealed {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Cannot construct opaque ADT `{}` inside default value of field `{}` in record `{}`",
+                                        adt.name, field_name, rec_name
+                                    ),
+                                    &expr.span,
+                                ));
+                            }
+                            Some(
+                                adt.constructors
+                                    .get(inner_name)
+                                    .and_then(|opt| opt.as_ref())
+                                    .map(|pte| {
+                                        super::cost::portable_type_expr_cost_capped(
+                                            pte,
+                                            (*pte_budget).saturating_add(1),
+                                        )
+                                    }),
+                            )
+                        }
+                        _ => None,
+                    };
+                    if let Some(opt_payload_cost) = adt_payload_cost {
+                        let raw_payload_pte = if let Some(cost) = opt_payload_cost {
+                            self.charge_record_default_pte_budget(pte_budget, cost, &expr.span)?;
+                            match self.scopes.type_defs.get(&adt_name) {
+                                Some(TypeDef::Adt(adt)) => adt
+                                    .constructors
+                                    .get(inner_name)
+                                    .and_then(|opt| opt.as_ref())
+                                    .cloned(),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        self.charge_record_default_const_budget(
+                            node_budget,
+                            per_record_budget,
+                            inner_name.len() / 64,
+                            rec_name,
+                            field_name,
+                            &expr.span,
+                        )?;
+                        let type_args = match resolved_pte.as_ref() {
+                            Some(PortableTypeExpr::Named(_, args)) => args.as_slice(),
+                            _ => &[],
+                        };
+                        let payload_fields: Option<Vec<(String, PortableTypeExpr)>> =
+                            match raw_payload_pte {
+                                Some(payload_pte) => {
+                                    let inst = self.subst_portable_type_expr(
+                                        &payload_pte,
+                                        type_args,
+                                        0,
+                                        pte_budget,
+                                        &expr.span,
+                                    )?;
+                                    self.check_expected_pte_not_contract(
+                                        &inst,
+                                        rec_name,
+                                        field_name,
+                                        pte_budget,
+                                        &expr.span,
+                                    )?;
+                                    match self.peel_alias_portable_type_expr(
+                                        &inst,
+                                        false,
+                                        0,
+                                        pte_budget,
+                                        &expr.span,
+                                    )? {
+                                        PortableTypeExpr::Record { fields, .. } => Some(fields),
+                                        _ => None,
+                                    }
+                                }
+                                None => None,
+                            };
+                        let mut out_fs = Vec::with_capacity(fs.len());
+                        for (k, v) in fs {
+                            self.charge_record_default_const_budget(
+                                node_budget,
+                                per_record_budget,
+                                1usize.saturating_add(k.len() / 64),
+                                rec_name,
+                                field_name,
+                                &v.span,
+                            )?;
+                            let child_pte = payload_fields
+                                .as_ref()
+                                .and_then(|pfs| pfs.iter().find(|(fk, _)| fk == k))
+                                .map(|(_, fte)| fte);
+                            let lowered = self.lower_record_default_to_portable_const(
+                                v,
+                                child_pte,
+                                float_decimal_spans,
+                                rec_name,
+                                field_name,
+                                depth + 1,
+                                node_budget,
+                                per_record_budget,
+                                pte_budget,
+                            )?;
+                            out_fs.push((k.clone(), lowered));
+                        }
+                        return Ok(PortableConst::StructVariant(inner_name.clone(), out_fs));
+                    }
+                }
+                Err(Syntax::error(
+                    &format!(
+                        "Unknown record `{}` inside default value of field `{}` in record `{}`",
+                        inner_name, field_name, rec_name
+                    ),
+                    &expr.span,
+                ))
+            }
+            SST::Base(Base::NominalRecordDefaults(inner_name, fs)) => {
+                let fields_cost = match self.scopes.type_defs.get(inner_name) {
+                    Some(TypeDef::Record(rdef)) => {
+                        if rdef.is_opaque || rdef.sealed {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot construct opaque record `{}` inside default value of field `{}` in record `{}`",
+                                    inner_name, field_name, rec_name
+                                ),
+                                &expr.span,
+                            ));
+                        }
+                        if rdef.contract.is_some() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Cannot construct record `{}` with a `where` contract inside default value of field `{}` in record `{}`",
+                                    inner_name, field_name, rec_name
+                                ),
+                                &expr.span,
+                            ));
+                        }
+                        super::cost::record_fields_cost_capped(
+                            &rdef.fields,
+                            (*pte_budget).saturating_add(1),
+                        )
+                    }
+                    _ => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unknown record `{}` inside default value of field `{}` in record `{}`",
+                                inner_name, field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                };
+                self.charge_record_default_pte_budget(pte_budget, fields_cost, &expr.span)?;
+                let (rdef_fields, rdef_defaults) = match self.scopes.type_defs.get(inner_name) {
+                    Some(TypeDef::Record(rdef)) => (rdef.fields.clone(), Arc::clone(&rdef.defaults)),
+                    _ => unreachable!(),
+                };
+                self.charge_record_default_const_budget(
+                    node_budget,
+                    per_record_budget,
+                    inner_name.len() / 64,
+                    rec_name,
+                    field_name,
+                    &expr.span,
+                )?;
+                let type_args = match resolved_pte.as_ref() {
+                    Some(PortableTypeExpr::Named(_, args)) => args.as_slice(),
+                    _ => &[],
+                };
+                let exp_rec_fields = match resolved_pte.as_ref() {
+                    Some(PortableTypeExpr::Record { fields, .. }) => Some(fields.as_slice()),
+                    _ => None,
+                };
+                let mut seen: HashSet<&str> = HashSet::new();
+                let mut out_fs =
+                    Vec::with_capacity(rdef_fields.len().min((*node_budget).min(*per_record_budget)));
+                for (k, v) in fs {
+                    seen.insert(k.as_str());
+                    self.charge_record_default_const_budget(
+                        node_budget,
+                        per_record_budget,
+                        1usize.saturating_add(k.len() / 64),
+                        rec_name,
+                        field_name,
+                        &v.span,
+                    )?;
+                    let child_pte = match rdef_fields.iter().find(|(fk, _)| fk == k) {
+                        Some((_, fte)) => Some(self.subst_portable_type_expr(
+                            fte,
+                            type_args,
+                            0,
+                            pte_budget,
+                            &v.span,
+                        )?),
+                        None => None,
+                    };
+                    let lowered = self.lower_record_default_to_portable_const(
+                        v,
+                        child_pte.as_ref(),
+                        float_decimal_spans,
+                        rec_name,
+                        field_name,
+                        depth + 1,
+                        node_budget,
+                        per_record_budget,
+                        pte_budget,
+                    )?;
+                    if let Some((_, exp_ft)) =
+                        exp_rec_fields.and_then(|efs| efs.iter().find(|(ek, _)| ek == k))
+                    {
+                        self.validate_portable_const_against_expected_pte(
+                            &lowered,
+                            exp_ft,
+                            rec_name,
+                            field_name,
+                            depth + 1,
+                            pte_budget,
+                            &v.span,
+                        )?;
+                    }
+                    out_fs.push((k.clone(), lowered));
+                }
+                for (fname, fte) in &rdef_fields {
+                    if seen.contains(fname.as_str()) {
+                        continue;
+                    }
+                    let Some(def_const) = rdef_defaults.get(fname) else {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Missing required field `{}` in nested record `{}` inside default value of field `{}` in record `{}`",
+                                fname, inner_name, field_name, rec_name
+                            ),
+                            &expr.span,
+                        ));
+                    };
+                    let sub_depth = def_const.max_depth_capped(MAX_RECORD_DEFAULT_DEPTH);
+                    if depth.saturating_add(1).saturating_add(sub_depth) > MAX_RECORD_DEFAULT_DEPTH
+                    {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Default value of field `{}` in record `{}` exceeded maximum nesting depth ({})",
+                                field_name, rec_name, MAX_RECORD_DEFAULT_DEPTH
+                            ),
+                            &expr.span,
+                        ));
+                    }
+                    let key_cost = 1usize.saturating_add(fname.len() / 64);
+                    self.charge_record_default_const_budget(
+                        node_budget,
+                        per_record_budget,
+                        key_cost,
+                        rec_name,
+                        field_name,
+                        &expr.span,
+                    )?;
+                    let limit = (*node_budget)
+                        .min(*per_record_budget)
+                        .min(self.limits.record_default_const_budget)
+                        .min(super::MAX_UNIFY_STEPS.saturating_sub(self.limits.unify_steps));
+                    let sub_cost = def_const.cost_capped(limit.saturating_add(1));
+                    self.charge_record_default_const_budget(
+                        node_budget,
+                        per_record_budget,
+                        sub_cost,
+                        rec_name,
+                        field_name,
+                        &expr.span,
+                    )?;
+                    if !type_args.is_empty() {
+                        let inst_ft = self.subst_portable_type_expr(
+                            fte,
+                            type_args,
+                            0,
+                            pte_budget,
+                            &expr.span,
+                        )?;
+                        self.validate_portable_const_against_expected_pte(
+                            def_const,
+                            &inst_ft,
+                            rec_name,
+                            field_name,
+                            depth + 1,
+                            pte_budget,
+                            &expr.span,
+                        )?;
+                    }
+                    if let Some((_, exp_ft)) =
+                        exp_rec_fields.and_then(|efs| efs.iter().find(|(ek, _)| ek == fname))
+                    {
+                        self.validate_portable_const_against_expected_pte(
+                            def_const,
+                            exp_ft,
+                            rec_name,
+                            field_name,
+                            depth + 1,
+                            pte_budget,
+                            &expr.span,
+                        )?;
+                    }
+                    out_fs.push((fname.clone(), (**def_const).clone()));
+                }
+                Ok(PortableConst::NominalRecord(inner_name.clone(), out_fs))
+            }
+            _ => Err(Syntax::error(
+                &format!(
+                    "Non-constant expression in default value of field `{}` in record `{}`",
+                    field_name, rec_name
+                ),
+                &expr.span,
+            )),
+        }
+    }
+
+    /// Validates, type-checks (against skolemized generic parameters under
+    /// `EffectRow::Empty`), and lowers every Variant A constant field default
+    /// declared on `td`, recording the resulting `Arc`-shared `PortableConst`
+    /// map on both `type_defs` and `canonical_type_defs`.
+    #[inline(never)]
+    pub(super) fn validate_and_lower_record_defaults<'a>(
+        &mut self,
+        td: &'a TypeDecl<Spanned<SST>, UniqueSymbol>,
+        qname: &str,
+        pending_block_records: Option<&PendingBlockRecordDecls<'a>>,
+        precheck_depth: usize,
+        span: &Span,
+    ) -> Result<(), Syntax> {
+        let TypeDeclBody::Record { defaults, .. } = &td.body else {
+            return Ok(());
+        };
+        if defaults.is_empty() {
+            return Ok(());
+        }
+        if let Some(TypeDef::Record(existing)) = self.scopes.canonical_type_defs.get(qname) {
+            if !existing.defaults.is_empty() {
+                let shared = Arc::clone(&existing.defaults);
+                if let Some(TypeDef::Record(local_rec)) = self.scopes.type_defs.get_mut(&td.name) {
+                    if local_rec.qualified_name == qname && local_rec.defaults.is_empty() {
+                        local_rec.defaults = shared;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        if self.scopes.visiting_record_defaults.contains(qname) {
+            return Err(Syntax::error(
+                &format!(
+                    "Cyclic record field default involving record `{}`",
+                    td.name
+                ),
+                span,
+            ));
+        }
+        if precheck_depth >= MAX_RECORD_DEFAULT_DEPTH
+            || self.scopes.visiting_record_defaults.len() >= MAX_RECORD_DEFAULT_DEPTH
+        {
+            return Err(Syntax::error(
+                &format!(
+                    "Record field default dependency chain involving `{}` exceeded maximum nesting depth ({})",
+                    td.name, MAX_RECORD_DEFAULT_DEPTH
+                ),
+                span,
+            ));
+        }
+        self.scopes.visiting_record_defaults.insert(qname.to_string());
+
+        let res: Result<BTreeMap<String, Arc<PortableConst>>, Syntax> = (|| {
+            let mut pte_budget = 4096usize;
+            let fields_cost = match self
+                .scopes
+                .canonical_type_defs
+                .get(qname)
+                .or_else(|| self.scopes.type_defs.get(&td.name))
+            {
+                Some(TypeDef::Record(rdef)) => Some(super::cost::record_fields_cost_capped(
+                    &rdef.fields,
+                    pte_budget.saturating_add(1),
+                )),
+                _ => None,
+            };
+            let field_ptes: Vec<(String, PortableTypeExpr)> = if let Some(cost) = fields_cost {
+                self.charge_record_default_pte_budget(&mut pte_budget, cost, span)?;
+                match self
+                    .scopes
+                    .canonical_type_defs
+                    .get(qname)
+                    .or_else(|| self.scopes.type_defs.get(&td.name))
+                {
+                    Some(TypeDef::Record(rdef)) => rdef.fields.clone(),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
+            let mut per_record_budget = super::MAX_RECORD_DEFAULT_PER_RECORD_COST;
+            let mut lowered_defaults: BTreeMap<String, Arc<PortableConst>> = BTreeMap::new();
+            for (field_name, default_expr) in defaults {
+                let Some((_, field_pte)) = field_ptes.iter().find(|(k, _)| k == field_name) else {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unknown defaulted field `{}` in record `{}`",
+                            field_name, td.name
+                        ),
+                        &default_expr.span,
+                    ));
+                };
+
+                let mut precheck_budget = MAX_RECORD_DEFAULT_NODES.saturating_mul(4);
+                self.precheck_record_default_expr(
+                    default_expr,
+                    &td.name,
+                    field_name,
+                    pending_block_records,
+                    precheck_depth + 1,
+                    &mut precheck_budget,
+                    &mut pte_budget,
+                )?;
+                self.check_expected_pte_not_contract(
+                    field_pte,
+                    &td.name,
+                    field_name,
+                    &mut pte_budget,
+                    &default_expr.span,
+                )?;
+
+                let sites_snap = self.take_trait_plan_sites();
+                let dec_start = self.trackers.decimal_lit_vars.len();
+                let field_sites_start = self.trackers.field_access_sites.len();
+                let outer_level = self.arena.level;
+                self.arena.level += 1;
+                let wanted_depth_before = self.traits.wanted_stack.len();
+                let decl_mark = self.push_decl_scope();
+                self.push_effect_scope();
+                self.push_wanted_frame();
+
+                let check_res: Result<HashSet<SpanKey>, Syntax> = (|| {
+                    let mut skolem_args = Vec::with_capacity(td.params.len());
+                    for idx in 0..td.params.len() {
+                        skolem_args.push(self.fresh_skolem(&format!("c{}", idx)));
+                    }
+                    let expected_fty = self.resolve_portable_type_expr(
+                        field_pte,
+                        &skolem_args,
+                        None,
+                        &default_expr.span,
+                    )?;
+                    self.check_expr(default_expr, &expected_fty, &EffectRow::Empty)?;
+                    let (wanted, smartmatches, tuple_indices) = self.pop_wanted_frame();
+                    if !wanted.is_empty() || !smartmatches.is_empty() || !tuple_indices.is_empty() {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Default value of field `{}` in record `{}` cannot require trait constraints or deferred resolution",
+                                field_name, td.name
+                            ),
+                            &default_expr.span,
+                        ));
+                    }
+                    let mut float_spans = HashSet::new();
+                    for &(sk, var) in &self.trackers.decimal_lit_vars[dec_start..] {
+                        if matches!(self.prune_ty(&Ty::Var(var)), Ty::Float) {
+                            float_spans.insert(sk);
+                        }
+                    }
+                    Ok(float_spans)
+                })();
+
+                while self.traits.wanted_stack.len() > wanted_depth_before {
+                    self.pop_wanted_frame();
+                }
+                let _ = self.pop_effect_scope();
+                let _ = self.pop_decl_scope(decl_mark, false, None);
+                self.arena.level = outer_level;
+                self.trackers.decimal_lit_vars.truncate(dec_start);
+                self.trackers.field_access_sites.truncate(field_sites_start);
+                self.restore_trait_plan_sites(sites_snap);
+
+                let float_spans = check_res?;
+                let mut node_budget = MAX_RECORD_DEFAULT_NODES;
+                self.charge_record_default_const_budget(
+                    &mut node_budget,
+                    &mut per_record_budget,
+                    field_name.len() / 64,
+                    &td.name,
+                    field_name,
+                    &default_expr.span,
+                )?;
+                let portable_const = self.lower_record_default_to_portable_const(
+                    default_expr,
+                    Some(field_pte),
+                    &float_spans,
+                    &td.name,
+                    field_name,
+                    0,
+                    &mut node_budget,
+                    &mut per_record_budget,
+                    &mut pte_budget,
+                )?;
+                lowered_defaults.insert(field_name.clone(), Arc::new(portable_const));
+            }
+            Ok(lowered_defaults)
+        })();
+
+        self.scopes.visiting_record_defaults.remove(qname);
+        let lowered_defaults = Arc::new(res?);
+
+        if let Some(TypeDef::Record(cdef)) = self.scopes.canonical_type_defs.get_mut(qname) {
+            cdef.defaults = Arc::clone(&lowered_defaults);
+        }
+        if let Some(TypeDef::Record(ldef)) = self.scopes.type_defs.get_mut(&td.name) {
+            if ldef.qualified_name == qname {
+                ldef.defaults = lowered_defaults;
+            }
+        }
         Ok(())
     }
 
@@ -6396,7 +9034,7 @@ impl Unifier {
                 Base::Record(fs) => fs
                     .iter()
                     .all(|(_, v)| self.is_non_expansive_inner(v, local_env, depth + 1, budget)),
-                Base::NominalRecord(name, fs) => {
+                Base::NominalRecord(name, fs) | Base::NominalRecordDefaults(name, fs) => {
                     !self.nominal_record_may_have_contract(name, local_env, budget)
                         && fs.iter().all(|(_, v)| {
                             self.is_non_expansive_inner(v, local_env, depth + 1, budget)
@@ -7159,10 +9797,11 @@ pub(super) fn pattern_has_mut(pat: &Pattern<UniqueSymbol>, muts: &HashSet<Unique
     }
 }
 
-/// Static mutability profile extracted for a [`ScopedModule`] by an iterative,
-/// budgeted SST walk (failing closed if complexity budgets are exceeded).
+/// Static mutability profile extracted for a [`ScopedModule`] or root [`SST`]
+/// by an iterative, budgeted SST walk (failing closed if complexity budgets are
+/// exceeded).
 #[derive(Debug, Clone, Copy, Default)]
-pub(super) struct ModuleMutProfile {
+pub(crate) struct ModuleMutProfile {
     /// `true` iff any `mut` binding is allocated during module initialization
     /// (at top level, in inline submodules, or in control-flow/handler/defer
     /// blocks outside `ScopedLambda`).
@@ -7273,6 +9912,19 @@ pub(super) fn analyze_scoped_module_mut(
     mutable_symbols: &HashSet<UniqueSymbol>,
     is_builtin_std: bool,
 ) -> ModuleMutProfile {
+    analyze_sst_mut_profile(&sm.body.item, &sm.scope, mutable_symbols, is_builtin_std)
+}
+
+/// Iteratively walks a module or root script `body` and `scope` under
+/// [`MAX_SST_WALK_STEPS`] and [`MAX_SST_WALK_DEPTH`] budgets (failing closed
+/// on budget exhaustion) to classify top-level `mut` allocations, top-level
+/// calls/effects, and escaping `mut` factories.
+pub(crate) fn analyze_sst_mut_profile(
+    body: &SST,
+    scope: &crate::construct::scope::Scope,
+    mutable_symbols: &HashSet<UniqueSymbol>,
+    is_builtin_std: bool,
+) -> ModuleMutProfile {
     struct WalkFrame<'a> {
         node: &'a SST,
         depth: usize,
@@ -7297,12 +9949,11 @@ pub(super) fn analyze_scoped_module_mut(
     };
 
     let mut profile = ModuleMutProfile::default();
-    if !debit_scope(&sm.scope, &mut steps) {
+    if !debit_scope(scope, &mut steps) {
         return ModuleMutProfile::fail_closed();
     }
     if !mutable_symbols.is_empty()
-        && sm
-            .scope
+        && scope
             .locals
             .as_slice()
             .iter()
@@ -7312,7 +9963,7 @@ pub(super) fn analyze_scoped_module_mut(
     }
 
     let mut work: Vec<WalkFrame<'_>> = vec![WalkFrame {
-        node: &sm.body.item,
+        node: body,
         depth: 0,
         lambda_depth: 0,
         in_lambda_module: false,
@@ -7664,7 +10315,9 @@ pub(super) fn analyze_scoped_module_mut(
                     });
                 }
                 Base::BinOp(op, l, r) => {
-                    if frame.lambda_depth == 0 && matches!(op, BinOp::SmartMatch) {
+                    if frame.lambda_depth == 0
+                        && matches!(op, BinOp::SmartMatch | BinOp::Equal | BinOp::NotEqual)
+                    {
                         profile.init_executes_call = true;
                     }
                     ensure_push_budget!(2);
@@ -7731,7 +10384,9 @@ pub(super) fn analyze_scoped_module_mut(
                         });
                     }
                 }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                Base::Record(fs)
+                | Base::NominalRecord(_, fs)
+                | Base::NominalRecordDefaults(_, fs) => {
                     ensure_push_budget!(fs.len());
                     for (_, v) in fs {
                         work.push(WalkFrame {
@@ -8034,7 +10689,9 @@ pub(super) fn collect_sst_refs(sst: &Spanned<SST>, refs: &mut HashSet<UniqueSymb
                         stack.push(x);
                     }
                 }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                Base::Record(fs)
+                | Base::NominalRecord(_, fs)
+                | Base::NominalRecordDefaults(_, fs) => {
                     for (_, v) in fs {
                         stack.push(v);
                     }
@@ -8281,6 +10938,7 @@ mod w12a_decls_tests {
             qualified_name: "SecretRec@root.m0".to_string(),
             param_count: 0,
             fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+            defaults: Arc::new(BTreeMap::new()),
             is_opaque: true,
             sealed: true,
             contract: None,
@@ -8328,6 +10986,7 @@ mod w12a_decls_tests {
             qualified_name: open_qname.clone(),
             param_count: 0,
             fields: vec![("a".to_string(), PortableTypeExpr::Int)],
+            defaults: Arc::new(BTreeMap::new()),
             is_opaque: false,
             sealed: false,
             contract: None,
@@ -8364,6 +11023,7 @@ mod w12a_decls_tests {
             qualified_name: sealed_qname.clone(),
             param_count: 0,
             fields: vec![("a".to_string(), PortableTypeExpr::Int)],
+            defaults: Arc::new(BTreeMap::new()),
             is_opaque: true,
             sealed: true,
             contract: None,
@@ -8403,7 +11063,9 @@ mod w12a_decls_tests {
                         collect_ast_type_decl_names(&x.item, out);
                     }
                 }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                Base::Record(fs)
+                | Base::NominalRecord(_, fs)
+                | Base::NominalRecordDefaults(_, fs) => {
                     for (_, v) in fs {
                         collect_ast_type_decl_names(&v.item, out);
                     }
@@ -8504,7 +11166,7 @@ mod w12a_decls_tests {
                     collect_ast_type_decl_names(&a.item, out);
                     collect_ast_type_decl_names(&b.item, out);
                 }
-                Sugar::Keyword(_) | Sugar::Spread(None) | Sugar::TypeReduce(_) | Sugar::EffectRow(_) => {}
+                Sugar::Keyword(_) | Sugar::Spread(None) | Sugar::EffectRow(_) => {}
             },
         }
     }
@@ -8528,8 +11190,8 @@ mod w12a_decls_tests {
             Parser::parse_with_symbols(prelude_expanded, &mut prelude_syms).expect("parse prelude");
         collect_ast_type_decl_names(&prelude_ast.item, &mut declared);
 
-        // Parse all 19 std.* modules and extract every TypeDecl name.
-        assert_eq!(StdMod::ALL.len(), 19);
+        // Parse all 20 std.* modules and extract every TypeDecl name.
+        assert_eq!(StdMod::ALL.len(), 20);
         for which in StdMod::ALL {
             let src = Source::builtin_std(which.raw_source(), which.submod_name());
             let toks = Lexer::lex(src).expect("lex std module");
@@ -8717,6 +11379,7 @@ mod w12a_decls_tests {
             qualified_name: "Rec@root.m0".to_string(),
             param_count: 0,
             fields: Vec::new(),
+            defaults: Arc::new(BTreeMap::new()),
             is_opaque: false,
             sealed: false,
             contract: None,
@@ -8766,5 +11429,77 @@ mod w12a_decls_tests {
             !u.pattern_is_non_expansive(&label_pat, &env, 0, &mut budget),
             "R10-L3: imported label pattern must fail closed when has_shadowed_ctor is true"
         );
+    }
+
+    #[test]
+    fn audit_r3_a_low_1_precharges_alias_target_and_record_fields_before_clone() {
+        let src = Source::source("");
+        let span = Span::point(&src, 0);
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Build a large alias target (cost > 50).
+        let big_target = PortableTypeExpr::Tuple((0..60).map(|_| PortableTypeExpr::Int).collect());
+        u.scopes.canonical_type_defs.insert(
+            "BigAlias".to_string(),
+            TypeDef::Alias {
+                name: "BigAlias".to_string(),
+                qualified_name: "BigAlias".to_string(),
+                param_count: 0,
+                target: big_target,
+            },
+        );
+        // Build a wide record (fields cost > 80).
+        let wide_fields: Vec<(String, PortableTypeExpr)> = (0..50)
+            .map(|i| (format!("f{}", i), PortableTypeExpr::Int))
+            .collect();
+        let wide_rec = TypeDef::Record(crate::compiler::unify::RecordDef {
+            name: "WideRec".to_string(),
+            qualified_name: "WideRec".to_string(),
+            param_count: 0,
+            fields: wide_fields,
+            defaults: Arc::new(BTreeMap::new()),
+            is_opaque: false,
+            sealed: false,
+            contract: None,
+        });
+        u.scopes
+            .canonical_type_defs
+            .insert("WideRec".to_string(), wide_rec.clone());
+        u.scopes.type_defs.insert("WideRec".to_string(), wide_rec);
+
+        // 1. `peel_alias_portable_type_expr` must fail closed before cloning `BigAlias.target`.
+        let alias_ref = PortableTypeExpr::Named("BigAlias".to_string(), Vec::new());
+        let mut tiny_budget = 10usize;
+        let steps_before = u.limits.unify_steps;
+        let err = u
+            .peel_alias_portable_type_expr(&alias_ref, false, 0, &mut tiny_budget, &span)
+            .expect_err("peel_alias_portable_type_expr must reject alias target exceeding budget");
+        assert!(err.reason().contains("complexity limit"));
+        assert!(u.limits.unify_steps > steps_before);
+
+        // 2. `portable_type_expr_has_contract_anywhere` must fail closed before cloning `BigAlias.target`.
+        let mut tiny_budget2 = 10usize;
+        let err2 = u
+            .portable_type_expr_has_contract_anywhere(&alias_ref, 0, &mut tiny_budget2, &span)
+            .expect_err("portable_type_expr_has_contract_anywhere must reject alias target exceeding budget");
+        assert!(err2.reason().contains("complexity limit"));
+
+        // 3. `validate_portable_const_against_expected_pte` must fail closed before cloning `WideRec.fields`.
+        let val = PortableConst::NominalRecord("WideRec".to_string(), Vec::new());
+        let rec_ref = PortableTypeExpr::Named("WideRec".to_string(), Vec::new());
+        let mut tiny_budget3 = 20usize;
+        let err3 = u
+            .validate_portable_const_against_expected_pte(
+                &val,
+                &rec_ref,
+                "Outer",
+                "x",
+                0,
+                &mut tiny_budget3,
+                &span,
+            )
+            .expect_err("validate_portable_const_against_expected_pte must reject WideRec.fields exceeding budget");
+        assert!(err3.reason().contains("complexity limit"));
     }
 }

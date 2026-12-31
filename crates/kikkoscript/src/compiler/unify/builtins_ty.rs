@@ -274,9 +274,17 @@ impl Unifier {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, Ty::Tuple(vec![a.clone(), a]), Ty::Bool)
             }
+            Builtin::ModEuclid => {
+                let n = self.fresh_ty_var(VarKind::Numeric);
+                pure_fn(self, Ty::Tuple(vec![n.clone(), n.clone()]), n)
+            }
             Builtin::Inspect | Builtin::PrimToString => {
                 let a = self.fresh_ty_var(VarKind::Any);
                 pure_fn(self, a, Ty::String)
+            }
+            Builtin::PrimEq => {
+                let a = self.fresh_ty_var(VarKind::Any);
+                curried_fn(self, vec![a.clone(), a], Ty::Bool, None)
             }
             Builtin::OpaqueScopeNew => pure_fn(self, Ty::Unit, Ty::Int),
             Builtin::SealOpaqueRecord | Builtin::SealOpaqueLabel => {
@@ -492,6 +500,10 @@ impl Unifier {
             Builtin::BytesIndexOfFrom | Builtin::BytesLastIndexOfFrom => {
                 let opt = self.option_ty(Ty::Int);
                 curried_fn(self, vec![Ty::Bytes, Ty::Int, Ty::Bytes], opt, None)
+            }
+            Builtin::BytesIndexOfByte | Builtin::BytesLastIndexOfByte => {
+                let opt = self.option_ty(Ty::Int);
+                curried_fn(self, vec![Ty::Int, Ty::Bytes], opt, None)
             }
             Builtin::SecretFromBytes => {
                 let sec = Ty::Named(String::from("Secret-Bytes"), Vec::new());

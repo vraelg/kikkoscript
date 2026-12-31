@@ -1,4 +1,4 @@
-m = mod do
+m = module do
     @pub { run, format-report, mk-continue, mk-abort }
 
     opaque type Coop-Sig =

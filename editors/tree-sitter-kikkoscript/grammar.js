@@ -92,7 +92,8 @@ module.exports = grammar({
       $.label,
       $.list_literal,
       $.set_literal,
-      $.namespaced_map_literal,
+      $.placeholder_lambda,
+      $.placeholder,
       $.tagged_literal,
       $.map_literal,
       $.tuple_or_group,
@@ -165,9 +166,21 @@ module.exports = grammar({
 
     _type_body: $ => choice(
       $.adt_block,
-      $.adt_variants,
+      $.leading_bar_type_body,
       seq($._type_expr, 'where', $._expression),
       $._type_expr,
+    ),
+
+    leading_bar_type_body: $ => prec.right(seq(
+      '|',
+      $.type_bar_branch,
+      repeat(seq(contOp('|'), $.type_bar_branch)),
+      optional(seq('where', $._expression)),
+    )),
+
+    type_bar_branch: $ => choice(
+      prec.right(5, seq($.label, choice($.type_negation, $.type_application, $.type_primary))),
+      prec(4, $._type_non_union_expr),
     ),
 
     adt_block: $ => seq(
@@ -184,13 +197,13 @@ module.exports = grammar({
     adt_variant: $ => prec.right(seq(
       '|',
       $.label,
-      optional(choice($.type_negation, $.type_reduction, $.type_application, $.type_primary)),
+      optional(choice($.type_negation, $.type_application, $.type_primary)),
     )),
 
     adt_variant_cont: $ => prec.right(seq(
       contOp('|'),
       $.label,
-      optional(choice($.type_negation, $.type_reduction, $.type_application, $.type_primary)),
+      optional(choice($.type_negation, $.type_application, $.type_primary)),
     )),
 
     record_declaration: $ => seq(
@@ -200,7 +213,7 @@ module.exports = grammar({
       optional($.type_params),
       '=',
       '{',
-      repeat(choice('\n', seq($._field_name, '::', $._type_expr, optional(',')))),
+      repeat(choice('\n', seq($._field_name, '::', $._type_expr, optional(seq('=', $._expression)), optional(',')))),
       '}',
       optional(seq('where', $._expression)),
     ),
@@ -371,7 +384,7 @@ module.exports = grammar({
       optional(seq('as', choice($._ident, $.label))),
     ),
 
-    type_signature: $ => seq($._ident, '::', $._type_expr),
+    type_signature: $ => seq($._ident, '::', choice('<&>', $._type_expr)),
 
     mut_declaration: $ => seq('mut', $.pattern, '=', repeat('\n'), $._expression),
 
@@ -604,15 +617,15 @@ module.exports = grammar({
       'end',
     ),
 
-    module_expression: $ => seq('mod', $.block),
+    module_expression: $ => seq('module', $.block),
 
     quote_expression: $ => seq(
       'quote',
       choice(
         $.block,
         $.map_literal,
-        $.namespaced_map_literal,
         $.set_literal,
+        $.placeholder_lambda,
         $.tuple_or_group,
         $.list_literal,
       ),
@@ -661,7 +674,8 @@ module.exports = grammar({
       prec.left(9, seq($._expression, choice(
         contOp('*'),
         contOp('/'),
-        contOp('%'),
+        'mod',
+        'rem',
       ), repeat('\n'), $._expression)),
       prec.right(10, seq($._expression, contOp('**'), repeat('\n'), $._expression)),
     ),
@@ -688,7 +702,8 @@ module.exports = grammar({
         $.regex_literal,
         $.list_literal,
         $.set_literal,
-        $.namespaced_map_literal,
+        $.placeholder_lambda,
+        $.placeholder,
         $.tagged_literal,
         $.map_literal,
         $.tuple_or_group,
@@ -726,7 +741,8 @@ module.exports = grammar({
       $.regex_literal,
       $.list_literal,
       $.set_literal,
-      $.namespaced_map_literal,
+      $.placeholder_lambda,
+      $.placeholder,
       $.tagged_literal,
       $.map_literal,
       $.tuple_or_group,
@@ -769,22 +785,15 @@ module.exports = grammar({
       '}',
     ),
 
-    namespaced_map_literal: $ => seq(
-      $.map_namespace_open,
-      repeat(choice(
-        '\n',
-        seq($.discard, optional(',')),
-        seq('..', $._expression, optional(',')),
-        seq($._expression, $._expression, optional(',')),
-      )),
-      '}',
+    placeholder_lambda: $ => seq(
+      '#(',
+      repeat('\n'),
+      $._expression,
+      repeat('\n'),
+      ')',
     ),
 
-    map_namespace_open: _ => token(seq(
-      '#:',
-      /[a-zA-Z_][a-zA-Z0-9_-]*(?:\.[a-zA-Z_][a-zA-Z0-9_-]*)*/,
-      '{',
-    )),
+    placeholder: _ => token(/%(?:1[0-6]|[1-9])?/),
 
     // Inert `.ii` extensible tagged literals (`#inst "..."`, `#uuid "..."`, `#cents -100`, `#ns/tag val`).
     tagged_literal: $ => prec.right(12, seq($.tag_name, optional(choice('-', '+')), $._primary_expression)),
@@ -809,8 +818,18 @@ module.exports = grammar({
       $.label,
       '{',
       repeat('\n'),
-      optional(seq('..', $._expression, optional(','))),
-      repeat(choice('\n', seq($.discard, optional(',')), seq($.record_field, optional(',')))),
+      choice(
+        seq(
+          '..',
+          $._expression,
+          optional(','),
+          repeat(choice('\n', seq($.discard, optional(',')), seq($.record_field, optional(',')))),
+        ),
+        seq(
+          repeat(choice('\n', seq($.discard, optional(',')), seq($.record_field, optional(',')))),
+          optional(seq('..', optional(','), repeat('\n'))),
+        ),
+      ),
       '}',
     ),
 
@@ -850,17 +869,20 @@ module.exports = grammar({
 
     pattern_or: $ => prec.left(1, seq($.pattern, '|', $.pattern)),
 
-    _type_expr: $ => choice(
+    _type_non_union_expr: $ => choice(
       $.type_constraint,
       $.type_effect,
       $.type_function,
-      $.type_union,
       $.type_intersection,
       $.type_has_fields,
       $.type_negation,
-      $.type_reduction,
       $.type_application,
       $.type_primary,
+    ),
+
+    _type_expr: $ => choice(
+      $.type_union,
+      $._type_non_union_expr,
     ),
 
     type_constraint: $ => prec.right(0, seq(
@@ -878,11 +900,6 @@ module.exports = grammar({
     type_has_fields: $ => seq($._ident, 'has', $.type_record),
 
     type_negation: $ => prec.right(4, seq('not', choice($.type_negation, $.type_application, $.type_primary))),
-
-    type_reduction: $ => prec.left(5, seq(
-      choice('[&]', '[|]'),
-      repeat1(choice($.type_negation, $.type_application, $.type_primary)),
-    )),
 
     type_application: $ => prec(5, seq(
       $.label,
@@ -919,7 +936,7 @@ module.exports = grammar({
       ),
     ),
 
-    type_union: $ => prec.left(3, seq($._type_expr, '|', $._type_expr)),
+    type_union: $ => prec.left(3, seq($._type_expr, contOp('|'), $._type_expr)),
 
     type_intersection: $ => prec.left(4, seq($._type_expr, '&', $._type_expr)),
 
@@ -939,7 +956,18 @@ module.exports = grammar({
       $.single_string,
       seq(choice('-', '+'), $.number),
       $.number,
-      seq('(', optional(seq($._type_expr, repeat(seq(',', $._type_expr)), optional(','))), ')'),
+      seq(
+        '(',
+        repeat('\n'),
+        optional(seq(
+          optional('|'),
+          $._type_expr,
+          repeat(seq(',', repeat('\n'), $._type_expr)),
+          optional(','),
+          repeat('\n'),
+        )),
+        ')',
+      ),
       $.type_record,
     ),
 

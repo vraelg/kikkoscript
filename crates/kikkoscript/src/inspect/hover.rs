@@ -408,7 +408,8 @@ fn collect_type_expr_refs(
             | TypeExpr::LitBool(_)
             | TypeExpr::LitInt(_)
             | TypeExpr::LitString(_)
-            | TypeExpr::LitKeyword(_) => {}
+            | TypeExpr::LitKeyword(_)
+            | TypeExpr::InferIntersection => {}
         }
     }
 }
@@ -468,6 +469,45 @@ fn collect_pattern_hovers(
                 }
             }
             Pattern::Typed(inner, ty_expr) => {
+                if is_user_span(&pat.span, user_source) && is_user_span(&inner.span, user_source) {
+                    if let Pattern::Symbol(sym) = &inner.item {
+                        let outer_start = pat.span.start();
+                        if outer_start < inner.span.start() {
+                            if let Some(name) = names.get(sym) {
+                                for off in super::symbols::collect_stacked_sig_head_offsets(
+                                    &user_source.contents,
+                                    outer_start,
+                                    inner.span.start(),
+                                    name,
+                                ) {
+                                    let sig_span = Span::new(user_source, off, name.len());
+                                    push_symbol_hover(
+                                        *sym,
+                                        &sig_span,
+                                        user_source,
+                                        names,
+                                        schemes,
+                                        index,
+                                        hovers,
+                                    );
+                                }
+                            }
+                        }
+                        if matches!(ty_expr.item, TypeExpr::InferIntersection)
+                            && is_user_span(&ty_expr.span, user_source)
+                        {
+                            push_symbol_hover(
+                                *sym,
+                                &ty_expr.span,
+                                user_source,
+                                names,
+                                schemes,
+                                index,
+                                hovers,
+                            );
+                        }
+                    }
+                }
                 stack.push(PatHoverWork::TypeExpr(ty_expr));
                 stack.push(PatHoverWork::Pat(inner));
             }
@@ -1052,9 +1092,16 @@ pub(super) fn collect_hovers_and_refs(
                             stack.push(HoverWork::Node(predicate));
                             stack.push(HoverWork::TypeExpr(base));
                         }
-                        TypeDeclBody::Record { fields, contract } => {
+                        TypeDeclBody::Record {
+                            fields,
+                            defaults,
+                            contract,
+                        } => {
                             if let Some(c) = contract {
                                 stack.push(HoverWork::Node(&c.predicate));
+                            }
+                            for (_, def_expr) in defaults.iter().rev() {
+                                stack.push(HoverWork::Node(def_expr));
                             }
                             for (_, fte) in fields.iter().rev() {
                                 stack.push(HoverWork::TypeExpr(fte));
@@ -1145,7 +1192,7 @@ pub(super) fn collect_hovers_and_refs(
                         stack.push(HoverWork::RecordField(fname.as_str(), v));
                     }
                 }
-                Base::NominalRecord(rec_name, fs) => {
+                Base::NominalRecord(rec_name, fs) | Base::NominalRecordDefaults(rec_name, fs) => {
                     push_nominal_record_ref(
                         rec_name,
                         &node.span,

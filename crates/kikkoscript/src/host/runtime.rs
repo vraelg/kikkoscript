@@ -15,7 +15,7 @@ use crate::{
     compat::*,
     kernel::Exit,
     prelude::{
-        check_source_with_full_options, compile_module_with_full_options,
+        check_source_with_full_options, compile_module_with_full_options_detailed,
         compile_source_with_full_options,
     },
     vm::{
@@ -1510,14 +1510,25 @@ impl<'a> Host<'a> {
         self.compile_module_bytecode_inner(module, Some(cache))
     }
 
-    fn compile_module_bytecode_inner(
+    /// Single-pass variant of [`Host::compile_module_bytecode`] returning
+    /// `(bytecode, inferred_type, has_module_init_mut)` for callers (such as
+    /// `kk test`) that inspect static function purity and module-level mutable
+    /// initialization without double-compiling.
+    pub fn compile_module_bytecode_with_purity(
+        &self,
+        module: &Module,
+    ) -> Result<(HostBytecode, Option<crate::common::InferredType>, bool), HostError> {
+        self.compile_module_bytecode_detailed_inner(module, None)
+    }
+
+    fn compile_module_bytecode_detailed_inner(
         &self,
         module: &Module,
         cache: Option<&mut crate::ModuleCache>,
-    ) -> Result<(HostBytecode, BTreeSet<crate::common::EffectTag>), HostError> {
+    ) -> Result<(HostBytecode, Option<crate::common::InferredType>, bool), HostError> {
         self.validate_global_names()?;
         let names = self.global_names();
-        let (lambda, inferred) = compile_module_with_full_options(
+        let (lambda, inferred, has_module_init_mut) = compile_module_with_full_options_detailed(
             module,
             self.compile.use_prelude,
             self.compile.allow_macros,
@@ -1527,13 +1538,24 @@ impl<'a> Host<'a> {
             &self.effect_sigs,
             cache,
         )?;
-        let effects = if let Some(inferred) = inferred {
-            self.verify_strict_effects(&inferred, module.source())?;
-            inferred.effects
-        } else {
-            BTreeSet::new()
-        };
-        Ok((HostBytecode::from_verified(lambda, names), effects))
+        if let Some(ref inf) = inferred {
+            self.verify_strict_effects(inf, module.source())?;
+        }
+        Ok((
+            HostBytecode::from_verified(lambda, names),
+            inferred,
+            has_module_init_mut,
+        ))
+    }
+
+    fn compile_module_bytecode_inner(
+        &self,
+        module: &Module,
+        cache: Option<&mut crate::ModuleCache>,
+    ) -> Result<(HostBytecode, BTreeSet<crate::common::EffectTag>), HostError> {
+        let (bc, inferred, _) = self.compile_module_bytecode_detailed_inner(module, cache)?;
+        let effects = inferred.map(|i| i.effects).unwrap_or_default();
+        Ok((bc, effects))
     }
 
     /// Compiles a multi-file [`Module`] tree according to this host's prelude,

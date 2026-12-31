@@ -7,7 +7,7 @@
 ;;;; (`from-json`, `to-json`), supporting `;` line comments, `true`/`false`,
 ;;;; exact `Rat` decimals (`0.1`), `'raw'` strings, Raku-tier `"""..."""` /
 ;;;; `'''...'''` dedenting heredocs, `:ns/kw` keywords, `[...]` lists,
-;;;; `{ :k v }` maps, `#{...}` sets, `#:ns{...}` namespaced maps, `#_` discard,
+;;;; `{ :k v }` maps, `#{...}` sets, `#_` discard,
 ;;;; nominal `Record { k = v }`, `Some`/`None`, and extensible tagged literals
 ;;;; (`#inst`, `#uuid`, host-registered custom tags).
 
@@ -27,9 +27,9 @@ type II =
     | II-None
     | II-Tag (String, II)
 
-std = mod do
+std = module do
     @pub { ii }
-    ii = mod do
+    ii = module do
         @pub {
             parse, parse-with, parse-with-strict, resolve-tags, resolve-tags-strict,
             stringify, stringify-pretty, try-stringify, try-stringify-pretty, format,
@@ -64,7 +64,7 @@ std = mod do
         try-stringify-pretty = val -> ii-try-stringify-pretty val
 
         ;;; Formats an inert `.ii` document in canonical 4-space style while
-        ;;; preserving `;` comments, `#_` discards, `#:ns{...}` prefixes, and
+        ;;; preserving `;` comments, `#_` discards, and
         ;;; literal spellings.
         format :: String -> Result[String, String]
         format = input -> ii-format input
@@ -74,11 +74,11 @@ std = mod do
         ;;; keys become `II-Str` map keys).
         from-json :: Json -> II
         from-json = val -> do
-            convert-list = rem acc -> match rem do
+            convert-list = remaining acc -> match remaining do
                 | [] -> list-reverse acc
                 | [x, ..more] -> convert-list more [from-json x, ..acc]
             end
-            convert-obj = rem acc -> match rem do
+            convert-obj = remaining acc -> match remaining do
                 | [] -> acc
                 | [(k, v), ..more] -> convert-obj more (map-assoc (II-Str k) (from-json v) acc)
             end
@@ -99,14 +99,14 @@ std = mod do
         ;;; `II-Record`, `II-Some`, `II-Tag`).
         to-json :: II -> Result[Json, String]
         to-json = val -> do
-            convert-list = rem acc -> match rem do
+            convert-list = remaining acc -> match remaining do
                 | [] -> Ok (list-reverse acc)
                 | [x, ..more] -> match to-json x do
                     | Ok jx -> convert-list more [jx, ..acc]
                     | Err e -> Err e
                 end
             end
-            convert-map = rem acc -> match rem do
+            convert-map = remaining acc -> match remaining do
                 | [] -> Ok acc
                 | [(k, v), ..more] -> match k do
                     | II-Str ks -> match to-json v do
@@ -146,14 +146,14 @@ std = mod do
         end
 
         resolve-inner = strict handlers val -> do
-            resolve-list = rem acc -> match rem do
+            resolve-list = remaining acc -> match remaining do
                 | [] -> Ok (list-reverse acc)
                 | [x, ..more] -> match resolve-inner strict handlers x do
                     | Ok rx -> resolve-list more [rx, ..acc]
                     | Err e -> Err e
                 end
             end
-            resolve-set = rem acc -> match rem do
+            resolve-set = remaining acc -> match remaining do
                 | [] -> Ok acc
                 | [x, ..more] -> match resolve-inner strict handlers x do
                     | Ok rx ->
@@ -165,7 +165,7 @@ std = mod do
                     | Err e -> Err e
                 end
             end
-            resolve-map = rem acc -> match rem do
+            resolve-map = remaining acc -> match remaining do
                 | [] -> Ok acc
                 | [(k, v), ..more] -> match resolve-inner strict handlers k do
                     | Err e -> Err e
@@ -180,7 +180,7 @@ std = mod do
                         end
                 end
             end
-            resolve-fields = rem acc -> match rem do
+            resolve-fields = remaining acc -> match remaining do
                 | [] -> Ok acc
                 | [(k, v), ..more] -> match resolve-inner strict handlers v do
                     | Err e -> Err e
@@ -293,7 +293,7 @@ std = mod do
                 end
                 | _ -> None
             end
-            go = rem cur -> match rem do
+            go = remaining cur -> match remaining do
                 | [] -> Some cur
                 | [k, ..more] -> match step k cur do
                     | Some next -> go more next

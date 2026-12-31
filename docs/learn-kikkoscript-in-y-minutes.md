@@ -267,14 +267,14 @@ assert-eq (lazy-answer (), lazy-block ()) (42, 42)
 
 ---
 
-## 4. Lists, Tuples, Nominal `record`s, `:keywords`, `{ :k v }` / `#:ns{...}` Maps & `#{...}` Sets
+## 4. Lists, Tuples, Nominal `record`s, `:keywords`, `{ :k v }` Maps & `#{...}` Sets
 
 KikkoScript gives each data shape its own distinct type: ordered lists
 (`[1, 2, 3]`, with commas optional across newlines and concatenation via `++`),
 fixed-size tuples (`(1, 'a')`), declared nominal records
 (`record Server-Cfg = { host :: String, port :: Int }`), first-class interned
-`:keyword` and `:ns/name` atoms (`:host`, `:db/host`), bare `{ ... }` and
-auto-namespaced `#:ns{ :k v, :_/opt-out v }` persistent `Map` literals, and
+`:keyword` and `:ns/name` atoms (`:host`, `:db/host`), bare `{ ... }`
+persistent `Map` literals, and
 `#{...}` persistent `Set` literals (`#{:dev, :prod}`, with compile-time
 duplicate-literal detection and direct callable membership predicates). Every
 collection is immutable — updating one returns a new value and never silently
@@ -292,18 +292,21 @@ nums = [
 [first-item, ..tail-items] = nums
 assert-eq (first-item, tail-items, nth 1 tail-items, nums ++ [40]) (10, [20, 30], 30, [10, 20, 30, 40])
 
-;; Declared nominal records: construction, field punning, FBIP update, and `.field` access.
+;; Declared nominal records: constant field defaults, explicit `, ..` opt-in,
+;; field punning, FBIP update, and `.field` access.
 record Server-Cfg = {
     host :: String,
-    port :: Int,
-    tls :: Bool,
-    workers :: Int,
+    port :: Int = 80,
+    tls :: Bool = false,
+    workers :: Int = 4,
 }
 
 with-tls = cfg -> Server-Cfg { ..cfg, tls = true, port = 443 }
 
 host = 'kikko.local'
-base-cfg = Server-Cfg { host, port = 80, tls = false, workers = 4 }
+;; Omitting defaulted fields requires explicit trailing `, ..` (closed construction
+;; without `, ..` always checks every field explicitly).
+base-cfg = Server-Cfg { host, .. }
 prod = base-cfg |> with-tls
 assert-eq (prod.host, prod.port, prod.tls, prod.workers) ('kikko.local', 443, true, 4)
 
@@ -323,18 +326,17 @@ redacted = redact (Secret-Cfg { secret = 'tok-99', host = 'api.local', port = 44
 assert-eq (redacted.secret, redacted.host) ('REDACTED', 'api.local')
 assert-eq (cfg.host, h, p) ('kikko.local', 'kikko.local', 443)
 
-;; First-class `:keyword` atoms, bare `{ ... }` persistent `Map` literals, and
-;; Clojure-style `#:ns{ :k v, :_/opt-out v }` auto-namespaced map literals
+;; First-class `:keyword` atoms and bare `{ ... }` persistent `Map` literals
 ;; (commas inline, optional across newlines, spread via `{ ..base, :k v }`).
 defaults = {
     :host 'db.local'
     :port '5432'
 }
 overridden = { ..defaults, :port '6432', :user 'admin' }
-;; Auto-namespaced map: qualifies `:host`/`:port` to `:db/host`/`:db/port`,
-;; keeps already-qualified `:net/region` untouched, and strips `:_/` on `:_/env` -> `:env`
-db-map = #:db{ :host 'pg.local', :port '5432', :net/region 'us-east', :_/env 'prod' }
+;; Namespaced keyword keys in a persistent map (plus `#(...)` placeholder lambda)
+db-map = { :db/host 'pg.local', :db/port '5432', :net/region 'us-east', :env 'prod' }
 assert-eq (:db/host db-map, :net/region db-map, :env db-map) (Some 'pg.local', Some 'us-east', Some 'prod')
+assert-eq ([1, 2, 3] |> map #(% + 1)) [2, 3, 4]
 ;; Keywords are callable pure lookup functions (`:key m -> Option[v]`)
 assert-eq (:port overridden, :missing overridden) (Some '6432', None)
 assert-eq ([defaults, overridden] |> map :port) [Some '5432', Some '6432']
@@ -414,9 +416,9 @@ injection**: every sibling file or package requires an explicit `use db`,
 `use net.http as web`, `use db.{ fetch-user, User }`, or `use db.{..}`, and
 files export only what they explicitly list in `@pub { Name, local as exported }`
 or `@pub use ...` (zero bare `pub` keywords scattered across declarations).
-Inline `mod do ... end` expressions remain available for value-level functors
+Inline `module do ... end` expressions remain available for value-level functors
 (`std.ord.make-ops`) and single-file opaque vaults; like file modules, inline
-`mod do ... end` blocks are private by default and export only what they list in
+`module do ... end` blocks are private by default and export only what they list in
 `@pub { ... }` or `@pub use ...`.
 
 Polymorphism uses either explicit records of functions or lexically scoped
@@ -437,8 +439,8 @@ eval = match do
 end
 assert-eq (eval (Mul (Num 6, Add (Num 3, Num 4)))) 42
 
-;; Explicit `@pub` encapsulation inside `mod do ... end` + `use ... as ...` + static traits
-fmt-demo = mod do
+;; Explicit `@pub` encapsulation inside `module do ... end` + `use ... as ...` + static traits
+fmt-demo = module do
     @pub { Describe, describe, bracket }
 
     ;; Private helper: inaccessible to importers outside `fmt-demo`
@@ -570,7 +572,7 @@ classes couples unrelated parts of your program together. KikkoScript pairs
 **values-first, open-data ergonomics** with full static type checking and zero
 intermediate list allocations across six orthogonal pieces:
 
-1. **Immutable snapshots & structural value equality (`==`)**: Updating a map, set, or list returns a brand-new value while leaving earlier snapshots intact; two independently constructed structures with identical data compare `==`.
+1. **Immutable snapshots & `Eq`-gated value equality (`==` / `!=`)**: Updating a map, set, or list returns a brand-new value while leaving earlier snapshots intact; `==` and `!=` are gated statically by prelude `trait Eq` (honoring custom `impl Eq` while lowering canonical built-ins and non-opaque structural values directly to structural equality, and rejecting closures, `Secret-Bytes`, and sealed `opaque` types without an exported `impl Eq`).
 2. **Namespaced `:ns/name` keywords** (`:svc/name`, `:net.tls/mode`, `:http/port`, `:audit/owner`): Multiple subsystems can share a flat open map without key collisions, inspect namespaces via `keyword-ns` / `keyword-name`, and call any keyword directly as a map lookup (`:svc/env svc -> Option[v]`).
 3. **Open persistent `{ :ns/key val }` maps + Hybrid B unions**: `Map[Keyword, String | Int | Keyword]` holds heterogeneous domain facts without wrapper-enum boilerplate while still checking every branch statically via occurrence typing (`is-keyword`, `is-int`, `is-string`).
 4. **Nominal-to-open bridge (`record-keys`, `record-has`, `record-to-map`)**: Keep closed nominal `record`s where invariants are fixed, and lift them into open persistent maps at serialization, audit, or schema-checking boundaries.
@@ -686,7 +688,7 @@ assert-eq (:http/retries open-res.selected, :audit/owner open-res.selected, open
 
 ---
 
-## 8. Boundary Contracts (`where`), `opaque type` / `opaque record` & `[&]` Intersections
+## 8. Boundary Contracts (`where`), `opaque type` / `opaque record` & Castagna Intersections
 
 **Nickel** attaches runtime contracts to data schemas; **Raku** defines refined
 subsets (`subset Port of Int where 1..65535`). KikkoScript's `where` contracts
@@ -699,7 +701,7 @@ restart and zero new VM opcodes):
 ;; Like Raku `subset Port of Int where 1..65535`, sealed inside a module:
 ;; validated once at `make`, so external consumers stay strictly pure (`Port -> Int`).
 ;; Annotated arrows are pure by default; `can Condition` marks the validation boundary.
-net = mod do
+net = module do
     @pub { Port, make, raw }
     opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
 
@@ -744,7 +746,7 @@ Forging a sealed `opaque type` (or `opaque record`) outside its defining module
 fails at compile time:
 
 ```kk,compile_fail
-ids = mod do
+ids = module do
     @pub { User-Id, make }
     opaque type User-Id = | User-Id Int
     make = (n :: Int) -> User-Id n
@@ -754,24 +756,17 @@ User-Id 99
 ```
 
 For precise lookup tables (similar to Raku `multi sub` literal overloads),
-explicit signatures also support singleton literals (`:http`, `'http'`, `80`),
-`not A` negation, and Raku-style `[&]` intersection reductions — every branch
-in the `[&]` type maps 1-to-1 to a branch in `match`:
+functions support zero-duplication **`name :: <&>`** Castagna multi-dispatch
+equations (synthesizing the exact intersection signature directly from the
+clauses) as well as **adjacent stacked `name :: ...` overload declarations**
+with singleton literals (`:http`, `'http'`, `80`) and `not A` negation:
 
 ```kk
-default-port :: (
-    [&]
-    (:http -> 80)
-    (:https -> 443)
-    (:ssh -> 22)
-    ((Keyword & not :http & not :https & not :ssh) -> 8080)
-)
-default-port = scheme -> match scheme do
-    | :http  -> 80
-    | :https -> 443
-    | :ssh   -> 22
-    | _      -> 8080
-end
+default-port :: <&>
+default-port :http = 80
+default-port :https = 443
+default-port :ssh = 22
+default-port (_ :: Keyword) = 8080
 
 p-http :: 80    = default-port :http
 p-https :: 443  = default-port :https
@@ -779,17 +774,14 @@ p-other :: 8080 = default-port :grpc
 assert-eq (p-http, p-https, p-other) (80, 443, 8080)
 ```
 
-Dropping an arm so `:https` silently falls through to `_ -> 8080` violates the
-`(:https -> 443)` contract and is rejected at compile time with multi-span
-diagnostics:
+With explicit stacked signatures, dropping an arm so `:https` silently falls
+through to `_ -> 8080` violates the `:https -> 443` contract and is rejected at
+compile time with multi-span diagnostics:
 
 ```kk,compile_fail
-default-port :: (
-    [&]
-    (:http -> 80)
-    (:https -> 443)
-    ((Keyword & not :http & not :https) -> 8080)
-)
+default-port :: :http -> 80
+default-port :: :https -> 443
+default-port :: (Keyword & not :http & not :https) -> 8080
 default-port = scheme -> match scheme do
     | :http -> 80
     | _     -> 8080
@@ -832,12 +824,12 @@ end
 assert-eq (build-url |> with-prod-cfg) 'https://api.kikko.dev:443'
 
 ;; 2. Generative isolation: `m1.Read` and `m2.Read` never collide
-m1 = mod do
+m1 = module do
     @pub { Read, get }
     effect Read
     get = -> Read ()
 end
-m2 = mod do
+m2 = module do
     @pub { Read, get }
     effect Read
     get = -> Read ()
@@ -865,22 +857,26 @@ assert-eq (total, final-state) (40, 31)
 ;; in `Host::sandbox`, mockable via `on-effect`, and immune to shell injection.
 use std.os.{ cmd, cmd-in }
 arg = "a'b; echo injected"
+cwd-to-opt = cwd -> match cwd do
+    | Some (Cwd-Path p) -> Some p
+    | _ -> None
+end
 captured = do
     on-effect do
-        | Exec-Proc req -> (req.argv, req.cwd)
+        | Exec-Proc req -> (req.argv, cwd-to-opt req.cwd)
     end
     _ = cmd ['echo', arg, 42]
     ([], None)
 end
 captured-in = do
     on-effect do
-        | Exec-Proc req -> (req.argv, req.cwd)
+        | Exec-Proc req -> (req.argv, cwd-to-opt req.cwd)
     end
     _ = cmd-in '/tmp' ['ls', '-la']
     ([], None)
 end
 assert-eq captured (['echo', "a'b; echo injected", '42'], None)
-assert-eq captured-in (['ls', '-la'], Some (Cwd-Path '/tmp'))
+assert-eq captured-in (['ls', '-la'], Some '/tmp')
 ```
 
 ---
@@ -1105,7 +1101,7 @@ Once you know the language, if you are already familiar with embedding Lua via
 | Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable), `mut x = 1` and `x := 2` |
 | Blocks | `do ... end`, `function ... end` | `do ... end` everywhere; `-> do ... end` thunks |
 | Indexing | 1-based (`t[1]`) | 0-based (`list-get 0 xs`, raising `nth 0 xs`) |
-| Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `List[a]`, `record Name = { ... }`, `{ :k v }` / `#:ns{...}` `Map`, `#{...}` `Set`, `:keyword` |
+| Tables vs. Data | One mutable `table` for arrays + maps | Distinct immutable `List[a]`, `record Name = { ... }`, `{ :k v }` `Map`, `#{...}` `Set`, `:keyword` |
 | Nil / Errors | `nil`, `error()`, `pcall()` (stack unwound) | `Some`/`None`, `Ok`/`Err`, `raise`/`on-restart`/`on-raise` |
 | Sandbox Model | `Lua::new()` then strip `os`/`io`/`debug` | `Host::sandbox(steps)` starts sealed; grant effects explicitly |
 | Rust FFI Typing | Runtime `FromLua` checks | Compile-time `Inject::ty()` + `#[derive(Effect)]` checks |
@@ -1203,13 +1199,13 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Bindings & Mutability** | `let x = 1;`, `let mut y = 2; y = 3;` | `x = 1`, `mut y = 2`, `y := 3` |
 | **Numbers** | `i8..i128`, `u8..u128`, `f32`, `f64` | 64-bit `Int`, wrapping `u64-*`, `Float`, exact 128-bit `Rat` (`0.1 + 0.2 == 0.3`) |
 | **Type Inference** | Local Hindley-Milner; function signatures require explicit types | Global HM + Leijen/Rémy open rows + Koka effect rows; optional standalone `::` signatures |
-| **Records / Maps** | Nominal `struct User { ... }` (closed) + `BTreeMap` | Declared nominal `record Name = { ... }` with FBIP `Name { ..r, k = v }` and `Name { k, .. }`, plus `:ns/name` keywords, `#{...}` sets (duplicate-literal checked), `{ :k v }` / `#:ns{...}` persistent `Map`s, and `#_` discard |
-| **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Mandatory declared `type` ADTs (`Option`/`Result` in prelude) + opt-in untagged `A \| B` unions + `:prod \| :dev` singletons + `[&]` intersections |
+| **Records / Maps** | Nominal `struct User { ... }` (closed) + `BTreeMap` | Declared nominal `record Name = { f :: T = default, ... }` with explicit `Name { f = v, .. }` default fill, FBIP `Name { ..r, k = v }`, and `Name { k, .. }` patterns, plus `:ns/name` keywords, `#{...}` sets (duplicate-literal checked), `{ :k v }` persistent `Map`s, and `#_` discard |
+| **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Mandatory declared `type` ADTs (`Option`/`Result` in prelude) + opt-in untagged `A \| B` unions (with optional leading `\|`) + `:prod \| :dev` singletons + stacked `::` & `<&>` intersections |
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` / `opaque record` + Nickel/Raku `where` boundary contracts (predicates or `/regex/`) |
 | **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (`:ns/name` conditions, `:keyword` restarts, row-typed `can raise :tag`) |
 | **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) + shell-free `std.os.cmd` / `cmd-in` / `exec-proc` |
 | **Polymorphism** | Multi-param `trait`, associated types, global coherence + orphan rules | First-class records of functions + lexical static single- and multi-parameter `trait`/`impl` with effect-row capture |
-| **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | Private-by-default `.kk` files with `@pub { ... }` / `@pub use ...`, Rust-native `src/lib.kk` + `src/net.kk`/`src/net/http.kk`, zero ambient siblings, explicit `use`, plus inline `mod do ... end` for functors and single-file `opaque` vaults |
+| **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | Private-by-default `.kk` files with `@pub { ... }` / `@pub use ...`, Rust-native `src/lib.kk` + `src/net.kk`/`src/net/http.kk`, zero ambient siblings, explicit `use`, plus inline `module do ... end` for functors and single-file `opaque` vaults |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + `std.supervisor` + host `par_call` |
 | **Macros** | `macro_rules!` + external proc-macro crates | Pure compile-time token-tree `macro` + hygienic `quote do ... end` (`$x`, `..$xs`) |
 | **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` / `${= expr =}` interpolation via prelude `To-String` (`to-string`), strict `~` (strings) / `++` (sequences) / `+`,`-` (numeric) with whitespace-sensitive spacing, `str-concat`, universal `inspect`, `std.fmt` builders, trait-extensible `~~` & `std.pred` (`Accepts`), Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` (`;` comments, `Regex <: String -> Bool`) + `grammar Name do ... end` |

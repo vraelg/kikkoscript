@@ -289,6 +289,22 @@ fn step_stop_err(trace: Trace) -> Box<StepStop> {
     Box::new(StepStop::Error(trace))
 }
 
+#[cold]
+#[inline(never)]
+fn step_stop_overflow(op: &str, message: &str) -> Box<StepStop> {
+    Box::new(StepStop::Yield(Fiber::arithmetic_overflow_condition(
+        op, message,
+    )))
+}
+
+#[cold]
+#[inline(never)]
+fn step_stop_zero_div(dividend: Data, divisor: Data, op: &str) -> Box<StepStop> {
+    Box::new(StepStop::Yield(Fiber::zero_div_condition(
+        dividend, divisor, op,
+    )))
+}
+
 #[inline(always)]
 fn step_from_unit(res: Result<(), Trace>) -> Result<(), Box<StepStop>> {
     match res {
@@ -1270,12 +1286,6 @@ impl Fiber {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn arith_err(&self, msg: &str) -> Trace {
-        Trace::error("Arithmetic", msg, vec![self.current_span()])
-    }
-
-    #[cold]
-    #[inline(never)]
     pub(super) fn ref_err(&self, msg: &str) -> Trace {
         Trace::error("Reference", msg, vec![self.current_span()])
     }
@@ -1457,15 +1467,15 @@ impl Fiber {
             Opcode::UnList => step_from_unit(self.un_list()),
             Opcode::UnListSlice => step_from_unit(self.un_list_slice()),
             Opcode::UnRecord => step_from_unit(self.un_record()),
-            Opcode::Add => step_from_unit(self.add()),
-            Opcode::Sub => step_from_unit(self.sub()),
+            Opcode::Add => self.add(),
+            Opcode::Sub => self.sub(),
             Opcode::Concat => step_from_unit(self.concat()),
             Opcode::SeqConcat => step_from_unit(self.seq_concat()),
-            Opcode::Neg => step_from_unit(self.neg()),
-            Opcode::Mul => step_from_unit(self.mul()),
-            Opcode::Div => step_from_tick(self.div()),
-            Opcode::Rem => step_from_tick(self.rem()),
-            Opcode::Pow => step_from_tick(self.pow()),
+            Opcode::Neg => self.neg(),
+            Opcode::Mul => self.mul(),
+            Opcode::Div => self.div(),
+            Opcode::Rem => self.rem(),
+            Opcode::Pow => self.pow(),
             Opcode::Equal => step_from_unit(self.equal()),
             Opcode::NotEqual => step_from_unit(self.not_equal()),
             Opcode::Less => step_from_unit(self.less()),
@@ -1490,14 +1500,14 @@ impl Fiber {
             Opcode::Defer => step_from_unit(self.register_defer()),
             Opcode::EnterDeferScope => step_from_unit(self.enter_defer_scope()),
             Opcode::ExitDeferScope => step_from_tick(self.exit_defer_scope()),
-            Opcode::LoadAdd => step_from_unit(self.load_add()),
-            Opcode::LoadSub => step_from_unit(self.load_sub()),
-            Opcode::MoveAdd => step_from_unit(self.move_add()),
-            Opcode::MoveSub => step_from_unit(self.move_sub()),
-            Opcode::LoadAddCon => step_from_unit(self.load_add_con()),
-            Opcode::LoadSubCon => step_from_unit(self.load_sub_con()),
-            Opcode::MoveAddCon => step_from_unit(self.move_add_con()),
-            Opcode::MoveSubCon => step_from_unit(self.move_sub_con()),
+            Opcode::LoadAdd => self.load_add(),
+            Opcode::LoadSub => self.load_sub(),
+            Opcode::MoveAdd => self.move_add(),
+            Opcode::MoveSub => self.move_sub(),
+            Opcode::LoadAddCon => self.load_add_con(),
+            Opcode::LoadSubCon => self.load_sub_con(),
+            Opcode::MoveAddCon => self.move_add_con(),
+            Opcode::MoveSubCon => self.move_sub_con(),
             Opcode::LoadJumpIfFalse => step_from_unit(self.load_jump_if_false()),
             Opcode::LoadConEqJump => step_from_unit(self.load_con_eq_jump()),
             Opcode::LoadConLtJump => step_from_unit(self.load_con_cmp_jump(ops::CmpOp::Lt)),

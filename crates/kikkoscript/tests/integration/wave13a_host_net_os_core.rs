@@ -399,7 +399,10 @@ err-res = unwrap (with-temp-dir "errcase" (tmp -> do
     _ = unwrap (dir-write-file tmp.dir "e.txt" "x")
     Err "logical failure"
 end))
-err-returned-ok = err-res == Err "logical failure"
+err-returned-ok = match err-res do
+    | Err msg -> msg == "logical failure"
+    | Ok _ -> false
+end
 err-revoked = match err-cap do
     | Some d -> is-err (dir-read-file d "e.txt")
     | None -> false
@@ -552,7 +555,7 @@ eof = unwrap (read-password-secret "EOF: ")
     secret-len sec,
     secret-ct-eq sec (secret-from-str "hunter2"),
     inspect sec == "#<secret-bytes>",
-    eof == None,
+    is-none eof,
 )
 "##,
         )

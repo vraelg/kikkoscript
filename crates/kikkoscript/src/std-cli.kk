@@ -62,9 +62,9 @@ type Cli-Outcome =
     | Cli-Version String
     | Cli-Err String
 
-std = mod do
+std = module do
     @pub { cli }
-    cli = mod do
+    cli = module do
         @pub {
             flag-spec, opt-spec, arg-spec, cmd-spec,
             format-help, parse-args, parse-os-args,
@@ -121,7 +121,7 @@ std = mod do
         find-subcmd = name subs -> find (sub -> match sub do | Cmd-Spec s -> s.name == name end) subs
 
         dedup-by-name = get-name xs -> do
-            go = rem seen acc -> match rem do
+            go = remaining seen acc -> match remaining do
                 | [] -> acc
                 | [x, ..tail] -> do
                     nm = get-name x
@@ -136,10 +136,10 @@ std = mod do
         end
 
         split-at-n = n xs -> do
-            go = k rem acc -> if k <= 0 do
-                (acc, rem)
+            go = k remaining acc -> if k <= 0 do
+                (acc, remaining)
             else
-                match rem do
+                match remaining do
                     | [] -> (acc, [])
                     | [x, ..rest] -> go (k - 1) rest [..acc, x]
                 end
@@ -290,7 +290,7 @@ std = mod do
 
         finalize-parsed = info all-opts cmd-path flags-set opt-map pos-args rest-args -> do
             ;; Apply option defaults and verify required options (including parent options).
-            check-opts = rem cur-opts -> match rem do
+            check-opts = remaining cur-opts -> match remaining do
                 | [] -> Ok cur-opts
                 | [o, ..tail] -> match map-get o.name cur-opts do
                     | Some _ -> check-opts tail cur-opts
@@ -340,7 +340,7 @@ std = mod do
             | Cmd-Spec info -> do
                 all-flags = dedup-by-name .name (info.flags ++ inherited-flags)
                 all-opts = dedup-by-name .name (info.opts ++ inherited-opts)
-                step = rem flags-set opt-map pos-args -> match rem do
+                step = remaining flags-set opt-map pos-args -> match remaining do
                     | [] -> finalize-parsed info all-opts cmd-path flags-set opt-map pos-args []
                     | ["--", ..tail] -> do
                         has-variadic = any (a -> a.variadic) info.args

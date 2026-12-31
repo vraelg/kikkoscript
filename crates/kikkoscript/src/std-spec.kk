@@ -50,9 +50,9 @@ record Keys-Spec[v] = {
     closed :: Bool,
 }
 
-std = mod do
+std = module do
     @pub { spec }
-    spec = mod do
+    spec = module do
         @pub use pred.{ Accepts }
         use pred.{ accepts }
 

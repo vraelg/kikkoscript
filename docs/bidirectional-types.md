@@ -9,7 +9,8 @@ KikkoScript's single static type checker (**Dotty-style Hybrid B**, implemented 
    and Koka-style extensible effect rows (`can (Eff, ..e)`).
 2. **Bidirectional checking** (`Gamma |- e <= T / E`) activated only when an
    explicit `::` type annotation introduces a canonical set-theoretic union
-   `A | B`, singleton literal (`:prod`, `'prod'`, `80`), or `[&]` intersection.
+   `A | B`, singleton literal (`:prod`, `'prod'`, `80`), stacked `name :: ...`
+   overload intersection, or `name :: <&>` multi-dispatch umbrella.
 3. **Flow-sensitive occurrence typing and type-aware Castagna subtraction** for
    eliminating unions safely via `if` and `match`.
 
@@ -68,7 +69,7 @@ and checks `S <: T`):
 | `[e1, ...] <= List[A]` | Checks each `ei <= A` |
 | `l ++ r <= List[A]` | Checks `l <= List[A]` and `r <= List[A]` |
 | `(e1, ..., en) <= (A1, ..., An)` | Checks each `ei <= Ai` |
-| `{ :k v, ... } <= Map[K, V]` / `#:ns{ :k v, ... } <= Map[K, V]` | Desugars through `map-from` / `map-assoc`; direct bidirectional checking propagates `K` and `V` (including nested maps and union values) into every key-value pair |
+| `{ :k v, ... } <= Map[K, V]` | Desugars through `map-from` / `map-assoc`; direct bidirectional checking propagates `K` and `V` (including nested maps and union values) into every key-value pair |
 | `#{ e1, ... } <= Set[A]` | Desugars through `set-from` / `set-union`; checks each element `ei <= A` |
 | `Name { f = v, ... } <= T` / `Name { ..base, f = v } <= T` | Instantiates declared `record Name`, checks each field against its declared type (running any `where` contract under `can Condition`), and checks `Name <: T` |
 | `Ctor e <= Adt[A, ...]` / `Tag e <= [Tag A \| r]` | Instantiates constructor payload type `P`, checks `e <= P` |
@@ -105,7 +106,7 @@ and checks `S <: T`):
 ;; Live-verified check of key bidirectional & Castagna rules
 type Val = Bool | Int | String | Keyword
 
-;; Bidirectional checking across handle, list `++`, bare `{ :k v }` / `#:ns{...}` maps, and `record-to-map`
+;; Bidirectional checking across handle, list `++`, bare `{ :k v }` maps, and `record-to-map`
 effect Flag
 chosen :: Val = handle do
     if Flag () do 42 else "from-body" end
@@ -114,7 +115,7 @@ end with do
 end
 items :: List[Val] = [1] ++ ["two"] ++ [true] ++ [:ok]
 kw-cfg :: Map[Keyword, Val] = { :port 443, :host "kikko", :tls true, :env :prod }
-ns-cfg :: Map[Keyword, Val] = #:srv{ :port 443, :tls true, :_/env :prod }
+ns-cfg :: Map[Keyword, Val] = { :srv/port 443, :srv/tls true, :env :prod }
 
 record Raw-Cfg = { port :: Int, host :: String, tls :: Bool }
 str-cfg :: Map[String, Val] = record-to-map (Raw-Cfg { port = 443, host = "kikko", tls = true })
@@ -142,7 +143,7 @@ assert-eq (pair-sum (10, 32)) 42
 assert-eq (pair-sum (10, "hi")) 12
 
 ;; `opaque record` module sealing and Nickel-style `where` boundary contracts
-net = mod do
+net = module do
     @pub { Port, make, raw }
     opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535
     make :: Int -> Port can Condition

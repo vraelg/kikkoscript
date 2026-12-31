@@ -113,7 +113,7 @@ fn private_trait_method_reexport_isolated_and_outer_trait_backing_works() {
     // 1. Inline `mod` exporting `@pub { reveal }` while keeping `trait Secret` private:
     //    `use m.{ reveal }` succeeds, while `use m.{ Secret }` is rejected.
     let inline_ok = r#"
-m = mod do
+m = module do
     @pub { reveal, wrapped }
 
     trait Secret[a] = do
@@ -137,7 +137,7 @@ use m.{ reveal, wrapped }
     );
 
     let inline_leak = r#"
-m = mod do
+m = module do
     @pub { reveal }
 
     trait Secret[a] = do
@@ -249,7 +249,7 @@ end
 
 use outer_mod.{ Outer, bump }
 
-sub = mod do
+sub = module do
     @pub use outer_mod.{ bump }
 end
 "#,
@@ -284,7 +284,7 @@ use wrapper.sub.{ Outer }
     // 4. Private local effect escaping through an exported method's private backing
     //    trait must remain rejected.
     let eff_escape = r#"
-m = mod do
+m = module do
     @pub { run-secret }
 
     effect Private-Eff
@@ -825,7 +825,7 @@ fn backing_traits_strict_privacy_impl_propagation_and_value_collision() {
     //    calling `reveal` works, while writing `impl Secret for String` or
     //    `f :: Secret[a] => a -> Int` is statically rejected.
     let inline_base = r#"
-m = mod do
+m = module do
     @pub { reveal, wrapped }
 
     trait Secret[a] = do
@@ -1025,7 +1025,7 @@ f (1, "a")
     //    exported as `Secret` (`secret = 1`, `@pub { secret as Secret, reveal }`)
     //    does NOT leak `trait Secret` (both inline and separately compiled).
     let val_collision_inline_ok = r#"
-m = mod do
+m = module do
     @pub { secret as Secret, reveal }
 
     trait Secret[a] = do
@@ -1048,7 +1048,7 @@ use m.{ Secret, reveal }
     );
 
     let val_collision_inline_leak = r#"
-m = mod do
+m = module do
     @pub { secret as Secret, reveal }
 
     trait Secret[a] = do
@@ -1275,7 +1275,7 @@ run-pure = x -> secret-op x
     //    nested wrapper module re-exporting `Other as Secret` alongside `go`
     //    must preserve canonical `Secret` and reject `run-pure 1` / `go 1`.
     let inline_pub_alias_base = r#"
-m = mod do
+m = module do
     @pub { Log, Other as Secret, run-pure }
 
     effect Log
@@ -1304,7 +1304,7 @@ m = mod do
 end
 "#;
     let inline_wrapper_alias_base = r#"
-base = mod do
+base = module do
     @pub { Log, Other, run-pure }
 
     effect Log
@@ -1332,7 +1332,7 @@ base = mod do
     run-pure = x -> secret-op x
 end
 
-wrapper = mod do
+wrapper = module do
     @pub { go }
     @pub use base.{ Other as Secret, run-pure }
     go = x -> run-pure x
@@ -1456,7 +1456,7 @@ f 1 "a"
     );
 
     let alias_multi_inline = r#"
-m = mod do
+m = module do
     @pub { Other as Secret, secret-pair, Pub-Wrap, run-wrap }
 
     trait Secret[a, b] = do
@@ -1592,7 +1592,7 @@ end
     );
 
     let high1a_inline_base = r#"
-m = mod do
+m = module do
     @pub { Log, Secret, Wrap, wrap-op }
 
     effect Log
@@ -1710,7 +1710,7 @@ end
     );
 
     let high1b_inline = r#"
-m = mod do
+m = module do
     @pub { Secret, Wrap, wrap-op }
 
     trait Secret[a, b] = do
@@ -1844,7 +1844,7 @@ use dep_other.{ Other as Secret }
     assert_effect_rejected(&err_h2a_sep_alias, "High-2a sep @pub with alias");
 
     let high2a_inline_pub_base = r#"
-dep = mod do
+dep = module do
     @pub { Other, other-op }
 
     trait Other[a] = do
@@ -1852,7 +1852,7 @@ dep = mod do
     end
 end
 
-m = mod do
+m = module do
     @pub { Log, run-pure }
 
     effect Log
@@ -1879,7 +1879,7 @@ m = mod do
 end
 "#;
     let high2a_inline_pub_alias_base = r#"
-dep = mod do
+dep = module do
     @pub { Other, other-op }
 
     trait Other[a] = do
@@ -1887,7 +1887,7 @@ dep = mod do
     end
 end
 
-m = mod do
+m = module do
     @pub { Log, Secret, run-pure }
 
     effect Log
@@ -2003,7 +2003,7 @@ run-pure 1
     assert_effect_rejected(&err_h2b_sep, "High-2b sep");
 
     let high2b_inline_base = r#"
-m = mod do
+m = module do
     @pub { Log, Secret, Other, other-op, run-pure }
 
     effect Log

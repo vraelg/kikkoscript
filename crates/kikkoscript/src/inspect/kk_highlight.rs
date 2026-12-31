@@ -19,7 +19,7 @@ use crate::{
 
 use super::semantic::{
     SemanticTokenInfo, MOD_DOCUMENTATION, MOD_READONLY, TOK_COMMENT, TOK_ENUM_MEMBER, TOK_KEYWORD,
-    TOK_NAMESPACE, TOK_NUMBER, TOK_OPERATOR, TOK_REGEXP, TOK_STRING, TOK_TYPE, TOK_VARIABLE,
+    TOK_NUMBER, TOK_OPERATOR, TOK_PARAMETER, TOK_REGEXP, TOK_STRING, TOK_TYPE, TOK_VARIABLE,
 };
 
 #[cfg(feature = "std")]
@@ -60,23 +60,23 @@ const HIGHLIGHT_MAX_LOOKBEHIND_BYTES: usize = 64;
 const KEYWORD_PATTERN: &str = concat!(
     "[ 'if-let' | 'if-not' | 'if' | 'else' | 'when-match' | 'when-pipe'",
     " | 'when' | 'some-pipe' | 'unless' | 'do' | 'end' | 'match'",
-    " | 'with' | 'for' | 'in' | 'while' | 'where' | 'mod' | 'use'",
+    " | 'with' | 'for' | 'in' | 'while' | 'where' | 'module' | 'use'",
     " | 'type' | 'record' | 'opaque' | 'trait' | 'impl' | 'effect'",
     " | 'can' | 'handle' | 'handler' | 'on-effect' | 'on-raise'",
     " | 'on-warn' | 'on-restart' | 'raise' | 'warn' | 'restart'",
     " | 'resume' | 'defer' | 'mut' | 'macro' | 'quote' | 'grammar'",
     " | 'actions' | 'proto' | 'multi' | 'token' | 'rule' | 'regex'",
-    " | 'and' | 'or' | 'not' | 'as' | 'is' | '@pub' ] >> <!before '-' <alnum>>"
+    " | 'and' | 'or' | 'mod' | 'rem' | 'not' | 'as' | 'is' | '@pub' ] >> <!before '-' <alnum>>"
 );
 
 const OP_PATTERN: &str = concat!(
-    "'|?>' | '..=' | '|>' | '->' | '=>' | '::' | ':=' | '~~' | '++'",
-    " | '..' | '==' | '!=' | '<=' | '>=' | '**' | <[=<>~+*/%|&.-]>"
+    "'|?>' | '<&>' | '..=' | '|>' | '->' | '=>' | '::' | ':=' | '~~' | '++'",
+    " | '..' | '==' | '!=' | '<=' | '>=' | '**' | <[=<>~+*/|&.-]>"
 );
 
 const RX_ADHOC_PATTERN: &str = concat!(
     "'/' [ '\\\\' \\N | <-[\\x20\\t\\r\\n;/\\\\]> ]",
-    " <!after [ <alnum> | ')' | ']' | '}' ] '/' [ '\\\\' \\N | \\N ]>",
+    " <!after [ <alnum> | ')' | ']' | '}' | '%' ] '/' [ '\\\\' \\N | \\N ]>",
     " [ '\\\\' \\N | '\\'' [ '\\\\' \\N | <-['\\\\\\n]> ]* '\\'' | <-[/\\\\\\n]> ]* '/'?"
 );
 
@@ -112,10 +112,7 @@ fn build_kk_highlight_grammar() -> Arc<CompiledGrammar> {
         ("rx-adhoc", RX_ADHOC_PATTERN),
         ("bool", "[ 'true' | 'false' ] >> <!before '-' <alnum>>"),
         ("keyword", KEYWORD_PATTERN),
-        (
-            "ns-map",
-            "'#:' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '.' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]*",
-        ),
+        ("placeholder", "'%' <digit>*"),
         (
             "kw-sym",
             "':' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '.' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]* [ '/' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]?",
@@ -263,7 +260,7 @@ pub fn kk_rule_to_semantic_token(rule: &str) -> Option<u32> {
         "tok:sym<rx-adhoc>" => Some(TOK_REGEXP),
         "tok:sym<keyword>" | "tok:sym<bool>" => Some(TOK_KEYWORD),
         "tok:sym<kw-sym>" => Some(TOK_ENUM_MEMBER),
-        "tok:sym<ns-map>" => Some(TOK_NAMESPACE),
+        "tok:sym<placeholder>" => Some(TOK_PARAMETER),
         "tok:sym<label>" => Some(TOK_TYPE),
         "tok:sym<num-hex>"
         | "tok:sym<num-bin>"
@@ -498,7 +495,7 @@ fn kk_rule_to_ansi_scope(rule: &str) -> Option<u32> {
         | "tok:sym<num-oct>"
         | "tok:sym<num-dec>"
         | "tok:sym<num>" => Some(ANSI_SCOPE_NUMBER),
-        "tok:sym<kw-sym>" | "tok:sym<ns-map>" => Some(ANSI_SCOPE_SYMBOL),
+        "tok:sym<kw-sym>" | "tok:sym<placeholder>" => Some(ANSI_SCOPE_SYMBOL),
         "tok:sym<op>" => Some(ANSI_SCOPE_OPERATOR),
         _ => None,
     }
@@ -692,7 +689,7 @@ const HTML_SCOPE_STRING: u32 = 5;
 const HTML_SCOPE_ESCAPE: u32 = 6;
 const HTML_SCOPE_REGEXP: u32 = 7;
 const HTML_SCOPE_SYMBOL: u32 = 8;
-const HTML_SCOPE_NAMESPACE: u32 = 9;
+const HTML_SCOPE_PARAMETER: u32 = 9;
 const HTML_SCOPE_TYPE: u32 = 10;
 const HTML_SCOPE_NUMBER: u32 = 11;
 const HTML_SCOPE_OPERATOR: u32 = 12;
@@ -716,7 +713,7 @@ fn kk_rule_to_html_scope(rule: &str) -> Option<u32> {
         "esc" => Some(HTML_SCOPE_ESCAPE),
         "tok:sym<rx-adhoc>" => Some(HTML_SCOPE_REGEXP),
         "tok:sym<kw-sym>" => Some(HTML_SCOPE_SYMBOL),
-        "tok:sym<ns-map>" => Some(HTML_SCOPE_NAMESPACE),
+        "tok:sym<placeholder>" => Some(HTML_SCOPE_PARAMETER),
         "tok:sym<label>" => Some(HTML_SCOPE_TYPE),
         "tok:sym<num-hex>"
         | "tok:sym<num-bin>"
@@ -740,7 +737,7 @@ fn html_class_name(scope: u32) -> &'static str {
         HTML_SCOPE_ESCAPE => "kk-escape",
         HTML_SCOPE_REGEXP => "kk-regexp",
         HTML_SCOPE_SYMBOL => "kk-symbol",
-        HTML_SCOPE_NAMESPACE => "kk-namespace",
+        HTML_SCOPE_PARAMETER => "kk-parameter",
         HTML_SCOPE_TYPE => "kk-type",
         HTML_SCOPE_NUMBER => "kk-number",
         HTML_SCOPE_OPERATOR => "kk-operator",
@@ -901,7 +898,9 @@ double = n -> do
             verbatim 'heredoc'
         '''
         kw = :std/empty-list
-        ns = #:db{ :host "localhost" }
+        inc = #(% + 1)
+        rem-val = 10 mod 3 + 10 rem 3
+        div-p = #(%/2)
         in-heredoc = true and not false
         in-heredoc |> id
     else
@@ -996,7 +995,9 @@ end ; trailing note
         assert!(pairs.contains(&("/:a ^ <[0..9a..f]> ** 64 $ /", TOK_REGEXP, 0)));
         assert!(pairs.contains(&("/:i '/nix/store/' \\w+/", TOK_REGEXP, 0)));
         assert!(pairs.contains(&(":std/empty-list", TOK_ENUM_MEMBER, MOD_READONLY)));
-        assert!(pairs.contains(&("#:db", TOK_NAMESPACE, 0)));
+        assert!(pairs.contains(&("%", TOK_PARAMETER, 0)));
+        assert!(pairs.contains(&("mod", TOK_KEYWORD, 0)));
+        assert!(pairs.contains(&("rem", TOK_KEYWORD, 0)));
         assert!(
             pairs.contains(&("in-heredoc", TOK_VARIABLE, 0)),
             "kebab-case `in-heredoc` must classify as variable, not keyword `in`: {:?}",

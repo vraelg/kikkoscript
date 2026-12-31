@@ -53,6 +53,7 @@ mod solve;
 mod traits;
 mod walk;
 
+pub(crate) use decls::analyze_sst_mut_profile;
 pub(crate) use interface_bridge::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec};
 #[cfg(test)]
 pub(crate) use traits::ContractScalarKind;
@@ -237,9 +238,9 @@ struct ModuleExportsData {
     /// `true` iff this module (or any nested submodule) defines an escaping
     /// `mut` factory closure or module functor.
     pub has_escaping_mut_factory: bool,
-    /// `true` exclusively for inline `mod do ... end` blocks without `@pub`
+    /// `true` exclusively for inline `module do ... end` blocks without `@pub`
     /// whose locally declared types/contracts are exposed to the immediately
-    /// enclosing lexical scope upon assignment (`m = mod do ... end`).
+    /// enclosing lexical scope upon assignment (`m = module do ... end`).
     pub expose_types_to_outer: bool,
     /// Cached summary bit: `true` iff this module or any transitive nested
     /// submodule declares or forwards a boundary contract that may need path
@@ -261,7 +262,7 @@ struct ModuleExportsData {
 }
 
 /// Arbitrary-depth static export table for a statically known module binding
-/// (inline `mod do ... end`, file module, `HostModule`, or separately compiled
+/// (inline `module do ... end`, file module, `HostModule`, or separately compiled
 /// [`ModuleInterface`](crate::compiler::interface::ModuleInterface)).
 #[derive(Debug, Clone, Default)]
 struct ModuleExports {
@@ -823,6 +824,11 @@ pub(in crate::compiler::unify) enum AdtEscapeVisibility<'a> {
 #[derive(Debug, Clone)]
 pub(in crate::compiler::unify) enum EscapePayload {
     Ty(Ty),
+    /// Local-only escape payload (e.g. from `SolveSinkKind::LocalOnly` during
+    /// eager `==` / `!=` / `~~` resolution): checked against enclosing local
+    /// `effect` scopes without spuriously propagating `has_escape_sink = true`
+    /// onto a pure enclosing `impl` block.
+    LocalOnlyTy(Ty),
     EffectRow(EffectRow),
     FieldRow(FieldRow),
 }
@@ -844,6 +850,7 @@ struct RecordDef {
     qualified_name: String,
     param_count: usize,
     fields: Vec<(String, PortableTypeExpr)>,
+    defaults: Arc<BTreeMap<String, Arc<crate::compiler::interface::PortableConst>>>,
     is_opaque: bool,
     sealed: bool,
     contract: Option<(DictAccess, String)>,
@@ -969,6 +976,12 @@ pub(super) const MAX_INSTANTIATE_NODES: usize = 200_000;
 /// Hard cumulative node-expansion budget for surface `TypeExpr` lowering
 /// (`resolve_type_expr`), stopping exponential type-alias DAGs (`T1 -> (T0, T0, T0, T0)`).
 pub(super) const MAX_TYPE_EXPR_NODES: usize = 50_000;
+/// Cumulative `PortableConst` node/string-weight budget per single record declaration's defaults.
+pub(super) const MAX_RECORD_DEFAULT_PER_RECORD_COST: usize = 2_048;
+/// Cumulative `PortableConst` node/string-weight budget across all record default declarations in a compilation unit.
+pub(super) const MAX_RECORD_DEFAULT_TOTAL_COST: usize = 16_384;
+/// Cumulative `PortableConst` node/string-weight budget across all `Record { .. }` default-fill sites in a compilation unit.
+pub(super) const MAX_RECORD_DEFAULT_FILL_COST: usize = 16_384;
 /// Maximum nested speculative backtracking depth when checking against explicit
 /// Hybrid B unions (`A | B`), eliminating exponential `O(2^N)` compile-time DoS.
 pub(super) const MAX_HYBRID_BACKTRACK_DEPTH: usize = 12;
@@ -1164,6 +1177,8 @@ pub(super) struct TrailMark {
     row_vars_len: usize,
     decimal_lit_vars_len: usize,
     field_access_sites_len: usize,
+    inter_arm_bound_syms_stack_len: usize,
+    inter_arm_bound_syms_top_len: usize,
     wanted_stack_len: usize,
     wanted_top_len: usize,
     smartmatch_stack_len: usize,
@@ -1172,6 +1187,8 @@ pub(super) struct TrailMark {
     tuple_index_top_len: usize,
     solved_tuple_indices_trail_len: usize,
     smartmatch_sites_trail_len: usize,
+    eq_sites_trail_len: usize,
+    record_default_sites_trail_len: usize,
     given_dicts_len: usize,
     effect_scope_stack_len: usize,
     effect_scope_top_len: usize,
@@ -1180,6 +1197,12 @@ pub(super) struct TrailMark {
     effect_payload_log_len: usize,
     closed_eff_cands_len: usize,
     decl_undo_len: usize,
+    decl_scope_depth: usize,
+    decl_scope_id: usize,
+    in_root_block: bool,
+    active_decl_scopes_len: usize,
+    active_trait_shadow_log_len: usize,
+    active_any_trait_shadows_len: usize,
     ann_scope_trail_len: usize,
     impls_len: usize,
     pub(in crate::compiler::unify) env_trail_len: usize,
@@ -1209,6 +1232,11 @@ enum ClampItem<'a> {
 /// Isolated snapshot of per-site elaboration maps in [`TraitPlan`], used to
 /// keep failed speculative probes and Castagna intersection arms from leaking
 /// or silently overwriting each other's static dispatch sites.
+pub(in crate::compiler::unify) type RecordDefaultEntries =
+    Vec<(String, Arc<crate::compiler::interface::PortableConst>)>;
+pub(in crate::compiler::unify) type RecordDefaultSiteTrail =
+    Vec<(crate::common::SpanKey, Option<RecordDefaultEntries>)>;
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct TraitPlanSitesSnapshot {
     pub method_sites: HashMap<(crate::common::SpanKey, UniqueSymbol), (String, DictExpr)>,
@@ -1228,6 +1256,10 @@ pub(super) struct TraitPlanSitesSnapshot {
     pub contract_return_sites: HashMap<crate::common::SpanKey, Vec<traits::ContractCheck>>,
     pub contract_param_checks: HashMap<UniqueSymbol, Vec<traits::ContractCheck>>,
     pub struct_variant_ctors: HashSet<crate::common::SpanKey>,
+    pub record_default_sites: HashMap<crate::common::SpanKey, RecordDefaultEntries>,
+    pub record_default_sites_trail: RecordDefaultSiteTrail,
+    pub eq_sites: HashMap<crate::common::SpanKey, DictExpr>,
+    pub eq_sites_trail: Vec<(crate::common::SpanKey, Option<DictExpr>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1292,6 +1324,10 @@ struct CheckLimits {
     resolve_type_budget: usize,
     /// Cumulative node budget across `Unifier::instantiate` calls.
     instantiate_node_budget: usize,
+    /// Cumulative `PortableConst` budget across all record default declarations in this unit.
+    record_default_const_budget: usize,
+    /// Cumulative `PortableConst` budget across all `Record { .. }` default-fill sites in this unit.
+    record_default_fill_budget: usize,
     /// When `true` (exclusively while resolving `impl Trait for Target`), lower
     /// `{ field :: T, .. }` to structural `Ty::Record(FieldRow::from_fields(..., Some(rv)))`
     /// instead of a `HasFields`-constrained type variable.
@@ -1315,6 +1351,8 @@ impl Default for CheckLimits {
             alias_depth: 0,
             resolve_type_budget: MAX_TYPE_EXPR_NODES,
             instantiate_node_budget: MAX_INSTANTIATE_NODES,
+            record_default_const_budget: MAX_RECORD_DEFAULT_TOTAL_COST,
+            record_default_fill_budget: MAX_RECORD_DEFAULT_FILL_COST,
             resolve_open_record_as_row: false,
             silent_mismatch_depth: 0,
         }
@@ -1450,7 +1488,7 @@ enum DeclUndoEntry {
 }
 
 /// Tagged undo log record distinguishing lexical `with_decl_scope` declarations
-/// (`owner_scope_depth: Some(depth)`), active `mod do ... end` mutations
+/// (`owner_scope_depth: Some(depth)`), active `module do ... end` mutations
 /// (`owner_mod_depth: Some(mod_depth)`), and root-level speculative trail
 /// records (`None`, `None`).
 #[derive(Debug, Clone)]
@@ -1458,6 +1496,15 @@ struct DeclUndoRecord {
     entry: DeclUndoEntry,
     owner_scope_depth: Option<usize>,
     owner_mod_depth: Option<usize>,
+}
+
+/// Watermark of an active lexical declaration scope or `module do ... end`
+/// body used to enforce lexical isolation of local `impl` / `trait`
+/// declarations across multi-frame constraint drains and probes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ActiveDeclScope {
+    pub(super) constraint_start_id: usize,
+    pub(super) impls_len: usize,
 }
 
 /// Checkpoint saved when entering a nested lexical declaration scope.
@@ -1469,6 +1516,7 @@ pub(in crate::compiler::unify) struct DeclScopeMark {
     prev_scope_id: usize,
     live_mut_syms_len: usize,
     live_mod_syms_len: usize,
+    active_decl_scopes_len: usize,
     prev_in_root_block: bool,
 }
 
@@ -1537,6 +1585,10 @@ struct TypeEnv {
     /// Deterministic provenance-qualified registry of every nominal `TypeDef`
     /// declared or imported during compilation (`qualified_name -> TypeDef`).
     canonical_type_defs: BTreeMap<String, TypeDef>,
+    /// Active cycle-detection guard storing `qualified_name`s of nominal `record`
+    /// declarations whose Variant A constant default field values are currently
+    /// being validated and lowered.
+    visiting_record_defaults: HashSet<String>,
     /// Monotonic epoch bumped on every mutation or rollback of `type_defs` or
     /// `canonical_type_defs` to invalidate `variance_cache`.
     variance_epoch: u64,
@@ -1597,20 +1649,20 @@ struct TypeEnv {
     /// session dependency capture records every outer root symbol reference.
     session_root_syms: HashSet<UniqueSymbol>,
     /// Stack of `(bare_name, qualified_name)` pairs declared inside each active
-    /// `mod do ... end` body so opaque sealing covers every locally declared
+    /// `module do ... end` body so opaque sealing covers every locally declared
     /// canonical type even when its bare name is later shadowed by another
     /// declaration or `use` import.
     local_declared_types_stack: Vec<Vec<(String, String)>>,
-    /// Stack of trait names declared inside each active `mod do ... end` body so
+    /// Stack of trait names declared inside each active `module do ... end` body so
     /// shadowed or renamed `@pub` traits are exported accurately.
     local_declared_traits_stack: Vec<HashSet<String>>,
     /// Stack of trait names imported via `use` at top level of each active
-    /// `mod do ... end` body so `@pub` trait re-exports succeed even when
+    /// `module do ... end` body so `@pub` trait re-exports succeed even when
     /// duplicate-origin trait imports take the O(1) fast path.
     local_imported_traits_stack: Vec<HashSet<String>>,
     /// Stack of exact `(local_sym -> local_trait_name)` bindings imported via
     /// runtime module `use` destructuring at top level of each active
-    /// `mod do ... end` body so the dynamic-functor `sm.exports` fallback
+    /// `module do ... end` body so the dynamic-functor `sm.exports` fallback
     /// exports a trait only when its own symbol is exported (never when an
     /// unrelated runtime value or grammar shares the trait name).
     local_imported_trait_syms_stack: Vec<HashMap<UniqueSymbol, String>>,
@@ -1631,7 +1683,7 @@ struct TypeEnv {
     /// `(qualified_name, ContractKind)` so enclosing and nested modules can
     /// forward private contracts cleanly.
     contract_sym_to_qname: TrailMap<UniqueSymbol, (String, ContractKind)>,
-    /// Module-local `UniqueSymbol`s belonging to `mod do ... end` scopes that
+    /// Module-local `UniqueSymbol`s belonging to `module do ... end` scopes that
     /// have already exited; any `DictAccess` rooted at a symbol in this set is
     /// dead at runtime and must be rebound to a live outer `ModulePath`.
     dead_mod_syms: TrailMap<UniqueSymbol, ()>,
@@ -1650,7 +1702,7 @@ struct TypeEnv {
     /// cannot clear enclosing `with_decl_scope` undo records.
     decl_scope_depth: usize,
     /// Stack of `decl_scope_depth` baselines recorded on entering each active
-    /// `mod do ... end` body (`local_decl_scope_depth() = decl_scope_depth - base`).
+    /// `module do ... end` body (`local_decl_scope_depth() = decl_scope_depth - base`).
     module_decl_base_stack: Vec<usize>,
     /// Unique monotonic identifier of the active nested declaration scope (`0` at root).
     decl_scope_id: usize,
@@ -1660,6 +1712,23 @@ struct TypeEnv {
     /// Undo log restoring declaration table mutations upon leaving nested scopes
     /// or rolling back speculative trails.
     decl_undo_stack: Vec<DeclUndoRecord>,
+    /// Active enclosing lexical declaration scopes and `module do ... end`
+    /// bodies whose local `impl` / `trait` declarations must stay hidden from
+    /// constraints originating outside them (`origin_id < constraint_start_id`).
+    active_decl_scopes: Vec<ActiveDeclScope>,
+    /// Secondary index mapping each shadowed/local trait name to the strictly
+    /// ascending stack of `active_decl_scopes` indices that introduced a
+    /// `TraitDef` or `BackingTraitDef` for that name, enabling O(1) blocked
+    /// checks after binary search on `active_decl_scopes`.
+    active_trait_shadows: HashMap<String, Vec<usize>>,
+    /// Strictly ascending stack of `active_decl_scopes` indices that
+    /// introduced any `TraitDef` or `BackingTraitDef`, enabling O(1)
+    /// smartmatch blocked checks after binary search on `active_decl_scopes`.
+    active_any_trait_shadows: Vec<usize>,
+    /// Append-only log of `(scope_idx, trait_name)` entries pushed onto
+    /// `active_trait_shadows`, enabling O(mutations) unwinding on scope exit
+    /// and speculative trail rollback.
+    active_trait_shadow_log: Vec<(usize, String)>,
 }
 
 /// Static trait/impl tables, wanted constraint stacks, and elaboration plan.
@@ -1675,7 +1744,15 @@ struct TraitCtx {
     /// Maps a trait method's `UniqueSymbol` to `(trait_name, method_name)`.
     trait_method_syms: HashMap<UniqueSymbol, (String, String)>,
     /// In-scope static `impl` declarations (ordered lexically).
-    impl_defs: Vec<ImplDef>,
+    impl_defs: Vec<Arc<ImplDef>>,
+    /// Secondary index mapping `trait_name -> Vec<impl_idx>` (strictly ascending,
+    /// kept in lockstep with `impl_defs` across push/truncate/split_off/rollback).
+    impl_by_trait: HashMap<String, Vec<usize>>,
+    /// Count of in-scope non-prelude canonical `impl Eq` definitions
+    /// (`trait_name == "Eq" && has_canonical_eq_sig && !is_canonical_eq`),
+    /// kept in lockstep with `impl_defs` across push/truncate/split_off so
+    /// `find_overlapping_canonical_eq_impl_from` exits in `O(1)` when zero.
+    custom_canonical_eq_count: usize,
     /// Indices into `impl_defs` that were imported at session root level via
     /// an unpersisted `use` statement or declared in a non-root `do ... end`.
     pub(super) session_use_impl_indices: HashSet<usize>,
@@ -1686,7 +1763,7 @@ struct TraitCtx {
     /// Per-module stack capturing `@pub use` re-exported impl dictionaries bound
     /// to local symbols even when the same-origin impl was already imported into
     /// `impl_defs` via a prior non-pub `use` or enclosing scope.
-    reexported_impls_stack: Vec<Vec<ImplDef>>,
+    reexported_impls_stack: Vec<Vec<Arc<ImplDef>>>,
     /// Local given dictionaries (from constrained `impl`s and `Trait a => ...`).
     given_dicts: Vec<GivenDict>,
     /// Enclosing `impl` blocks allowing zero-allocation direct recursive method calls.
@@ -1709,6 +1786,12 @@ struct TraitCtx {
     solved_tuple_indices: TrailMap<usize, ()>,
     /// Undo trail for `trait_plan.smartmatch_sites` mutations during speculative backtracking.
     smartmatch_sites_trail: Vec<(crate::common::SpanKey, Option<DictExpr>)>,
+    /// Undo trail for `trait_plan.eq_sites` mutations during speculative backtracking.
+    eq_sites_trail: Vec<(crate::common::SpanKey, Option<DictExpr>)>,
+    /// Undo trail for `trait_plan.record_default_sites` mutations during speculative backtracking.
+    record_default_sites_trail: RecordDefaultSiteTrail,
+    /// Optional detailed diagnostic hint recorded when structural `Eq` solving rejects a type.
+    last_eq_rejection_hint: Option<String>,
     /// Next unique wanted-constraint ID for `DictExpr::Deferred`.
     next_constraint_id: usize,
     /// Next fresh synthetic `UniqueSymbol` ID for impl-local method bindings.
@@ -1734,6 +1817,12 @@ impl TraitCtx {
     }
 }
 
+/// Canonical per-bound key `(trait_name, eq_sig_filter, ty_arity, has_eff_var)`
+/// used to verify dictionary calling-convention consistency across Castagna
+/// intersection arms (including nested intersections whose inner arms roll back
+/// `scopes.env` before returning to an enclosing arm).
+pub(super) type InterBoundKey = (String, crate::common::EqSigFilter, usize, bool);
+
 /// Post-check lowering trackers (decimal defaulting, field-slot hints,
 /// Castagna intersection arm diagnostics, and opt-in LSP side-table).
 #[derive(Debug, Clone, Default)]
@@ -1752,6 +1841,10 @@ struct ElaborateTrackers {
     /// annotation, consumed when entering the annotated lambda so diagnostics
     /// can point directly at the violated signature arm.
     pending_inter_arm_spans: Option<Vec<crate::common::Span>>,
+    /// Per-active-intersection-arm stack capturing `(sym, trait_bounds)` pairs
+    /// propagated upward from completed nested intersections whose arms have
+    /// already rolled back `scopes.env`.
+    inter_arm_bound_syms_stack: Vec<Vec<(UniqueSymbol, Vec<InterBoundKey>)>>,
     /// Opt-in side-table collector enabled exclusively by editor/LSP inspection
     /// (`inspect`). Stored behind `Option<Box<_>>` (8 bytes) so normal
     /// compilation allocates zero side-table maps and stays stack-lean.
@@ -1808,7 +1901,7 @@ pub(crate) struct TypedSideTable {
 pub(super) struct IntersectionArmCtx {
     pub(super) arm_index: usize,
     pub(super) total_arms: usize,
-    pub(super) arm_sig: String,
+    pub(super) arm_sig: Arc<str>,
     pub(super) arm_span: Option<crate::common::Span>,
     pub(super) param_name: Option<String>,
     pub(super) active_input: Option<Ty>,
@@ -1864,6 +1957,7 @@ impl Unifier {
                 ann_scope_trail: Vec::new(),
                 type_defs: HashMap::new(),
                 canonical_type_defs: BTreeMap::new(),
+                visiting_record_defaults: HashSet::new(),
                 variance_epoch: 0,
                 variance_cache: None,
                 module_provenance_prefix: String::from("root"),
@@ -1899,12 +1993,18 @@ impl Unifier {
                 decl_scope_id: 0,
                 next_decl_scope_id: 0,
                 decl_undo_stack: Vec::new(),
+                active_decl_scopes: Vec::new(),
+                active_trait_shadows: HashMap::new(),
+                active_any_trait_shadows: Vec::new(),
+                active_trait_shadow_log: Vec::new(),
             },
             traits: TraitCtx {
                 trait_defs: HashMap::new(),
                 backing_trait_defs: HashMap::new(),
                 trait_method_syms: HashMap::new(),
                 impl_defs: Vec::new(),
+                impl_by_trait: HashMap::new(),
+                custom_canonical_eq_count: 0,
                 session_use_impl_indices: HashSet::new(),
                 session_tainted_constrained_syms: HashSet::new(),
                 reexported_impls_stack: Vec::new(),
@@ -1917,6 +2017,9 @@ impl Unifier {
                 tuple_index_stack: vec![Vec::new()],
                 solved_tuple_indices: TrailMap::new(),
                 smartmatch_sites_trail: Vec::new(),
+                eq_sites_trail: Vec::new(),
+                record_default_sites_trail: Vec::new(),
+                last_eq_rejection_hint: None,
                 next_constraint_id: 0,
                 next_synthetic_sym: meta.next_unique_id + 1,
                 next_trait_origin_id: 1,
@@ -1927,7 +2030,7 @@ impl Unifier {
     }
 
     /// Active nested lexical declaration depth relative to the innermost
-    /// enclosing `mod do ... end` body (`0` at program root or module root).
+    /// enclosing `module do ... end` body (`0` at program root or module root).
     #[inline]
     pub(in crate::compiler::unify) fn local_decl_scope_depth(&self) -> usize {
         self.scopes
@@ -2097,13 +2200,74 @@ impl Unifier {
     }
 
     #[inline]
+    fn is_custom_canonical_eq(imp: &ImplDef) -> bool {
+        imp.trait_name == "Eq" && imp.has_canonical_eq_sig && !imp.is_canonical_eq
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn push_impl_def(&mut self, imp: Arc<ImplDef>) -> usize {
+        let idx = self.traits.impl_defs.len();
+        if Self::is_custom_canonical_eq(&imp) {
+            self.traits.custom_canonical_eq_count += 1;
+        }
+        self.traits
+            .impl_by_trait
+            .entry(imp.trait_name.clone())
+            .or_default()
+            .push(idx);
+        self.traits.impl_defs.push(imp);
+        idx
+    }
+
+    #[inline]
     pub(in crate::compiler::unify) fn truncate_impl_defs(&mut self, len: usize) {
-        self.traits.impl_defs.truncate(len);
+        while self.traits.impl_defs.len() > len {
+            let removed_idx = self.traits.impl_defs.len() - 1;
+            let removed = self.traits.impl_defs.pop().unwrap();
+            if Self::is_custom_canonical_eq(&removed) {
+                debug_assert!(self.traits.custom_canonical_eq_count > 0);
+                self.traits.custom_canonical_eq_count =
+                    self.traits.custom_canonical_eq_count.saturating_sub(1);
+            }
+            if let Some(bucket) = self.traits.impl_by_trait.get_mut(&removed.trait_name) {
+                let popped = bucket.pop();
+                debug_assert_eq!(popped, Some(removed_idx));
+                if bucket.is_empty() {
+                    self.traits.impl_by_trait.remove(&removed.trait_name);
+                }
+            }
+        }
         if !self.traits.session_use_impl_indices.is_empty() {
             self.traits
                 .session_use_impl_indices
                 .retain(|&idx| idx < len);
         }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn split_off_impl_defs(&mut self, len: usize) -> Vec<Arc<ImplDef>> {
+        let popped = self.traits.impl_defs.split_off(len);
+        for (offset, imp) in popped.iter().enumerate().rev() {
+            let removed_idx = len + offset;
+            if Self::is_custom_canonical_eq(imp) {
+                debug_assert!(self.traits.custom_canonical_eq_count > 0);
+                self.traits.custom_canonical_eq_count =
+                    self.traits.custom_canonical_eq_count.saturating_sub(1);
+            }
+            if let Some(bucket) = self.traits.impl_by_trait.get_mut(&imp.trait_name) {
+                let popped_idx = bucket.pop();
+                debug_assert_eq!(popped_idx, Some(removed_idx));
+                if bucket.is_empty() {
+                    self.traits.impl_by_trait.remove(&imp.trait_name);
+                }
+            }
+        }
+        if !self.traits.session_use_impl_indices.is_empty() {
+            self.traits
+                .session_use_impl_indices
+                .retain(|&idx| idx < len);
+        }
+        popped
     }
 
     #[inline]
@@ -2873,6 +3037,7 @@ impl Unifier {
                 self.insert_scoped_backing_trait_def(canon_name, canon_def);
             }
         }
+        self.record_active_trait_shadow(&name);
         self.record_decl_undo(DeclUndoEntry::TraitDef(name, prev));
     }
 
@@ -2884,7 +3049,80 @@ impl Unifier {
         def: TraitDef,
     ) {
         let prev = self.traits.backing_trait_defs.insert(name.clone(), def);
+        self.record_active_trait_shadow(&name);
         self.record_decl_undo(DeclUndoEntry::BackingTraitDef(name, prev));
+    }
+
+    #[inline]
+    fn record_active_trait_shadow(&mut self, name: &str) {
+        let Some(scope_idx) = self.scopes.active_decl_scopes.len().checked_sub(1) else {
+            return;
+        };
+        let pushed = if let Some(indices) = self.scopes.active_trait_shadows.get_mut(name) {
+            if indices.last() != Some(&scope_idx) {
+                indices.push(scope_idx);
+                true
+            } else {
+                false
+            }
+        } else {
+            self.scopes
+                .active_trait_shadows
+                .insert(name.to_string(), vec![scope_idx]);
+            true
+        };
+        if pushed {
+            self.scopes
+                .active_trait_shadow_log
+                .push((scope_idx, name.to_string()));
+        }
+        if self.scopes.active_any_trait_shadows.last() != Some(&scope_idx) {
+            self.scopes.active_any_trait_shadows.push(scope_idx);
+        }
+    }
+
+    #[inline]
+    fn pop_active_trait_shadow_entry(&mut self) {
+        if let Some((s, name)) = self.scopes.active_trait_shadow_log.pop() {
+            if let Some(indices) = self.scopes.active_trait_shadows.get_mut(&name) {
+                if indices.last() == Some(&s) {
+                    indices.pop();
+                }
+                if indices.is_empty() {
+                    self.scopes.active_trait_shadows.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// Truncates `active_decl_scopes` down to `new_len` and unwinds every
+    /// trait-shadow index entry belonging to scopes at or above `new_len`.
+    pub(super) fn truncate_active_decl_scopes(&mut self, new_len: usize) {
+        self.scopes.active_decl_scopes.truncate(new_len);
+        while self
+            .scopes
+            .active_any_trait_shadows
+            .last()
+            .is_some_and(|&s| s >= new_len)
+        {
+            self.scopes.active_any_trait_shadows.pop();
+        }
+        while self
+            .scopes
+            .active_trait_shadow_log
+            .last()
+            .is_some_and(|(s, _)| *s >= new_len)
+        {
+            self.pop_active_trait_shadow_entry();
+        }
+    }
+
+    #[inline]
+    fn finish_pop_decl_scope_state(&mut self, mark: &DeclScopeMark) {
+        self.truncate_active_decl_scopes(mark.active_decl_scopes_len);
+        self.scopes.decl_scope_depth = self.scopes.decl_scope_depth.saturating_sub(1);
+        self.scopes.decl_scope_id = mark.prev_scope_id;
+        self.effects.in_root_block = mark.prev_in_root_block;
     }
 
     /// Looks up a trait definition across surface `trait_defs` and private
@@ -2983,23 +3221,97 @@ impl Unifier {
     }
 
     /// Enters a nested lexical declaration scope (`lambda`, non-root block,
-    /// `if` branch, `match` arm, `handle`, `restart`, `defer`) in O(1) with
-    /// zero allocations on the fast path.
+    /// `if` branch, `match` arm, `handle`, `restart`, `defer`) in amortized O(1).
     pub(in crate::compiler::unify) fn push_decl_scope(&mut self) -> DeclScopeMark {
         self.scopes.decl_scope_depth += 1;
         let prev_scope_id = self.scopes.decl_scope_id;
         self.scopes.next_decl_scope_id += 1;
         self.scopes.decl_scope_id = self.scopes.next_decl_scope_id;
         let prev_in_root_block = core::mem::replace(&mut self.effects.in_root_block, false);
+        let undo_len = self.scopes.decl_undo_stack.len();
+        let impls_len = self.traits.impl_defs.len();
+        let constraint_start_id = self.traits.next_constraint_id;
+        let active_decl_scopes_len = self.scopes.active_decl_scopes.len();
+        self.scopes.active_decl_scopes.push(ActiveDeclScope {
+            constraint_start_id,
+            impls_len,
+        });
         DeclScopeMark {
-            undo_len: self.scopes.decl_undo_stack.len(),
-            impls_len: self.traits.impl_defs.len(),
-            constraint_start_id: self.traits.next_constraint_id,
+            undo_len,
+            impls_len,
+            constraint_start_id,
             prev_scope_id,
             live_mut_syms_len: self.scopes.live_mut_syms.len(),
             live_mod_syms_len: self.scopes.live_mod_syms.len(),
+            active_decl_scopes_len,
             prev_in_root_block,
         }
+    }
+
+    /// Returns `true` when any active lexical declaration scope or `module`
+    /// body entered after `origin_id` (`origin_id < scope.constraint_start_id`)
+    /// introduced a local `impl` or local/shadowed `trait` for `trait_name`.
+    pub(super) fn is_constraint_blocked_by_active_decl_scopes(
+        &self,
+        origin_id: usize,
+        trait_name: &str,
+    ) -> bool {
+        let scopes = &self.scopes.active_decl_scopes;
+        if scopes.is_empty() {
+            return false;
+        }
+        let first_idx = scopes.partition_point(|s| s.constraint_start_id <= origin_id);
+        if first_idx >= scopes.len() {
+            return false;
+        }
+        let min_impls_len = scopes[first_idx].impls_len;
+        self.traits
+            .impl_by_trait
+            .get(trait_name)
+            .and_then(|indices| indices.last())
+            .is_some_and(|&idx| idx >= min_impls_len)
+            || self
+                .scopes
+                .active_trait_shadows
+                .get(trait_name)
+                .and_then(|indices| indices.last())
+                .is_some_and(|&s_idx| s_idx >= first_idx)
+    }
+
+    /// Returns `true` when an outer deferred `~~` smartmatch (`sm_id <
+    /// scope.constraint_start_id`) must stay pending while any active inner
+    /// lexical declaration scope, `module` body, local `GivenDict`, or active
+    /// `ActiveSelfImpl` introduced after `sm_id` is in scope (blocking inner
+    /// `impl`s, local/shadowed `trait`s, self-impl shortcuts, and transitive
+    /// sub-constraint `impl`s of `Eq` from hijacking outer `~~` sites).
+    pub(super) fn is_smartmatch_blocked_by_active_decl_scopes(&self, sm_id: usize) -> bool {
+        if self
+            .traits
+            .given_dicts
+            .last()
+            .is_some_and(|g| sm_id < g.constraint_start_id)
+            || self
+                .traits
+                .active_self_impls
+                .last()
+                .is_some_and(|a| sm_id < a.constraint_start_id)
+        {
+            return true;
+        }
+        let scopes = &self.scopes.active_decl_scopes;
+        if scopes.is_empty() {
+            return false;
+        }
+        let first_idx = scopes.partition_point(|s| s.constraint_start_id <= sm_id);
+        if first_idx >= scopes.len() {
+            return false;
+        }
+        self.traits.impl_defs.len() > scopes[first_idx].impls_len
+            || self
+                .scopes
+                .active_any_trait_shadows
+                .last()
+                .is_some_and(|&s_idx| s_idx >= first_idx)
     }
 
     fn apply_decl_undo_entry(&mut self, entry: DeclUndoEntry, is_scoped: bool) {
@@ -3146,7 +3458,7 @@ impl Unifier {
 
     /// Registers a live lexical module binding `sym -> exports`, retiring any
     /// prior module binding with the same lexical name in the same scope.
-    /// Mutable bindings are never registered so `mut m = mod do ... end`
+    /// Mutable bindings are never registered so `mut m = module do ... end`
     /// cannot smuggle polymorphic module exports across reassignments.
     pub(in crate::compiler::unify) fn register_live_module(
         &mut self,
@@ -3237,6 +3549,154 @@ impl Unifier {
         }
     }
 
+    /// Drains scope-local deferred tuple-index projections (`id >= constraint_start_id`),
+    /// active tuple indices across frames (when `active_ti_span` is `Some`),
+    /// scope-local deferred smartmatches (`id >= constraint_start_id`), and
+    /// active/scope-local multi-parameter wanted constraints in a bounded
+    /// fixed-point loop so multi-step `wanted <-> ti <-> sm` chains resolve
+    /// before scope exit.
+    fn drain_scope_tuple_indices_and_smartmatches(
+        &mut self,
+        constraint_start_id: usize,
+        allow_defer_compound: bool,
+        active_ti_span: Option<&Span>,
+    ) -> Result<(), Syntax> {
+        let mut pending_ti = if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
+            if top_ti.iter().any(|ti| ti.id >= constraint_start_id) {
+                let mut kept = Vec::with_capacity(top_ti.len());
+                let mut extracted = Vec::new();
+                for ti in core::mem::take(top_ti) {
+                    if ti.id >= constraint_start_id {
+                        if self.traits.solved_tuple_indices.remove(&ti.id).is_none() {
+                            extracted.push(ti);
+                        }
+                    } else {
+                        kept.push(ti);
+                    }
+                }
+                *top_ti = kept;
+                extracted
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut pending_sm = if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
+            if top_sm.iter().any(|sm| sm.id >= constraint_start_id) {
+                let mut kept = Vec::with_capacity(top_sm.len());
+                let mut extracted = Vec::new();
+                for sm in core::mem::take(top_sm) {
+                    if sm.id >= constraint_start_id {
+                        extracted.push(sm);
+                    } else {
+                        kept.push(sm);
+                    }
+                }
+                *top_sm = kept;
+                extracted
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let mut extra_wanted = Vec::new();
+        let res: Result<(), Syntax> = (|| {
+            loop {
+                let pending_ti_changed = if !pending_ti.is_empty() {
+                    let (rem_ti, changed) = self
+                        .drain_resolved_tuple_indices_progress(core::mem::take(&mut pending_ti))?;
+                    pending_ti = rem_ti;
+                    changed
+                } else {
+                    false
+                };
+                let active_ti_changed = if let Some(sp) = active_ti_span {
+                    self.drain_active_tuple_indices_progress(sp)?
+                } else {
+                    false
+                };
+                let sm_changed = if !pending_sm.is_empty() {
+                    let (still_pending, changed) = self.drain_resolved_smartmatches_progress(
+                        core::mem::take(&mut pending_sm),
+                        &mut extra_wanted,
+                        allow_defer_compound,
+                    )?;
+                    pending_sm = still_pending;
+                    changed
+                } else {
+                    false
+                };
+                let wanted_changed = self.improve_wanted_slice_progress(&extra_wanted)?;
+                let mut active_wanted_changed = false;
+                let wanted_frame_count = self.traits.wanted_stack.len();
+                for w_idx in (0..wanted_frame_count).rev() {
+                    if self.traits.wanted_stack[w_idx].is_empty() {
+                        continue;
+                    }
+                    let frame_w = core::mem::take(&mut self.traits.wanted_stack[w_idx]);
+                    let imp_res = self.improve_wanted_slice_progress(&frame_w);
+                    let extra = core::mem::replace(&mut self.traits.wanted_stack[w_idx], frame_w);
+                    self.traits.wanted_stack[w_idx].extend(extra);
+                    if imp_res? {
+                        active_wanted_changed = true;
+                    }
+                }
+                let any_changed = pending_ti_changed
+                    || active_ti_changed
+                    || sm_changed
+                    || wanted_changed
+                    || active_wanted_changed;
+                if !any_changed {
+                    break;
+                }
+                if pending_ti.is_empty()
+                    && pending_sm.is_empty()
+                    && !wanted_changed
+                    && !active_wanted_changed
+                    && (active_ti_span.is_none() || !self.has_pending_tuple_indices())
+                {
+                    break;
+                }
+                if let Some(step_span) = active_ti_span
+                    .or_else(|| pending_sm.first().map(|s| &s.span))
+                    .or_else(|| pending_ti.first().map(|t| &t.span))
+                    .or_else(|| extra_wanted.first().map(|w| &w.span))
+                    .or_else(|| {
+                        self.traits
+                            .wanted_stack
+                            .iter()
+                            .rev()
+                            .find_map(|f| f.first().map(|w| &w.span))
+                    })
+                {
+                    cost::charge_unify_steps(
+                        &mut self.limits.unify_steps,
+                        1,
+                        "Type inference exceeded unification complexity limit while resolving smartmatches",
+                        step_span,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
+            top_ti.extend(pending_ti);
+        }
+        if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
+            top_sm.extend(pending_sm);
+        }
+        if !extra_wanted.is_empty() {
+            if let Some(top_w) = self.traits.wanted_stack.last_mut() {
+                top_w.extend(extra_wanted);
+            } else {
+                self.traits.wanted_stack.push(extra_wanted);
+            }
+        }
+        res
+    }
+
     /// Exits a nested lexical declaration scope, resolving any concrete or
     /// local-trait constraints added inside the scope while local `impl`
     /// dictionaries are still in scope, then rolling back all local `impl`,
@@ -3249,9 +3709,6 @@ impl Unifier {
         local_effect_check: Option<LocalEffectCheck<'_>>,
     ) -> Result<(), Syntax> {
         let popped_depth = self.scopes.decl_scope_depth;
-        self.scopes.decl_scope_depth = self.scopes.decl_scope_depth.saturating_sub(1);
-        self.scopes.decl_scope_id = mark.prev_scope_id;
-        self.effects.in_root_block = mark.prev_in_root_block;
         let has_undo = self.scopes.decl_undo_stack.len() > mark.undo_len;
         let has_impls = self.traits.impl_defs.len() > mark.impls_len;
         if !has_undo && !has_impls {
@@ -3260,6 +3717,17 @@ impl Unifier {
                     local_effect_check
                 {
                     if !frame.tags.is_empty() {
+                        if let Err(err) = self.drain_scope_tuple_indices_and_smartmatches(
+                            mark.constraint_start_id,
+                            true,
+                            Some(span),
+                        ) {
+                            self.maybe_clear_effect_mut_logs();
+                            self.scopes.live_mut_syms.truncate(mark.live_mut_syms_len);
+                            self.retire_live_mod_syms_from(mark.live_mod_syms_len);
+                            self.finish_pop_decl_scope_state(&mark);
+                            return Err(err);
+                        }
                         let empty_set: HashSet<String> = HashSet::new();
                         let excluded_mod_syms: HashSet<UniqueSymbol> = self
                             .scopes
@@ -3289,6 +3757,7 @@ impl Unifier {
                             self.maybe_clear_effect_mut_logs();
                             self.scopes.live_mut_syms.truncate(mark.live_mut_syms_len);
                             self.retire_live_mod_syms_from(mark.live_mod_syms_len);
+                            self.finish_pop_decl_scope_state(&mark);
                             return Err(err);
                         }
                     }
@@ -3300,6 +3769,7 @@ impl Unifier {
                 self.scopes.live_mut_syms.truncate(mark.live_mut_syms_len);
             }
             self.retire_live_mod_syms_from(mark.live_mod_syms_len);
+            self.finish_pop_decl_scope_state(&mark);
             return Ok(());
         }
 
@@ -3321,90 +3791,71 @@ impl Unifier {
                 })
                 .collect();
             let has_local_trait = !local_trait_names.is_empty();
+            let local_effect_span = local_effect_check
+                .as_ref()
+                .and_then(|(frame, .., span)| (!frame.tags.is_empty()).then_some(*span));
+            let has_local_effect = local_effect_span.is_some();
             if has_impls || has_local_trait {
                 resolve_res = (|| {
-                    let new_tis = if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
-                        if top_ti.iter().any(|ti| ti.id >= mark.constraint_start_id) {
-                            let mut kept = Vec::with_capacity(top_ti.len());
-                            let mut extracted = Vec::new();
-                            for ti in core::mem::take(top_ti) {
-                                if ti.id >= mark.constraint_start_id {
-                                    if self.traits.solved_tuple_indices.remove(&ti.id).is_none() {
-                                        extracted.push(ti);
+                    loop {
+                        self.drain_scope_tuple_indices_and_smartmatches(
+                            mark.constraint_start_id,
+                            false,
+                            local_effect_span,
+                        )?;
+                        let new_wanted = if let Some(top_w) = self.traits.wanted_stack.last_mut() {
+                            if top_w
+                                .iter()
+                                .any(|wc| wc.origin_id >= mark.constraint_start_id)
+                            {
+                                let mut kept = Vec::with_capacity(top_w.len());
+                                let mut extracted = Vec::new();
+                                for wc in core::mem::take(top_w) {
+                                    if wc.origin_id >= mark.constraint_start_id {
+                                        extracted.push(wc);
+                                    } else {
+                                        kept.push(wc);
                                     }
-                                } else {
-                                    kept.push(ti);
                                 }
+                                *top_w = kept;
+                                extracted
+                            } else {
+                                Vec::new()
                             }
-                            *top_ti = kept;
-                            extracted
                         } else {
                             Vec::new()
+                        };
+                        let resolved_before = self.traits.trait_plan.resolved_constraints.len();
+                        let wanted_span = new_wanted.first().map(|w| w.span.clone());
+                        if !new_wanted.is_empty() {
+                            let _ = self.resolve_wanted_for_scope(
+                                new_wanted,
+                                None,
+                                None,
+                                None,
+                                false,
+                            )?;
                         }
-                    } else {
-                        Vec::new()
-                    };
-                    if !new_tis.is_empty() {
-                        let pending_ti = self.drain_resolved_tuple_indices(new_tis)?;
-                        if let Some(top_ti) = self.traits.tuple_index_stack.last_mut() {
-                            top_ti.extend(pending_ti);
+                        let wanted_solved =
+                            self.traits.trait_plan.resolved_constraints.len() > resolved_before;
+                        if !wanted_solved {
+                            break;
                         }
-                    }
-                    let new_sms = if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
-                        if top_sm.iter().any(|sm| sm.id >= mark.constraint_start_id) {
-                            let mut kept = Vec::with_capacity(top_sm.len());
-                            let mut extracted = Vec::new();
-                            for sm in core::mem::take(top_sm) {
-                                if sm.id >= mark.constraint_start_id {
-                                    extracted.push(sm);
-                                } else {
-                                    kept.push(sm);
-                                }
-                            }
-                            *top_sm = kept;
-                            extracted
-                        } else {
-                            Vec::new()
+                        if let Some(step_span) = local_effect_span.or(wanted_span.as_ref()) {
+                            cost::charge_unify_steps(
+                                &mut self.limits.unify_steps,
+                                1,
+                                "Type inference exceeded unification complexity limit while resolving scope constraints",
+                                step_span,
+                            )?;
                         }
-                    } else {
-                        Vec::new()
-                    };
-                    if !new_sms.is_empty() {
-                        let mut extra_wanted = Vec::new();
-                        let pending =
-                            self.drain_resolved_smartmatches(new_sms, &mut extra_wanted, false)?;
-                        if let Some(top_sm) = self.traits.smartmatch_stack.last_mut() {
-                            top_sm.extend(pending);
-                        }
-                        if let Some(top_w) = self.traits.wanted_stack.last_mut() {
-                            top_w.extend(extra_wanted);
-                        }
-                    }
-                    let new_wanted = if let Some(top_w) = self.traits.wanted_stack.last_mut() {
-                        if top_w.iter().any(|wc| wc.id >= mark.constraint_start_id) {
-                            let mut kept = Vec::with_capacity(top_w.len());
-                            let mut extracted = Vec::new();
-                            for wc in core::mem::take(top_w) {
-                                if wc.id >= mark.constraint_start_id {
-                                    extracted.push(wc);
-                                } else {
-                                    kept.push(wc);
-                                }
-                            }
-                            *top_w = kept;
-                            extracted
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    if !new_wanted.is_empty() {
-                        let _ = self.resolve_wanted_for_scope(new_wanted, None, None, None, false)?;
                     }
                     if has_local_trait {
                         if let Some(top_w) = self.traits.wanted_stack.last() {
-                            for wc in top_w.iter().filter(|wc| wc.id >= mark.constraint_start_id) {
+                            for wc in top_w
+                                .iter()
+                                .filter(|wc| wc.origin_id >= mark.constraint_start_id)
+                            {
                                 if local_trait_names.contains(&wc.trait_name) {
                                     return Err(Syntax::error(
                                         &format!(
@@ -3434,6 +3885,12 @@ impl Unifier {
                     }
                     Ok(())
                 })();
+            } else if has_local_effect {
+                resolve_res = self.drain_scope_tuple_indices_and_smartmatches(
+                    mark.constraint_start_id,
+                    true,
+                    local_effect_span,
+                );
             }
         }
 
@@ -3442,6 +3899,11 @@ impl Unifier {
                 local_effect_check
             {
                 if !frame.tags.is_empty() {
+                    if let Err(err) = self.drain_active_tuple_indices(span) {
+                        resolve_res = Err(err);
+                    }
+                }
+                if resolve_res.is_ok() && !frame.tags.is_empty() {
                     let mut exiting_qnames: HashSet<String> = HashSet::new();
                     let mut excluded_type_def_keys: HashSet<String> = HashSet::new();
                     let mut restored_qnames: HashSet<String> = HashSet::new();
@@ -3514,6 +3976,7 @@ impl Unifier {
 
         self.truncate_impl_defs(mark.impls_len);
         self.replay_decl_scope_undo_to(mark.undo_len, popped_depth);
+        self.finish_pop_decl_scope_state(&mark);
         self.retire_live_mod_syms_from(mark.live_mod_syms_len);
         if resolve_local && resolve_res.is_ok() {
             self.prune_closed_mut_syms_from(mark.live_mut_syms_len);
@@ -3543,6 +4006,10 @@ impl Unifier {
             contract_return_sites: core::mem::take(&mut p.contract_return_sites),
             contract_param_checks: core::mem::take(&mut p.contract_param_checks),
             struct_variant_ctors: core::mem::take(&mut p.struct_variant_ctors),
+            record_default_sites: core::mem::take(&mut p.record_default_sites),
+            record_default_sites_trail: core::mem::take(&mut self.traits.record_default_sites_trail),
+            eq_sites: core::mem::take(&mut p.eq_sites),
+            eq_sites_trail: core::mem::take(&mut self.traits.eq_sites_trail),
         })
     }
 
@@ -3567,6 +4034,10 @@ impl Unifier {
         p.contract_return_sites = snap.contract_return_sites;
         p.contract_param_checks = snap.contract_param_checks;
         p.struct_variant_ctors = snap.struct_variant_ctors;
+        p.record_default_sites = snap.record_default_sites;
+        self.traits.record_default_sites_trail = snap.record_default_sites_trail;
+        p.eq_sites = snap.eq_sites;
+        self.traits.eq_sites_trail = snap.eq_sites_trail;
     }
 
     pub(in crate::compiler::unify) fn merge_trait_plan_sites(
@@ -3618,6 +4089,27 @@ impl Unifier {
             p.contract_param_checks.entry(k).or_insert(v);
         }
         p.struct_variant_ctors.extend(additions.struct_variant_ctors);
+        let trail_active = self.arena.trail_depth > 0;
+        for (k, v) in additions.record_default_sites {
+            let mut inserted = false;
+            p.record_default_sites.entry(k).or_insert_with(|| {
+                inserted = true;
+                v
+            });
+            if inserted && trail_active {
+                self.traits.record_default_sites_trail.push((k, None));
+            }
+        }
+        for (k, v) in additions.eq_sites {
+            let mut inserted = false;
+            p.eq_sites.entry(k).or_insert_with(|| {
+                inserted = true;
+                v
+            });
+            if inserted && trail_active {
+                self.traits.eq_sites_trail.push((k, None));
+            }
+        }
     }
 
     /// Pushes a new local-effect scope frame recording the pre-scope arena and
@@ -3669,6 +4161,15 @@ impl Unifier {
     pub(in crate::compiler::unify) fn note_effect_escape_payload(&mut self, ty: &Ty) {
         if !self.effects.effect_scope_stack.is_empty() {
             self.effects.escape_payloads.push(EscapePayload::Ty(ty.clone()));
+        }
+    }
+
+    #[inline]
+    pub(in crate::compiler::unify) fn note_effect_escape_payload_local_only(&mut self, ty: &Ty) {
+        if !self.effects.effect_scope_stack.is_empty() {
+            self.effects
+                .escape_payloads
+                .push(EscapePayload::LocalOnlyTy(ty.clone()));
         }
     }
 
@@ -4836,6 +5337,16 @@ impl Unifier {
                         return cap;
                     }
                 }
+                for (dname, dval) in &rec.defaults {
+                    total = total.saturating_add(cost::str_cost(dname));
+                    if total >= cap {
+                        return cap;
+                    }
+                    total = total.saturating_add(dval.cost_capped(cap.saturating_sub(total)));
+                    if total >= cap {
+                        return cap;
+                    }
+                }
             }
             PortableTypeDef::Alias {
                 name,
@@ -5763,6 +6274,7 @@ impl Unifier {
                     qualified_name: rec.qualified_name.clone(),
                     param_count: rec.param_count,
                     fields: Vec::new(),
+                    defaults: BTreeMap::new(),
                     is_opaque: true,
                     sealed: true,
                     contract_field_name: None,
@@ -6118,7 +6630,9 @@ impl Unifier {
                                 });
                             }
                         }
-                        Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                        Base::Record(fs)
+                        | Base::NominalRecord(_, fs)
+                        | Base::NominalRecordDefaults(_, fs) => {
                             for (_, v) in fs.iter().rev() {
                                 stack.push(WorkItem::Expr {
                                     expr: v,
@@ -8115,6 +8629,7 @@ impl Unifier {
                 trait_name: bound.trait_name.clone(),
                 ty_vars: remapped_vars,
                 eff_var: remapped_eff,
+                eq_sig_filter: bound.eq_sig_filter,
             });
         }
         self.arena.level -= 1;
@@ -9820,6 +10335,7 @@ impl Unifier {
             trait_name: bound.trait_name.clone(),
             ty_vars: resolved_vars,
             eff_var,
+            eq_sig_filter: bound.eq_sig_filter,
         })
     }
 
@@ -10967,6 +11483,12 @@ impl Unifier {
             row_vars_len: self.arena.row_vars.len(),
             decimal_lit_vars_len: self.trackers.decimal_lit_vars.len(),
             field_access_sites_len: self.trackers.field_access_sites.len(),
+            inter_arm_bound_syms_stack_len: self.trackers.inter_arm_bound_syms_stack.len(),
+            inter_arm_bound_syms_top_len: self
+                .trackers
+                .inter_arm_bound_syms_stack
+                .last()
+                .map_or(0, Vec::len),
             wanted_stack_len: self.traits.wanted_stack.len(),
             wanted_top_len: self.traits.wanted_stack.last().map_or(0, Vec::len),
             smartmatch_stack_len: self.traits.smartmatch_stack.len(),
@@ -10975,6 +11497,8 @@ impl Unifier {
             tuple_index_top_len: self.traits.tuple_index_stack.last().map_or(0, Vec::len),
             solved_tuple_indices_trail_len,
             smartmatch_sites_trail_len: self.traits.smartmatch_sites_trail.len(),
+            eq_sites_trail_len: self.traits.eq_sites_trail.len(),
+            record_default_sites_trail_len: self.traits.record_default_sites_trail.len(),
             given_dicts_len: self.traits.given_dicts.len(),
             effect_scope_stack_len: self.effects.effect_scope_stack.len(),
             effect_scope_top_len: self
@@ -10991,6 +11515,12 @@ impl Unifier {
                 .as_ref()
                 .map_or(0, |(_, v)| v.len()),
             decl_undo_len: self.scopes.decl_undo_stack.len(),
+            decl_scope_depth: self.scopes.decl_scope_depth,
+            decl_scope_id: self.scopes.decl_scope_id,
+            in_root_block: self.effects.in_root_block,
+            active_decl_scopes_len: self.scopes.active_decl_scopes.len(),
+            active_trait_shadow_log_len: self.scopes.active_trait_shadow_log.len(),
+            active_any_trait_shadows_len: self.scopes.active_any_trait_shadows.len(),
             ann_scope_trail_len: self.scopes.ann_scope_trail.len(),
             impls_len: self.traits.impl_defs.len(),
             env_trail_len,
@@ -11044,6 +11574,8 @@ impl Unifier {
             self.arena.ty_trail.clear();
             self.arena.row_trail.clear();
             self.traits.smartmatch_sites_trail.clear();
+            self.traits.eq_sites_trail.clear();
+            self.traits.record_default_sites_trail.clear();
             if !self.traits.solved_tuple_indices.is_empty() {
                 for frame in &mut self.traits.tuple_index_stack {
                     frame.retain(|ti| !self.traits.solved_tuple_indices.contains_key(&ti.id));
@@ -11052,7 +11584,10 @@ impl Unifier {
             }
             self.scopes.ann_scope_trail.clear();
             self.maybe_clear_effect_mut_logs();
-            if self.scopes.decl_scope_depth == 0 && self.scopes.module_decl_base_stack.is_empty() {
+            if self.scopes.decl_scope_depth == 0
+                && self.scopes.module_decl_base_stack.is_empty()
+                && self.scopes.active_decl_scopes.is_empty()
+            {
                 self.scopes.decl_undo_stack.clear();
             } else {
                 self.scopes
@@ -11156,6 +11691,12 @@ impl Unifier {
         self.scopes.live_mod_syms.truncate(mark.live_mod_syms_len);
         self.trackers.decimal_lit_vars.truncate(mark.decimal_lit_vars_len);
         self.trackers.field_access_sites.truncate(mark.field_access_sites_len);
+        self.trackers
+            .inter_arm_bound_syms_stack
+            .truncate(mark.inter_arm_bound_syms_stack_len);
+        if let Some(top) = self.trackers.inter_arm_bound_syms_stack.last_mut() {
+            top.truncate(mark.inter_arm_bound_syms_top_len);
+        }
         self.traits.wanted_stack.truncate(mark.wanted_stack_len);
         if let Some(top) = self.traits.wanted_stack.last_mut() {
             top.truncate(mark.wanted_top_len);
@@ -11197,20 +11738,57 @@ impl Unifier {
                 }
             }
         }
+        while self.traits.eq_sites_trail.len() > mark.eq_sites_trail_len {
+            let (key, prev) = self.traits.eq_sites_trail.pop().unwrap();
+            match prev {
+                Some(old) => {
+                    self.traits.trait_plan.eq_sites.insert(key, old);
+                }
+                None => {
+                    self.traits.trait_plan.eq_sites.remove(&key);
+                }
+            }
+        }
+        while self.traits.record_default_sites_trail.len() > mark.record_default_sites_trail_len {
+            let (key, prev) = self.traits.record_default_sites_trail.pop().unwrap();
+            match prev {
+                Some(old) => {
+                    self.traits.trait_plan.record_default_sites.insert(key, old);
+                }
+                None => {
+                    self.traits.trait_plan.record_default_sites.remove(&key);
+                }
+            }
+        }
         if let Some((_, ref mut cands)) = self.effects.closed_eff_candidates {
             cands.truncate(mark.closed_eff_cands_len);
         }
         self.truncate_impl_defs(mark.impls_len);
         self.replay_decl_undo_to(mark.decl_undo_len);
+        while self.scopes.active_trait_shadow_log.len() > mark.active_trait_shadow_log_len {
+            self.pop_active_trait_shadow_entry();
+        }
+        self.scopes
+            .active_any_trait_shadows
+            .truncate(mark.active_any_trait_shadows_len);
+        self.truncate_active_decl_scopes(mark.active_decl_scopes_len);
+        self.scopes.decl_scope_depth = mark.decl_scope_depth;
+        self.scopes.decl_scope_id = mark.decl_scope_id;
+        self.effects.in_root_block = mark.in_root_block;
         self.arena.level = mark.level;
         self.arena.trail_depth -= 1;
         if self.arena.trail_depth == 0 {
             self.arena.ty_trail.clear();
             self.arena.row_trail.clear();
             self.traits.smartmatch_sites_trail.clear();
+            self.traits.eq_sites_trail.clear();
+            self.traits.record_default_sites_trail.clear();
             self.scopes.ann_scope_trail.clear();
             self.maybe_clear_effect_mut_logs();
-            if self.scopes.decl_scope_depth == 0 && self.scopes.module_decl_base_stack.is_empty() {
+            if self.scopes.decl_scope_depth == 0
+                && self.scopes.module_decl_base_stack.is_empty()
+                && self.scopes.active_decl_scopes.is_empty()
+            {
                 self.scopes.decl_undo_stack.clear();
             } else {
                 self.scopes
@@ -12606,6 +13184,7 @@ mod r14_l2_tests {
                 trait_name: "Run".to_string(),
                 ty_vars: vec![quant_var],
                 eff_var: Some(linked_rv),
+                eq_sig_filter: crate::common::EqSigFilter::Any,
             }],
             escape_sink_ty_vars: Vec::new(),
             escape_sink_row_vars: Vec::new(),
@@ -12714,6 +13293,7 @@ mod r14_l2_tests {
                 trait_name: "Doer".to_string(),
                 ty_vars: vec![linked_v],
                 eff_var: Some(quant_ev),
+                eq_sig_filter: crate::common::EqSigFilter::Any,
             }],
             escape_sink_ty_vars: Vec::new(),
             escape_sink_row_vars: Vec::new(),
@@ -12775,6 +13355,7 @@ mod r14_l2_tests {
             trait_name: "Doer".to_string(),
             ty_vars: Vec::new(),
             eff_var: Some(ev),
+            eq_sig_filter: crate::common::EqSigFilter::Any,
         };
         let src = crate::common::Source::source("");
         let span = crate::common::Span::point(&src, 0);
@@ -12956,11 +13537,11 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             ),
             (
                 "record-merge user re-export module",
-                "record Patch = { get-in :: Int }\nu = mod do\n    @pub use std.map.{ get-in }\nend\nrecord-merge u (Patch { get-in = 42 })",
+                "record Patch = { get-in :: Int }\nu = module do\n    @pub use std.map.{ get-in }\nend\nrecord-merge u (Patch { get-in = 42 })",
             ),
             (
                 "record-to-map user re-export module",
-                "u = mod do\n    @pub use std.map.{ get-in }\nend\nrecord-to-map u",
+                "u = module do\n    @pub use std.map.{ get-in }\nend\nrecord-to-map u",
             ),
             (
                 "nominal record update spread on std.map",
@@ -13004,7 +13585,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
         let h2_cases = [
             (
                 "mutable user module alias reassigned to empty record",
-                "record Empty = {}\nu = mod do\n    @pub use std.map.{ get-in }\nend\nmut r = u\nr := Empty {}\nr.get-in [:a] { :a 1 }",
+                "record Empty = {}\nu = module do\n    @pub use std.map.{ get-in }\nend\nmut r = u\nr := Empty {}\nr.get-in [:a] { :a 1 }",
             ),
             (
                 "mutable top-annotated std.map alias reassigned to spoofed record",
@@ -13012,7 +13593,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             ),
             (
                 "mutable top-annotated user module alias reassigned to spoofed record",
-                "record Spoof = { get-in :: List[Keyword] -> Map[Keyword, Int] -> String }\nu = mod do\n    @pub use std.map.{ get-in }\nend\nmut r :: (Int | not Int) = u\nr := Spoof { get-in = _ _ -> \"NOT AN OPTION\" }\nx :: Option[Int] = r.get-in [:a] { :a 1 }\nx",
+                "record Spoof = { get-in :: List[Keyword] -> Map[Keyword, Int] -> String }\nu = module do\n    @pub use std.map.{ get-in }\nend\nmut r :: (Int | not Int) = u\nr := Spoof { get-in = _ _ -> \"NOT AN OPTION\" }\nx :: Option[Int] = r.get-in [:a] { :a 1 }\nx",
             ),
             (
                 "mutable std.map alias without annotation",
@@ -13061,6 +13642,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 qualified_name: STD_MAP_PATH_MODULE_TY_NAME.to_string(),
                 param_count: 0,
                 fields: vec![("get-in".to_string(), PortableTypeExpr::Int)],
+                defaults: Arc::new(BTreeMap::new()),
                 is_opaque: false,
                 sealed: false,
                 contract: None,
@@ -13207,6 +13789,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 qualified_name: inner_qname.clone(),
                 param_count: 0,
                 fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                defaults: Arc::new(BTreeMap::new()),
                 is_opaque: false,
                 sealed: false,
                 contract: None,
@@ -13219,6 +13802,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                     "inner".to_string(),
                     PortableTypeExpr::Named(inner_qname.clone(), Vec::new()),
                 )],
+                defaults: Arc::new(BTreeMap::new()),
                 is_opaque: false,
                 sealed: false,
                 contract: None,
@@ -13240,6 +13824,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                         qualified_name: q,
                         param_count: 0,
                         fields: Vec::new(),
+                        defaults: BTreeMap::new(),
                         is_opaque: false,
                         sealed: false,
                         contract_field_name: None,
@@ -13284,6 +13869,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                             ("a".to_string(), PortableTypeExpr::Int),
                             ("b".to_string(), PortableTypeExpr::String),
                         ],
+                        defaults: BTreeMap::new(),
                         is_opaque: false,
                         sealed: false,
                         contract_field_name: None,
@@ -13417,6 +14003,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 qualified_name: runner_qname.clone(),
                 param_count: 0,
                 fields: vec![("run".to_string(), eff_fn)],
+                defaults: Arc::new(BTreeMap::new()),
                 is_opaque: true,
                 sealed: true,
                 contract: None,
@@ -13429,6 +14016,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                     "inner".to_string(),
                     PortableTypeExpr::Named(runner_qname.clone(), Vec::new()),
                 )],
+                defaults: Arc::new(BTreeMap::new()),
                 is_opaque: false,
                 sealed: false,
                 contract: None,
@@ -13499,6 +14087,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                             }),
                         },
                     )],
+                    defaults: Arc::new(BTreeMap::new()),
                     is_opaque: false,
                     sealed: false,
                     contract: None,
@@ -13542,6 +14131,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                             ty: Box::new(PortableTypeExpr::Int),
                         },
                     )],
+                    defaults: Arc::new(BTreeMap::new()),
                     is_opaque: false,
                     sealed: false,
                     contract: None,
@@ -13587,6 +14177,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                         }),
                     },
                 )],
+                defaults: Arc::new(BTreeMap::new()),
                 is_opaque: false,
                 sealed: false,
                 contract: None,
@@ -13599,6 +14190,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                     "inner".to_string(),
                     PortableTypeExpr::Named(inner_qname.clone(), Vec::new()),
                 )],
+                defaults: Arc::new(BTreeMap::new()),
                 is_opaque: false,
                 sealed: false,
                 contract: None,
@@ -13679,6 +14271,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                         "g".to_string(),
                         PortableTypeExpr::Named(missing_qname, Vec::new()),
                     )],
+                    defaults: Arc::new(BTreeMap::new()),
                     is_opaque: false,
                     sealed: false,
                     contract: None,
@@ -13722,6 +14315,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                         "v".to_string(),
                         PortableTypeExpr::Named("__kikko_unloaded::II".to_string(), Vec::new()),
                     )],
+                    defaults: Arc::new(BTreeMap::new()),
                     is_opaque: false,
                     sealed: false,
                     contract: None,
@@ -13793,7 +14387,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             type Pos = Int where (x -> x > 0)\n\
             trait ShowIt[a] do show-it :: a -> String end\n\
             impl ShowIt for Int do show-it = _ -> \"n\" end\n\
-            m = mod do x = 1 end\n\
+            m = module do x = 1 end\n\
             wrap = x -> show-it x\n\
             v = 42\n\
         ";
@@ -14103,14 +14697,14 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 AST::into_block_stmts(ast)
             };
 
-        // 1. Record-destructured submodule `{ inner } = outer; reexp = mod do @pub { Foo }; use inner.{ Foo } end`
+        // 1. Record-destructured submodule `{ inner } = outer; reexp = module do @pub { Foo }; use inner.{ Foo } end`
         //    (where `Hoister` does not track a `ModuleShape` for `inner` across `Pattern::Record`).
         {
             let mut syms: HashMap<String, SharedSymbol> = HashMap::new();
             let mut stmts = parse_block_stmts(
-                "outer = mod do\n\
+                "outer = module do\n\
                    @pub { inner }\n\
-                   inner = mod do\n\
+                   inner = module do\n\
                      @pub { Foo, foo-op }\n\
                      trait Foo[a] do foo-op :: a -> String end\n\
                    end\n\
@@ -14118,7 +14712,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 &mut syms,
             );
             let rest = parse_block_stmts(
-                "reexp = mod do\n\
+                "reexp = module do\n\
                    @pub { Foo }\n\
                    use inner.{ Foo }\n\
                  end\n\
@@ -14159,25 +14753,25 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             assert_eq!(inferred.scheme.ty, Ty::String);
         }
 
-        // 2. Direct `{ Foo } = m1` record destructuring re-export (`reexp = mod do @pub { Foo }; { Foo } = m1 end`),
+        // 2. Direct `{ Foo } = m1` record destructuring re-export (`reexp = module do @pub { Foo }; { Foo } = m1 end`),
         //    both fresh and when `Foo` already exists in outer scope (`prev.is_some()`).
         for with_outer_use in [false, true] {
             let mut syms: HashMap<String, SharedSymbol> = HashMap::new();
             let prefix = if with_outer_use {
-                "m1 = mod do\n\
+                "m1 = module do\n\
                    @pub { Foo, foo-op }\n\
                    trait Foo[a] do foo-op :: a -> String end\n\
                  end\n\
                  use m1.{ Foo }"
             } else {
-                "m1 = mod do\n\
+                "m1 = module do\n\
                    @pub { Foo, foo-op }\n\
                    trait Foo[a] do foo-op :: a -> String end\n\
                  end"
             };
             let mut stmts = parse_block_stmts(prefix, &mut syms);
             let mut reexp_stmts = parse_block_stmts(
-                "reexp = mod do\n\
+                "reexp = module do\n\
                    @pub { Foo }\n\
                    use m1.{ Foo }\n\
                  end\n\
@@ -14236,7 +14830,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
         let reject_cases: &[(&str, &str)] = &[
             (
                 "opaque capability forgery via shadowed Option",
-                "cap_mod = mod do\n\
+                "cap_mod = module do\n\
                    @pub { Cap, use-cap }\n\
                    opaque type Cap = | MkCap\n\
                    use-cap :: Cap -> String\n\
@@ -14522,6 +15116,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
                 trait_name: "Show".to_string(),
                 ty_vars: vec![TyVarId(0)],
                 eff_var: None,
+                eq_sig_filter: crate::common::EqSigFilter::Any,
             }],
             escape_sink_ty_vars: Vec::new(),
             escape_sink_row_vars: Vec::new(),
@@ -14565,6 +15160,7 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             trait_name: "Render".to_string(),
             ty_vars: Vec::new(),
             eff_var: Some(ev),
+            eq_sig_filter: crate::common::EqSigFilter::Any,
         };
         unifier.limits.unify_steps = MAX_UNIFY_STEPS;
         let l4_err = unifier
@@ -14575,5 +15171,64 @@ ii = std.ii.get-in [II-Str "a"] (II-Map { (II-Str "a") (II-Int 5) })
             "R10-L4: unexpected error reason: {}",
             l4_err.reason()
         );
+    }
+
+    #[test]
+    fn audit_r8_trail_mark_restores_decl_scope_state() {
+        let meta = HoistMeta::default();
+        let mut u = Unifier::new(&meta);
+
+        // Case 1: Root block starts with depth 0, scope_id 0, in_root_block = true.
+        assert_eq!(u.scopes.decl_scope_depth, 0);
+        assert_eq!(u.scopes.decl_scope_id, 0);
+        assert!(u.effects.in_root_block);
+
+        let root_mark = u.begin_trail();
+        let _leaked_inner = u.push_decl_scope();
+        assert_eq!(u.scopes.decl_scope_depth, 1);
+        assert_ne!(u.scopes.decl_scope_id, 0);
+        assert!(!u.effects.in_root_block);
+
+        u.rollback_trail(root_mark);
+        assert_eq!(
+            u.scopes.decl_scope_depth, 0,
+            "R8-B-LOW-1: rollback_trail must restore decl_scope_depth"
+        );
+        assert_eq!(
+            u.scopes.decl_scope_id, 0,
+            "R8-B-LOW-1: rollback_trail must restore decl_scope_id"
+        );
+        assert!(
+            u.effects.in_root_block,
+            "R8-B-LOW-1: rollback_trail must restore in_root_block"
+        );
+        assert!(
+            u.scopes.decl_undo_stack.is_empty(),
+            "R8-B-LOW-1: restored root depth 0 must allow decl_undo_stack to clear"
+        );
+
+        // Case 2: Nested inside an outer decl scope with undo entries; rolling back
+        // a speculative trail must restore the outer scope depth/id and preserve
+        // outer undo entries.
+        let outer_scope = u.push_decl_scope();
+        let outer_depth = u.scopes.decl_scope_depth;
+        let outer_id = u.scopes.decl_scope_id;
+        u.insert_scoped_effect_alias("OuterAlias".to_string(), Vec::new());
+        let undo_before = u.scopes.decl_undo_stack.len();
+
+        let nested_mark = u.begin_trail();
+        let _spec_inner = u.push_decl_scope();
+        u.insert_scoped_effect_alias("SpecAlias".to_string(), Vec::new());
+        u.rollback_trail(nested_mark);
+
+        assert_eq!(u.scopes.decl_scope_depth, outer_depth);
+        assert_eq!(u.scopes.decl_scope_id, outer_id);
+        assert!(!u.effects.in_root_block);
+        assert_eq!(u.scopes.decl_undo_stack.len(), undo_before);
+        assert!(u.effects.effect_aliases.contains_key("OuterAlias"));
+        assert!(!u.effects.effect_aliases.contains_key("SpecAlias"));
+
+        u.finish_pop_decl_scope_state(&outer_scope);
+        u.replay_decl_undo_to(outer_scope.undo_len);
     }
 }

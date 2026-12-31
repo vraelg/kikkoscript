@@ -23,7 +23,7 @@ enum LintScope {
     TopPubModule,
     /// Top-level statements inside a `@pub`-encapsulated `ScopedModule`.
     PubModBody,
-    /// Top-level statements inside an open inline `mod do ... end`.
+    /// Top-level statements inside an open inline `module do ... end`.
     OpenModBody,
     /// Local lexical scope (function body, `do ... end`, arm body, `impl`, `defer`).
     Local,
@@ -99,7 +99,9 @@ fn push_common_expr_children<'a>(
                 push(x);
             }
         }
-        Base::Record(fs) | Base::NominalRecord(_, fs) => {
+        Base::Record(fs)
+        | Base::NominalRecord(_, fs)
+        | Base::NominalRecordDefaults(_, fs) => {
             for (_, v) in fs.iter().rev() {
                 push(v);
             }

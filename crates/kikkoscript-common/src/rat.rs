@@ -330,7 +330,7 @@ impl Rat {
 
     /// Exact truncating-toward-zero remainder `self - trunc(self / rhs) * rhs`.
     /// Nonzero remainders match the sign of `self`, consistent with `Int` and
-    /// `Float` `%`.
+    /// `Float` `rem`.
     pub fn checked_rem(self, rhs: Self) -> Result<Option<Self>, &'static str> {
         if rhs.num == 0 {
             return Err("Division by zero in Rat remainder");

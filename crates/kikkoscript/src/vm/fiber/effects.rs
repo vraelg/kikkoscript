@@ -1198,6 +1198,23 @@ impl Fiber {
                     }
                     if matches!(
                         builtin,
+                        crate::common::Builtin::SealOpaqueRecord
+                            | crate::common::Builtin::SealOpaqueLabel
+                    ) {
+                        let res = self.seal_opaque_from_stack(builtin)?;
+                        if n == arity {
+                            self.stack.push_data(res);
+                            self.ip += ip_advance;
+                            return Ok(Tick::Continue);
+                        }
+                        self.ip += ip_advance;
+                        ip_advance = 0;
+                        callee = res;
+                        argc = (n - arity) as u8;
+                        continue;
+                    }
+                    if matches!(
+                        builtin,
                         crate::common::Builtin::GrammarReduceFlat
                             | crate::common::Builtin::GrammarReduceFlatOpts
                     ) {
@@ -1381,6 +1398,23 @@ impl Fiber {
                             (n - need) as u8,
                             static_tail_locals,
                         );
+                    }
+                    if matches!(
+                        builtin,
+                        crate::common::Builtin::SealOpaqueRecord
+                            | crate::common::Builtin::SealOpaqueLabel
+                    ) {
+                        let res = self.seal_opaque_from_args(builtin, args)?;
+                        if n == need {
+                            self.stack.push_data(res);
+                            self.ip += ip_advance;
+                            return Ok(Tick::Continue);
+                        }
+                        self.ip += ip_advance;
+                        ip_advance = 0;
+                        callee = res;
+                        argc = (n - need) as u8;
+                        continue;
                     }
                     if matches!(
                         builtin,

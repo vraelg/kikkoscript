@@ -3,9 +3,9 @@
 ;;;; Import with `use std.path.{..}` or `use std.path.{ join, dirname, basename, ext, normalize, relative, is-abs }`.
 ;;;; Lazily loaded when a script references `std.path`.
 
-std = mod do
+std = module do
     @pub { path }
-    path = mod do
+    path = module do
         @pub {
             is-abs, normalize, join, join-all, split,
             dirname, basename, ext, stem, with-ext, relative,
@@ -73,7 +73,7 @@ std = mod do
         ;; Internal helper finding the last `needle` scalar index in `s`.
         last-scalar-index = needle s -> do
             chars = str-scalars s
-            go = idx last-idx rem -> match rem do
+            go = idx last-idx remaining -> match remaining do
                 | [] -> last-idx
                 | [ch, ..rest] if ch == needle -> go (idx + 1) (Some idx) rest
                 | [_, ..rest] -> go (idx + 1) last-idx rest

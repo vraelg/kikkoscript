@@ -94,14 +94,28 @@ fn module_cache_hits_misses_and_incremental_leaf_invalidation() {
     assert_eq!(cache.misses(), 3);
     assert_eq!(cache.hits(), 6);
 
-    // Edit leaf `a.kk` -> `a` and its dependent `b` miss and recompile,
-    // while unrelated sibling `util` hits the cache.
+    // Edit leaf `a.kk` implementation body while keeping its public interface
+    // (`@pub { base }`, `base :: Int`) identical: `a` recompiles, `b` hits via
+    // early cutoff (reusing its cached bytecode against `a`'s new `init_lambda`),
+    // and unrelated sibling `util` hits the cache.
     dir.write("a.kk", "@pub { base }\nbase = 100\n");
     let out4 = eval_module(&dir, &mut cache);
     assert_eq!(out4, Data::tuple(vec![Data::Integer(205), Data::string("v1")]));
-    assert_eq!(cache.len(), 5);
-    assert_eq!(cache.misses(), 5);
-    assert_eq!(cache.hits(), 7);
+    assert_eq!(cache.len(), 4);
+    assert_eq!(cache.misses(), 4);
+    assert_eq!(cache.hits(), 8);
+    assert_eq!(cache.early_cutoff_hits(), 1);
+
+    // Edit leaf `a.kk` public interface (adding an exported binding changes its
+    // `InterfaceHash`): `a` and its dependent `b` both miss and recompile, while
+    // unrelated sibling `util` still hits the cache.
+    dir.write("a.kk", "@pub { base, bonus }\nbase = 100\nbonus = 7\n");
+    let out5 = eval_module(&dir, &mut cache);
+    assert_eq!(out5, Data::tuple(vec![Data::Integer(205), Data::string("v1")]));
+    assert_eq!(cache.len(), 6);
+    assert_eq!(cache.misses(), 6);
+    assert_eq!(cache.hits(), 9);
+    assert_eq!(cache.early_cutoff_hits(), 1);
 }
 
 #[test]
@@ -112,11 +126,11 @@ fn arbitrary_depth_nested_module_traits_and_boundary_contracts() {
         r#"
 @pub { outer }
 
-outer = mod do
+outer = module do
     @pub { mid }
-    mid = mod do
+    mid = module do
         @pub { inner }
-        inner = mod do
+        inner = module do
             @pub { Label, label-of, Positive }
 
             trait Label[a] = do

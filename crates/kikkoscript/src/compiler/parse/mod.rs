@@ -17,7 +17,7 @@ use crate::{
             grammar_rules_cost_capped, ExternalModuleGrammars, GrammarRuleSchemas,
             ModuleGrammarSchemas, MAX_GRAMMAR_SCHEMA_BUDGET,
         },
-        syntax::Syntax,
+        syntax::{Note, Syntax},
     },
     construct::{
         symbol::SharedSymbol,
@@ -203,6 +203,23 @@ pub(super) enum ParsedExprSchema {
 }
 
 #[derive(Debug)]
+struct PlaceholderFnCtx {
+    outer_span: Span,
+    slot_syms: [Option<SharedSymbol>; crate::compiler::lex::MAX_PLACEHOLDER_ARITY as usize],
+    max_slot: u16,
+}
+
+impl PlaceholderFnCtx {
+    #[inline]
+    fn contains_sym(&self, sym: SharedSymbol) -> bool {
+        self.slot_syms.contains(&Some(sym))
+    }
+}
+
+type StandaloneSigRunKey = (usize, usize, SpanKey);
+type StandaloneSigRunState = (usize, usize, Option<Option<usize>>);
+
+#[derive(Debug)]
 pub struct Parser {
     /// Symbols with the same name are interned.
     /// We don't do this during lexing so that token-based
@@ -219,6 +236,8 @@ pub struct Parser {
     /// When `true`, top-level or nested `|` (outside `in_type_expr`) parses as a
     /// refutable pattern disjunction (`Sugar::PatternOr`).
     in_pattern: bool,
+    /// Active non-nested `#(...)` placeholder anonymous function context.
+    placeholder_ctx: Option<PlaceholderFnCtx>,
     /// Monotonic counter for parser-synthesized hygienic binders (e.g. `|?>`).
     synth_counter: usize,
     /// Static rule schemas recorded for in-scope `grammar Name do ... end`
@@ -226,7 +245,7 @@ pub struct Parser {
     /// can synthesize heterogeneous, statically typed per-rule reducers.
     grammar_schemas: HashMap<String, GrammarRuleSchemas>,
     /// Static grammar-schema trees for in-scope module bindings (`use mod`,
-    /// inline `m = mod do ... end`, REPL/std open modules).
+    /// inline `m = module do ... end`, REPL/std open modules).
     module_grammars: HashMap<String, Arc<ModuleGrammarSchemas>>,
     /// Static grammar-schema trees for sibling file modules that are only
     /// accessible via explicit `use <mod>` / `use <mod>.{ ... }`.
@@ -238,7 +257,7 @@ pub struct Parser {
     /// Undo log restoring `grammar_schemas` / `module_grammars` on block/module exit.
     schema_undo: Vec<SchemaUndo>,
     /// Schema of the most recently parsed anonymous `grammar do ... end` or
-    /// `mod do ... end` expression, keyed by its AST span for immediate `x = ...` binding.
+    /// `module do ... end` expression, keyed by its AST span for immediate `x = ...` binding.
     last_expr_schema: Option<(SpanKey, ParsedExprSchema)>,
     /// Remaining schema-cloning budget guarding against alias/re-export blowup.
     schema_budget: usize,
@@ -247,6 +266,15 @@ pub struct Parser {
     /// so distinct token slices never collide even across temporary slice allocations,
     /// while keeping `Cursor` at 24 bytes for deep 2 MiB debug-stack recursion.
     barless_match_cache: HashMap<(usize, usize, SpanKey, SpanKey, usize), Option<usize>>,
+    /// Per-block memoization for `Self::is_valid_standalone_sig_type` in
+    /// `parse_block_try_sig_line`, keyed by `(lines_ptr, lines_len, line_span_key, line_idx)`
+    /// so each line's standalone signature validity is parsed at most once.
+    standalone_sig_valid_cache: HashMap<(usize, usize, SpanKey, usize), bool>,
+    /// Per-block cache of the active maximal contiguous standalone-signature run
+    /// `(run_start, run_end, scanned_last_invalid)` keyed by
+    /// `(lines_ptr, lines_len, first_span_key)`, keeping consecutive `name :: ...`
+    /// lookahead O(N) total across the block even when nested blocks are parsed.
+    standalone_sig_run_cache: HashMap<StandaloneSigRunKey, StandaloneSigRunState>,
 }
 
 impl Parser {
@@ -278,12 +306,64 @@ impl Parser {
         res
     }
 
+    fn find_placeholder_in_pattern(
+        root: &Spanned<Pattern<SharedSymbol>>,
+        ctx: &PlaceholderFnCtx,
+    ) -> Option<Span> {
+        let mut stack = vec![root];
+        while let Some(pat) = stack.pop() {
+            match &pat.item {
+                Pattern::Wildcard | Pattern::Lit(_) => {}
+                Pattern::Symbol(sym) => {
+                    if ctx.contains_sym(*sym) {
+                        return Some(pat.span.clone());
+                    }
+                }
+                Pattern::Label(_, inner) | Pattern::Typed(inner, _) => stack.push(inner),
+                Pattern::Tuple(elems) | Pattern::Or(elems) => {
+                    for elem in elems {
+                        stack.push(elem);
+                    }
+                }
+                Pattern::List { head, rest } => {
+                    for elem in head {
+                        stack.push(elem);
+                    }
+                    if let Some(r) = rest {
+                        stack.push(r);
+                    }
+                }
+                Pattern::Record { fields, .. } => {
+                    for (_, fpat) in fields {
+                        stack.push(fpat);
+                    }
+                }
+                Pattern::As(alias, inner) => {
+                    if ctx.contains_sym(alias.item) {
+                        return Some(alias.span.clone());
+                    }
+                    stack.push(inner);
+                }
+            }
+        }
+        None
+    }
+
     pub(super) fn ast_to_pattern(
         &self,
         ast: Spanned<AST>,
     ) -> Result<Spanned<Pattern<SharedSymbol>>, Syntax> {
-        Pattern::try_from_spanned_with(ast, &|sym| self.symbol_name(sym))
-            .map_err(|(msg, sp)| Syntax::error(&msg, &sp))
+        let pat = Pattern::try_from_spanned_with(ast, &|sym| self.symbol_name(sym))
+            .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+        if let Some(ctx) = &self.placeholder_ctx {
+            if let Some(bad_span) = Self::find_placeholder_in_pattern(&pat, ctx) {
+                return Err(Syntax::error(
+                    "Placeholder `%` / `%N` cannot be used in a pattern (bind a normal identifier instead)",
+                    &bad_span,
+                ));
+            }
+        }
+        Ok(pat)
     }
 
     /// Parses a token tree into a syntax tree.
@@ -345,6 +425,7 @@ impl Parser {
             depth: 0,
             in_type_expr: false,
             in_pattern: false,
+            placeholder_ctx: None,
             synth_counter: 0,
             grammar_schemas,
             module_grammars,
@@ -358,6 +439,8 @@ impl Parser {
             last_expr_schema: None,
             schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
             barless_match_cache: HashMap::new(),
+            standalone_sig_valid_cache: HashMap::new(),
+            standalone_sig_run_cache: HashMap::new(),
         };
 
         let result = match &token_tree.item {
@@ -467,7 +550,7 @@ impl Parser {
     /// in a valid expression-start position (excluding `.`, `|>`, `and`, `or`, `if`,
     /// `match`, `if-let`/`when-match` `=`, `while`, `for`, `in`, `return`, and arbitrary
     /// call-head identifiers). When `cur.in_brace` is `true`, an entry-start literal key
-    /// (`{ :g grammar do ... end }`, `{ "g" grammar do ... end }`, `#:ns{ :g grammar do ... end }`)
+    /// (`{ :g grammar do ... end }`, `{ "g" grammar do ... end }`)
     /// also permits a grammar/actions value or conditional-bind header.
     pub(super) fn cur_allows_grammar_header(cur: &Cursor<'_>) -> bool {
         let prev_slice = &cur.trees[..cur.idx];
@@ -1032,6 +1115,286 @@ impl Parser {
         Ok(())
     }
 
+    fn is_infer_intersection_tokens(ty_tokens: &[Spanned<TokenTree>]) -> bool {
+        ty_tokens.len() == 1
+            && matches!(&ty_tokens[0].item, TokenTree::Op(op, _) if op == "<&>")
+    }
+
+    pub(super) fn reject_top_level_fn_intersection(ty: &Spanned<TypeExpr>) -> Result<(), Syntax> {
+        if ty.item.is_top_level_fn_intersection() {
+            return Err(Syntax::error(
+                "Bare infix `&` on function declarations is not allowed; write stacked `name :: ...` overload signatures or `name :: <&>` with pattern equations",
+                &ty.span,
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_pattern_no_top_level_fn_intersection(
+        pat: &Spanned<Pattern<SharedSymbol>>,
+    ) -> Result<(), Syntax> {
+        match &pat.item {
+            Pattern::Wildcard | Pattern::Symbol(_) | Pattern::Lit(_) => Ok(()),
+            Pattern::Typed(inner, ty) => {
+                Self::reject_top_level_fn_intersection(ty)?;
+                Self::check_pattern_no_top_level_fn_intersection(inner)
+            }
+            Pattern::As(_, inner) | Pattern::Label(_, inner) => {
+                Self::check_pattern_no_top_level_fn_intersection(inner)
+            }
+            Pattern::Tuple(elems) | Pattern::Or(elems) => {
+                for elem in elems {
+                    Self::check_pattern_no_top_level_fn_intersection(elem)?;
+                }
+                Ok(())
+            }
+            Pattern::List { head, rest } => {
+                for elem in head {
+                    Self::check_pattern_no_top_level_fn_intersection(elem)?;
+                }
+                if let Some(rest_pat) = rest {
+                    Self::check_pattern_no_top_level_fn_intersection(rest_pat)?;
+                }
+                Ok(())
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, field_pat) in fields {
+                    Self::check_pattern_no_top_level_fn_intersection(field_pat)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn factor_stacked_fn_arms(
+        arms: Vec<Spanned<TypeExpr>>,
+        full_span: Span,
+    ) -> Spanned<TypeExpr> {
+        if arms.len() < 2 {
+            return arms.into_iter().next().unwrap();
+        }
+        let can_factor = {
+            let first_arg = match &arms[0].item {
+                TypeExpr::Function {
+                    arg,
+                    ret,
+                    effects: None,
+                } if matches!(ret.item, TypeExpr::Function { .. }) => Some(&arg.item),
+                _ => None,
+            };
+            match first_arg {
+                Some(a0) => arms[1..].iter().all(|arm| {
+                    matches!(
+                        &arm.item,
+                        TypeExpr::Function {
+                            arg,
+                            ret,
+                            effects: None,
+                        } if matches!(ret.item, TypeExpr::Function { .. })
+                            && arg.item.eq_ignore_spans(a0)
+                    )
+                }),
+                None => false,
+            }
+        };
+        if !can_factor {
+            return Spanned::new(TypeExpr::Intersection(arms), full_span);
+        }
+        let mut common_arg: Option<Spanned<TypeExpr>> = None;
+        let mut inner_rets: Vec<Spanned<TypeExpr>> = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let arm_span = arm.span;
+            match arm.item {
+                TypeExpr::Function { arg, ret, .. } => {
+                    if common_arg.is_none() {
+                        common_arg = Some(*arg);
+                    }
+                    let mut inner_ret = *ret;
+                    inner_ret.span = arm_span;
+                    inner_rets.push(inner_ret);
+                }
+                _ => unreachable!("checked by can_factor"),
+            }
+        }
+        let inner_span = Spanned::build(&inner_rets).unwrap_or_else(|| full_span.clone());
+        let factored_ret = Self::factor_stacked_fn_arms(inner_rets, inner_span);
+        Spanned::new(
+            TypeExpr::Function {
+                arg: Box::new(common_arg.unwrap()),
+                ret: Box::new(factored_ret),
+                effects: None,
+            },
+            full_span,
+        )
+    }
+
+    fn combine_stacked_sig_arms(
+        sig_name: &str,
+        arms: Vec<Spanned<TypeExpr>>,
+        full_span: Span,
+    ) -> Result<Spanned<TypeExpr>, Syntax> {
+        let mut shared_constraints: Option<Vec<crate::construct::tree::TraitConstraint>> = None;
+        let mut shared_has_fields: Option<Vec<crate::construct::tree::HasFieldsConstraint>> = None;
+        let mut bare_arms: Vec<Spanned<TypeExpr>> = Vec::with_capacity(arms.len());
+
+        for arm in arms {
+            let arm_span = arm.span.clone();
+            let mut cur_constraints = Vec::new();
+            let mut cur_has_fields = Vec::new();
+            let mut cur = arm;
+            while let TypeExpr::Constrained {
+                constraints,
+                has_fields,
+                ty,
+            } = cur.item
+            {
+                cur_constraints.extend(constraints);
+                cur_has_fields.extend(has_fields);
+                cur = *ty;
+            }
+            if !matches!(cur.item, TypeExpr::Function { .. }) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Stacked type signatures for `{}` are only allowed for function overloads (each signature must be a function type `A -> B`)",
+                        sig_name
+                    ),
+                    &arm_span,
+                ));
+            }
+            match &shared_constraints {
+                None => {
+                    shared_constraints = Some(cur_constraints);
+                }
+                Some(prev) => {
+                    let same = prev.len() == cur_constraints.len()
+                        && prev
+                            .iter()
+                            .zip(cur_constraints.iter())
+                            .all(|(a, b)| a.eq_ignore_spans(b));
+                    if !same {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Stacked overload signatures for `{}` must declare the same trait constraints on every arm",
+                                sig_name
+                            ),
+                            &arm_span,
+                        ));
+                    }
+                }
+            }
+            match &shared_has_fields {
+                None => {
+                    shared_has_fields = Some(cur_has_fields);
+                }
+                Some(prev) => {
+                    let same = prev.len() == cur_has_fields.len()
+                        && prev
+                            .iter()
+                            .zip(cur_has_fields.iter())
+                            .all(|(a, b)| a.eq_ignore_spans(b));
+                    if !same {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Stacked overload signatures for `{}` must declare the same `has` field constraints on every arm",
+                                sig_name
+                            ),
+                            &arm_span,
+                        ));
+                    }
+                }
+            }
+            bare_arms.push(Spanned::new(cur.item, arm_span));
+        }
+
+        let factored = Self::factor_stacked_fn_arms(bare_arms, full_span.clone());
+        let lifted_constraints = shared_constraints.unwrap_or_default();
+        let lifted_has_fields = shared_has_fields.unwrap_or_default();
+        if lifted_constraints.is_empty() && lifted_has_fields.is_empty() {
+            Ok(factored)
+        } else {
+            Ok(Spanned::new(
+                TypeExpr::Constrained {
+                    constraints: lifted_constraints,
+                    has_fields: lifted_has_fields,
+                    ty: Box::new(factored),
+                },
+                full_span,
+            ))
+        }
+    }
+
+    fn parse_single_sig_type(
+        &mut self,
+        sig_name: &str,
+        ty_tokens: &[Spanned<TokenTree>],
+    ) -> Result<Spanned<TypeExpr>, Syntax> {
+        let mut ty_idx_cur = Cursor::at(ty_tokens, 0);
+        let ty_ast = self.expr_in_type_mode(&mut ty_idx_cur, Prec::None)?;
+        let ty_idx = ty_idx_cur.idx;
+        if ty_idx < ty_tokens.len() {
+            return Err(Syntax::error(
+                &format!(
+                    "Unexpected trailing tokens in type signature for `{}`",
+                    sig_name
+                ),
+                &ty_tokens[ty_idx].span,
+            ));
+        }
+        let ty_expr =
+            TypeExpr::try_from_ast(ty_ast).map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+        Self::reject_top_level_fn_intersection(&ty_expr)?;
+        Ok(ty_expr)
+    }
+
+    fn cached_is_valid_standalone_sig_line(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        k: usize,
+    ) -> bool {
+        let key = (lines.as_ptr() as usize, lines.len(), lines[k].span.key(), k);
+        if let Some(&cached) = self.standalone_sig_valid_cache.get(&key) {
+            return cached;
+        }
+        let valid = Self::as_standalone_sig_line(&lines[k].item)
+            .is_some_and(|(_, toks)| Self::is_valid_standalone_sig_type_at_depth(toks, self.depth));
+        self.standalone_sig_valid_cache.insert(key, valid);
+        valid
+    }
+
+    fn all_stacked_sigs_valid(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        line_i: usize,
+        sig_end_i: usize,
+    ) -> bool {
+        let run_key = (lines.as_ptr() as usize, lines.len(), lines[0].span.key());
+        if let Some(&(rs, re, Some(last_invalid))) = self.standalone_sig_run_cache.get(&run_key) {
+            if rs <= line_i && sig_end_i == re {
+                return match last_invalid {
+                    None => true,
+                    Some(bad_k) => line_i > bad_k,
+                };
+            }
+        }
+        let mut found_bad = None;
+        for k in (line_i..sig_end_i).rev() {
+            if !self.cached_is_valid_standalone_sig_line(lines, k) {
+                found_bad = Some(k);
+                break;
+            }
+        }
+        if let Some((rs, re, scanned)) = self.standalone_sig_run_cache.get_mut(&run_key) {
+            if *rs <= line_i && sig_end_i == *re {
+                match found_bad {
+                    Some(bad_k) => *scanned = Some(Some(bad_k)),
+                    None if line_i == *rs => *scanned = Some(None),
+                    None => {}
+                }
+            }
+        }
+        found_bad.is_none()
+    }
+
     #[inline(never)]
     fn parse_block_try_sig_line(
         &mut self,
@@ -1040,82 +1403,192 @@ impl Parser {
         sig_name: &str,
         ty_tokens: &[Spanned<TokenTree>],
     ) -> Result<Option<(Spanned<AST>, usize)>, Syntax> {
-        let line = &lines[line_i];
-        let Some(next_line) = lines.get(line_i + 1) else {
-            return Ok(None);
+        let first_line = &lines[line_i];
+        let run_key = (lines.as_ptr() as usize, lines.len(), lines[0].span.key());
+        let sig_end_i = if let Some(&(rs, re, _)) = self.standalone_sig_run_cache.get(&run_key) {
+            if rs <= line_i && line_i < re {
+                re
+            } else {
+                let mut end = line_i + 1;
+                while end < lines.len()
+                    && Self::as_standalone_sig_line(&lines[end].item)
+                        .is_some_and(|(n, _)| n == sig_name)
+                {
+                    end += 1;
+                }
+                self.standalone_sig_run_cache
+                    .insert(run_key, (line_i, end, None));
+                end
+            }
+        } else {
+            let mut end = line_i + 1;
+            while end < lines.len()
+                && Self::as_standalone_sig_line(&lines[end].item)
+                    .is_some_and(|(n, _)| n == sig_name)
+            {
+                end += 1;
+            }
+            self.standalone_sig_run_cache
+                .insert(run_key, (line_i, end, None));
+            end
         };
-        if Self::as_fn_clause_line(&next_line.item)
-            .is_some_and(|(clause_name, _, _, _)| clause_name == sig_name)
-        {
-            let mut ty_idx_cur = Cursor::at(ty_tokens, 0);
-            let ty_ast = self.expr_in_type_mode(&mut ty_idx_cur, Prec::None)?;
-            let ty_idx = ty_idx_cur.idx;
-            if ty_idx < ty_tokens.len() {
+        let is_stacked = sig_end_i > line_i + 1;
+
+        // Single `<&>` umbrella signature: `name :: <&>` followed immediately by 1+ clauses.
+        if !is_stacked && Self::is_infer_intersection_tokens(ty_tokens) {
+            let Some(next_line) = lines.get(sig_end_i) else {
                 return Err(Syntax::error(
                     &format!(
-                        "Unexpected trailing tokens in type signature for `{}`",
+                        "Signature `{0} :: <&>` must be immediately followed by one or more pattern-matching equations (`{0} pat = body`)",
                         sig_name
                     ),
-                    &ty_tokens[ty_idx].span,
+                    &ty_tokens[0].span,
+                ));
+            };
+            if Self::as_fn_clause_line(&next_line.item)
+                .is_some_and(|(clause_name, _, _, _)| clause_name == sig_name)
+            {
+                let mut end_i = sig_end_i + 1;
+                while end_i < lines.len()
+                    && Self::as_fn_clause_line(&lines[end_i].item)
+                        .is_some_and(|(cn, _, _, _)| cn == sig_name)
+                {
+                    end_i += 1;
+                }
+                let ty_expr = Spanned::new(TypeExpr::InferIntersection, ty_tokens[0].span.clone());
+                let merged = self.build_fn_clauses_with_mode(
+                    sig_name,
+                    &first_line.span,
+                    Some(&first_line.item[0].span),
+                    &next_line.item[0].span,
+                    Some(ty_expr),
+                    &lines[sig_end_i..end_i],
+                    true,
+                )?;
+                return Ok(Some((merged, end_i)));
+            }
+            if Self::line_binds_name(&next_line.item, sig_name) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Signature `{0} :: <&>` requires one or more pattern-matching equations (`{0} pat = body`), not a plain `=` or `mut` binding",
+                        sig_name
+                    ),
+                    &ty_tokens[0].span,
                 ));
             }
-            let ty_expr =
-                TypeExpr::try_from_ast(ty_ast).map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
-            let mut end_i = line_i + 1;
+            return Err(Syntax::error(
+                &format!(
+                    "Signature `{0} :: <&>` must be immediately followed by one or more pattern-matching equations (`{0} pat = body`)",
+                    sig_name
+                ),
+                &ty_tokens[0].span,
+            ));
+        }
+
+        let Some(next_line) = lines.get(sig_end_i) else {
+            if is_stacked && self.all_stacked_sigs_valid(lines, line_i, sig_end_i) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Stacked type signatures for `{}` must be immediately followed by a definition of `{}`",
+                        sig_name, sig_name
+                    ),
+                    &first_line.span,
+                ));
+            }
+            return Ok(None);
+        };
+
+        let is_clauses = Self::as_fn_clause_line(&next_line.item)
+            .is_some_and(|(clause_name, _, _, _)| clause_name == sig_name);
+        let is_bind = !is_clauses && Self::line_binds_name(&next_line.item, sig_name);
+
+        if !is_clauses && !is_bind {
+            if is_stacked && self.all_stacked_sigs_valid(lines, line_i, sig_end_i) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Stacked type signatures for `{}` must be immediately followed by a definition of `{}`",
+                        sig_name, sig_name
+                    ),
+                    &first_line.span,
+                ));
+            }
+            return Ok(None);
+        }
+
+        let ty_expr = if is_stacked {
+            let mut arms = Vec::with_capacity(sig_end_i - line_i);
+            for sig_line in &lines[line_i..sig_end_i] {
+                let (_, arm_tokens) = Self::as_standalone_sig_line(&sig_line.item)
+                    .expect("checked in stacked signature loop");
+                if Self::is_infer_intersection_tokens(arm_tokens) {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot combine `<&>` with stacked overload signatures for `{}`",
+                            sig_name
+                        ),
+                        &arm_tokens[0].span,
+                    ));
+                }
+                arms.push(self.parse_single_sig_type(sig_name, arm_tokens)?);
+            }
+            let full_sig_span =
+                Span::combine(&arms.first().unwrap().span, &arms.last().unwrap().span);
+            Self::combine_stacked_sig_arms(sig_name, arms, full_sig_span)?
+        } else {
+            self.parse_single_sig_type(sig_name, ty_tokens)?
+        };
+
+        if is_clauses {
+            let mut end_i = sig_end_i + 1;
             while end_i < lines.len()
                 && Self::as_fn_clause_line(&lines[end_i].item)
                     .is_some_and(|(cn, _, _, _)| cn == sig_name)
             {
                 end_i += 1;
             }
-            let merged = self.build_fn_clauses(
+            let merged = self.build_fn_clauses_with_mode(
                 sig_name,
-                &line.span,
-                &line.item[0].span,
+                &first_line.span,
+                Some(&first_line.item[0].span),
+                &next_line.item[0].span,
                 Some(ty_expr),
-                &lines[line_i + 1..end_i],
+                &lines[sig_end_i..end_i],
+                false,
             )?;
             return Ok(Some((merged, end_i)));
         }
-        if Self::line_binds_name(&next_line.item, sig_name) {
-            let mut ty_idx_cur = Cursor::at(ty_tokens, 0);
-            let ty_ast = self.expr_in_type_mode(&mut ty_idx_cur, Prec::None)?;
-            let ty_idx = ty_idx_cur.idx;
-            if ty_idx < ty_tokens.len() {
-                return Err(Syntax::error(
-                    &format!(
-                        "Unexpected trailing tokens in type signature for `{}`",
-                        sig_name
-                    ),
-                    &ty_tokens[ty_idx].span,
-                ));
+
+        let next_expr = self.expr(&mut Cursor::new(&next_line.item), Prec::None)?;
+        let combined_span = Span::combine(&first_line.span, &next_expr.span);
+        let merged = match next_expr.item.into_parts() {
+            crate::construct::tree::AstParts::Base(Base::Assign(pat, rhs)) => {
+                let pat_span = Span::combine(&first_line.item[0].span, &pat.span);
+                let typed_pat = Spanned::new(Pattern::Typed(pat, Box::new(ty_expr)), pat_span);
+                Spanned::new(
+                    AST::Base(Base::Assign(Box::new(typed_pat), rhs)),
+                    combined_span,
+                )
             }
-            let ty_expr =
-                TypeExpr::try_from_ast(ty_ast).map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
-            let next_expr = self.expr(&mut Cursor::new(&next_line.item), Prec::None)?;
-            let combined_span = Span::combine(&line.span, &next_expr.span);
-            let merged = match next_expr.item.into_parts() {
-                crate::construct::tree::AstParts::Base(Base::Assign(pat, rhs)) => {
-                    let pat_span = Span::combine(&line.item[0].span, &pat.span);
-                    let typed_pat = Spanned::new(Pattern::Typed(pat, Box::new(ty_expr)), pat_span);
-                    Spanned::new(
-                        AST::Base(Base::Assign(Box::new(typed_pat), rhs)),
-                        combined_span,
-                    )
+            crate::construct::tree::AstParts::Base(Base::DeclareMut(pat, rhs)) => {
+                if is_stacked {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Stacked function overload signatures are not allowed on `mut` binding `{}`",
+                            sig_name
+                        ),
+                        &first_line.span,
+                    ));
                 }
-                crate::construct::tree::AstParts::Base(Base::DeclareMut(pat, rhs)) => {
-                    let pat_span = Span::combine(&line.item[0].span, &pat.span);
-                    let typed_pat = Spanned::new(Pattern::Typed(pat, Box::new(ty_expr)), pat_span);
-                    Spanned::new(
-                        AST::Base(Base::DeclareMut(Box::new(typed_pat), rhs)),
-                        combined_span,
-                    )
-                }
-                _ => unreachable!("checked by line_binds_name"),
-            };
-            return Ok(Some((merged, line_i + 2)));
-        }
-        Ok(None)
+                let pat_span = Span::combine(&first_line.item[0].span, &pat.span);
+                let typed_pat = Spanned::new(Pattern::Typed(pat, Box::new(ty_expr)), pat_span);
+                Spanned::new(
+                    AST::Base(Base::DeclareMut(Box::new(typed_pat), rhs)),
+                    combined_span,
+                )
+            }
+            _ => unreachable!("checked by line_binds_name"),
+        };
+        Ok(Some((merged, sig_end_i + 1)))
     }
 
     #[inline(never)]
@@ -1269,7 +1742,7 @@ impl Parser {
             || ResIden::try_new(name).is_some()
             || matches!(
                 name.as_str(),
-                "else" | "and" | "or" | "with" | "do" | "end" | "as"
+                "else" | "and" | "or" | "mod" | "rem" | "with" | "do" | "end" | "as"
             )
         {
             return None;
@@ -1291,15 +1764,32 @@ impl Parser {
     /// distinguish standalone `f :: T` signatures from value-space lambdas like
     /// `x :: Int -> x + 1`).
     pub(crate) fn is_valid_standalone_sig_type(ty_tokens: &[Spanned<TokenTree>]) -> bool {
+        Self::is_valid_standalone_sig_type_at_depth(ty_tokens, 0)
+    }
+
+    /// Like [`Self::is_valid_standalone_sig_type`], seeding the speculative
+    /// parser's nesting depth with `start_depth` so deeply nested probes cannot
+    /// reset `MAX_PARSE_DEPTH`.
+    pub(crate) fn is_valid_standalone_sig_type_at_depth(
+        ty_tokens: &[Spanned<TokenTree>],
+        start_depth: usize,
+    ) -> bool {
         if ty_tokens.is_empty() {
+            return false;
+        }
+        if Self::is_infer_intersection_tokens(ty_tokens) {
+            return true;
+        }
+        if start_depth >= MAX_PARSE_DEPTH {
             return false;
         }
         let mut parser = Parser {
             symbols: HashMap::new(),
             symbol_names: Vec::new(),
-            depth: 0,
+            depth: start_depth,
             in_type_expr: false,
             in_pattern: false,
+            placeholder_ctx: None,
             synth_counter: 0,
             grammar_schemas: HashMap::new(),
             module_grammars: HashMap::new(),
@@ -1310,6 +1800,8 @@ impl Parser {
             last_expr_schema: None,
             schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
             barless_match_cache: HashMap::new(),
+            standalone_sig_valid_cache: HashMap::new(),
+            standalone_sig_run_cache: HashMap::new(),
         };
         let mut cur = Cursor::at(ty_tokens, 0);
         let Ok(ty_ast) = parser.expr_in_type_mode(&mut cur, Prec::None) else {
@@ -1343,7 +1835,7 @@ impl Parser {
                         | "macro"
                         | "grammar"
                         | "mut"
-                        | "mod"
+                        | "module"
                 )
         ) || (matches!(
             tokens.get(1).map(|t| &t.item),
@@ -1427,6 +1919,8 @@ impl Parser {
                 "else"
                     | "and"
                     | "or"
+                    | "mod"
+                    | "rem"
                     | "with"
                     | "do"
                     | "end"
@@ -1467,7 +1961,9 @@ impl Parser {
                 {
                     return None
                 }
-                TokenTree::Iden(s) if matches!(s.as_str(), "and" | "or" | "else") => {
+                TokenTree::Iden(s)
+                    if matches!(s.as_str(), "and" | "or" | "mod" | "rem" | "else") =>
+                {
                     return None
                 }
                 _ => {}
@@ -1485,6 +1981,17 @@ impl Parser {
         start_span: &Span,
         name_span: &Span,
         clause_entries: &[FnClauseEntry<'_>],
+    ) -> Result<(Spanned<AST>, Span), Syntax> {
+        self.build_fn_clauses_body_with_mode(fn_name, start_span, name_span, clause_entries, false)
+    }
+
+    fn build_fn_clauses_body_with_mode(
+        &mut self,
+        fn_name: &str,
+        start_span: &Span,
+        name_span: &Span,
+        clause_entries: &[FnClauseEntry<'_>],
+        force_match: bool,
     ) -> Result<(Spanned<AST>, Span), Syntax> {
         let mut parsed_clauses = Vec::with_capacity(clause_entries.len());
         let mut expected_arity: Option<usize> = None;
@@ -1562,6 +2069,15 @@ impl Parser {
                                 &guard_line[gi_cur.idx].span,
                             ));
                         }
+                        if force_match {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Pattern guards (`if ...`) are not supported under `{} :: <&>`; use stacked `{} :: ...` overload signatures with `match` instead",
+                                    fn_name, fn_name
+                                ),
+                                &g.span,
+                            ));
+                        }
                         Some(g)
                     }
                     None => None,
@@ -1582,7 +2098,8 @@ impl Parser {
         let arity = expected_arity.unwrap_or(1);
         let end_span = clause_entries.last().unwrap().span.clone();
         let full_span = Span::combine(start_span, &end_span);
-        let fn_body = if parsed_clauses.len() == 1
+        let fn_body = if !force_match
+            && parsed_clauses.len() == 1
             && parsed_clauses[0].1.is_none()
             && !parsed_clauses[0].0.iter().any(|p| p.item.contains_or())
         {
@@ -1653,6 +2170,28 @@ impl Parser {
         ty_expr: Option<Spanned<TypeExpr>>,
         clause_lines: &[Spanned<Vec<Spanned<TokenTree>>>],
     ) -> Result<Spanned<AST>, Syntax> {
+        self.build_fn_clauses_with_mode(
+            fn_name,
+            start_span,
+            None,
+            name_span,
+            ty_expr,
+            clause_lines,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_fn_clauses_with_mode(
+        &mut self,
+        fn_name: &str,
+        start_span: &Span,
+        sig_start_span: Option<&Span>,
+        name_span: &Span,
+        ty_expr: Option<Spanned<TypeExpr>>,
+        clause_lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        force_match: bool,
+    ) -> Result<Spanned<AST>, Syntax> {
         let entries: Vec<FnClauseEntry<'_>> = clause_lines
             .iter()
             .map(|line| FnClauseEntry {
@@ -1661,13 +2200,21 @@ impl Parser {
                 span: line.span.clone(),
             })
             .collect();
-        let (fn_body, full_span) =
-            self.build_fn_clauses_body(fn_name, start_span, name_span, &entries)?;
+        let (fn_body, full_span) = self.build_fn_clauses_body_with_mode(
+            fn_name,
+            start_span,
+            name_span,
+            &entries,
+            force_match,
+        )?;
         let fn_sym = self.intern_user_symbol(fn_name, name_span)?;
         let base_pat = Spanned::new(Pattern::Symbol(fn_sym), name_span.clone());
         let lhs_pat = match ty_expr {
             Some(ty) => {
-                let pat_span = Span::combine(name_span, &ty.span);
+                let pat_span = match sig_start_span {
+                    Some(sig_sp) => Span::combine(sig_sp, name_span),
+                    None => Span::combine(name_span, &ty.span),
+                };
                 Spanned::new(Pattern::Typed(Box::new(base_pat), Box::new(ty)), pat_span)
             }
             None => base_pat,
@@ -1866,13 +2413,10 @@ impl Parser {
         }
     }
 
-    /// Parses bare `{ ... }` or Clojure-style namespaced `#:ns{ ... }` as a
-    /// persistent `Map` literal:
-    /// - `{}` / `#:ns{}` -> `map-empty ()`
+    /// Parses bare `{ ... }` as a persistent `Map` literal:
+    /// - `{}` -> `map-empty ()`
     /// - `{ :host "kikko.local", :ports [80, 443] }` (commas inline, optional across newlines)
     ///   -> `map-from [(:host, "kikko.local"), (:ports, [80, 443])]`
-    /// - `#:db{ :host "localhost", :_/debug true, :other/k 1 }`
-    ///   -> `map-from [(:db/host, "localhost"), (:debug, true), (:other/k, 1)]`
     /// - `{ ..base, :port 8443 }` / `{ ..m1, ..m2, :k v }`
     ///   -> `map-merge` / `map-assoc` chain (rightmost entries override earlier ones).
     #[inline(never)]
@@ -1882,7 +2426,6 @@ impl Parser {
         start: usize,
         end: usize,
         span: &Span,
-        default_ns: Option<&str>,
     ) -> Result<(Spanned<AST>, Spanned<AST>), Syntax> {
         let entry = &line[start..end];
         let esp = Spanned::build(entry).unwrap_or_else(|| span.clone());
@@ -1899,31 +2442,13 @@ impl Parser {
             ));
         }
         let mut key_idx_cur = Cursor::at_in_brace(&line[..end], start);
-        let mut key = self.expr(&mut key_idx_cur, Prec::Field)?;
+        let key = self.expr(&mut key_idx_cur, Prec::Field)?;
         let val_start = key_idx_cur.idx;
         if val_start >= end {
             return Err(Syntax::error(
                 "Expected a value expression after map key inside `{ ... }`",
                 &key.span,
             ));
-        }
-        if let Some(ns) = default_ns {
-            if let AST::Base(Base::Lit(Lit::Keyword(kw))) = &mut key.item {
-                if let Some(unqualified) = kw.strip_prefix("_/") {
-                    *kw = unqualified.to_string();
-                } else if !kw.contains('/') {
-                    if kw.contains('.') {
-                        return Err(Syntax::error(
-                            &format!(
-                                "Unqualified dotted keyword `:{}` cannot be auto-namespaced inside `#:{}{{ ... }}` (keywords cannot contain `.` after `/`; qualify the key explicitly)",
-                                kw, ns
-                            ),
-                            &key.span,
-                        ));
-                    }
-                    *kw = format!("{}/{}", ns, kw);
-                }
-            }
         }
         let mut val_idx_cur = Cursor::at_in_brace(&line[..end], val_start);
         let val = self.expr(&mut val_idx_cur, Prec::None)?;
@@ -1941,7 +2466,6 @@ impl Parser {
         &mut self,
         entries: Vec<(&[Spanned<TokenTree>], usize, usize)>,
         span: &Span,
-        default_ns: Option<&str>,
     ) -> Result<Spanned<AST>, Syntax> {
         let mut acc: Option<Spanned<AST>> = None;
         let mut pending_pairs: Vec<Spanned<AST>> = Vec::new();
@@ -2025,7 +2549,7 @@ impl Parser {
                 });
             } else {
                 had_kv = true;
-                let (k, v) = self.parse_map_kv_entry(line, start, end, span, default_ns)?;
+                let (k, v) = self.parse_map_kv_entry(line, start, end, span)?;
                 let pair_span = Span::combine(&k.span, &v.span);
                 pending_pairs.push(Spanned::new(AST::Base(Base::Tuple(vec![k, v])), pair_span));
             }
@@ -2063,7 +2587,6 @@ impl Parser {
         &mut self,
         lines: &[Spanned<Vec<Spanned<TokenTree>>>],
         span: &Span,
-        default_ns: Option<&str>,
     ) -> Result<Spanned<AST>, Syntax> {
         let mut entries: Vec<(&[Spanned<TokenTree>], usize, usize)> = Vec::new();
         for line in lines {
@@ -2088,12 +2611,12 @@ impl Parser {
             end - start >= 2 && matches!(&line[start].item, TokenTree::Op(op, _) if op == "..")
         });
         if has_spread {
-            return self.parse_map_literal_spread(entries, span, default_ns);
+            return self.parse_map_literal_spread(entries, span);
         }
 
         let mut pairs = Vec::with_capacity(entries.len());
         for (line, start, end) in entries {
-            let (k, v) = self.parse_map_kv_entry(line, start, end, span, default_ns)?;
+            let (k, v) = self.parse_map_kv_entry(line, start, end, span)?;
             let pair_span = Span::combine(&k.span, &v.span);
             pairs.push(Spanned::new(AST::Base(Base::Tuple(vec![k, v])), pair_span));
         }
@@ -2117,7 +2640,7 @@ impl Parser {
                 &entry[0].item,
                 TokenTree::Iden(s)
                     if s != "_"
-                        && !matches!(s.as_str(), "else" | "and" | "or" | "with")
+                        && !matches!(s.as_str(), "else" | "and" | "or" | "mod" | "rem" | "with")
                         && ResIden::try_new(s).is_none()
             );
         is_eq || is_pun
@@ -2149,7 +2672,19 @@ impl Parser {
         {
             return true;
         }
-        // Open destructuring pattern: `Name { field, .. }` or `Name { .. }`.
+        // Invalid combination `Name { ..base, field = val, .. }` or `Name { ..base, .. }`
+        // classified here so `parse_nominal_record` emits a targeted diagnostic.
+        if entries.len() >= 2
+            && is_spread(entries[0])
+            && is_open_dots(entries[entries.len() - 1])
+            && entries[1..entries.len() - 1]
+                .iter()
+                .all(|e| Self::is_record_field_entry(e))
+        {
+            return true;
+        }
+        // Open destructuring pattern or default-filling construction:
+        // `Name { field = val, .. }`, `Name { field, .. }`, or `Name { .. }`.
         // Only classify trailing `..rest` as a nominal record (producing the
         // rest-capture diagnostic) when at least one record field precedes it,
         // so `Some { ..m }` parses cleanly as constructor `Some` applied to a
@@ -2162,6 +2697,15 @@ impl Parser {
             {
                 return true;
             }
+        }
+        // Misplaced or duplicate bare `..` among record fields (`Name { .., a = 1 }`,
+        // `Name { a = 1, .., b = 2 }`, `Name { .., .. }`).
+        if entries.iter().any(|e| is_open_dots(e))
+            && entries
+                .iter()
+                .all(|e| is_open_dots(e) || Self::is_record_field_entry(e))
+        {
+            return true;
         }
         // Closed construction or pattern: `Name { field = val, punned }`
         entries.iter().all(|e| Self::is_record_field_entry(e))
@@ -2218,6 +2762,23 @@ impl Parser {
             }
         };
 
+        // Reject combining leading update spread `..base` with trailing default fill `..`.
+        if entries.len() >= 2
+            && is_spread(entries[0])
+            && is_open_dots(entries[entries.len() - 1])
+        {
+            let (last_line, last_start, last_end) = entries[entries.len() - 1];
+            let esp = Spanned::build(&last_line[last_start..last_end])
+                .unwrap_or_else(|| span.clone());
+            return Err(Syntax::error(
+                &format!(
+                    "Cannot combine record update spread `..base` with trailing default fill `..` in `{0} {{ ..base, ..., .. }}`; use `{0} {{ ..base, field = val }}` to copy omitted fields from `base`, or `{0} {{ field = val, .. }}` to fill omitted fields with defaults",
+                    rec_name
+                ),
+                &esp,
+            ));
+        }
+
         // Functional update: `Name { ..base, field = val, ... }`
         if entries.len() >= 2
             && is_spread(entries[0])
@@ -2244,7 +2805,24 @@ impl Parser {
             ));
         }
 
-        // Open destructuring pattern: `Name { field, .. }` (discard remaining fields).
+        // Reject misplaced or duplicate bare `..` before the last entry.
+        if let Some(&(dots_line, dots_start, dots_end)) = entries[..entries.len().saturating_sub(1)]
+            .iter()
+            .find(|&&e| is_open_dots(e))
+        {
+            let esp = Spanned::build(&dots_line[dots_start..dots_end])
+                .unwrap_or_else(|| span.clone());
+            return Err(Syntax::error(
+                &format!(
+                    "Default fill or open-pattern `..` must appear once as the final entry in `{0} {{ ..., .. }}`",
+                    rec_name
+                ),
+                &esp,
+            ));
+        }
+
+        // Open destructuring pattern or default-filling construction:
+        // `Name { field = val, .. }`, `Name { field, .. }`, or `Name { .. }`.
         // `Name { field, ..rest }` is rejected under the 2-concept record model.
         if let Some(&last) = entries.last() {
             if is_spread(last) {
@@ -2289,21 +2867,6 @@ impl Parser {
         span: &Span,
     ) -> Result<Spanned<AST>, Syntax> {
         if self.in_type_expr {
-            if trees.len() == 1 {
-                if let TokenTree::Op(op, _) = &trees[0].item {
-                    if op == "&" || op == "|" {
-                        let reduce_op = if op == "&" {
-                            crate::construct::tree::TypeReduceOp::Intersection
-                        } else {
-                            crate::construct::tree::TypeReduceOp::Union
-                        };
-                        return Ok(Spanned::new(
-                            AST::Sugar(Sugar::TypeReduce(reduce_op)),
-                            span.clone(),
-                        ));
-                    }
-                }
-            }
             return Err(Syntax::error(
                 "List types are written `List[T]`",
                 span,
@@ -2624,6 +3187,133 @@ impl Parser {
         Ok(inner)
     }
 
+    /// Parses a non-nested Clojure-style placeholder anonymous function `#(...)`.
+    #[inline(never)]
+    fn parse_fn_form(
+        &mut self,
+        trees: &[Spanned<TokenTree>],
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if self.in_type_expr {
+            return Err(Syntax::error(
+                "Anonymous function shorthand `#(...)` is not valid in a type annotation",
+                span,
+            ));
+        }
+        if self.in_pattern {
+            return Err(Syntax::error(
+                "Anonymous function shorthand `#(...)` is not valid in a pattern",
+                span,
+            ));
+        }
+        if let Some(outer) = &self.placeholder_ctx {
+            return Err(Syntax::error(
+                "Nested `#(...)` anonymous functions are not allowed; use an explicit `x -> ...` lambda for the inner function",
+                span,
+            )
+            .add_note(Note::new_with_hint(
+                "Outer `#(...)` starts here",
+                &outer.outer_span,
+            )));
+        }
+        if trees.is_empty() {
+            return Err(Syntax::error(
+                "Empty `#()` anonymous function is not allowed; write `() -> ...` or `#(expr)`",
+                span,
+            ));
+        }
+
+        self.placeholder_ctx = Some(PlaceholderFnCtx {
+            outer_span: span.clone(),
+            slot_syms: [None; crate::compiler::lex::MAX_PLACEHOLDER_ARITY as usize],
+            max_slot: 0,
+        });
+        let mut cur = Cursor::new(trees);
+        let body_res = self.expr(&mut cur, Prec::None);
+        let ctx = self.placeholder_ctx.take().unwrap();
+        let body = body_res?;
+        if cur.idx < trees.len() {
+            return Err(Syntax::error(
+                "Unexpected token in `#(...)` anonymous function",
+                &trees[cur.idx].span,
+            ));
+        }
+        self.last_expr_schema = None;
+
+        if ctx.max_slot == 0 {
+            let unit_pat = Spanned::new(Pattern::Lit(Lit::Unit), span.clone());
+            return Ok(Spanned::new(
+                AST::Lambda(Lambda::new(unit_pat, body)),
+                span.clone(),
+            ));
+        }
+
+        let mut acc = body;
+        for slot in (1..=ctx.max_slot).rev() {
+            let pat = match ctx.slot_syms[(slot - 1) as usize] {
+                Some(sym) => Spanned::new(Pattern::Symbol(sym), span.clone()),
+                None => Spanned::new(Pattern::Wildcard, span.clone()),
+            };
+            acc = Spanned::new(AST::Lambda(Lambda::new(pat, acc)), span.clone());
+        }
+        Ok(acc)
+    }
+
+    /// Parses a `%` or `%N` placeholder atom.
+    #[inline(never)]
+    fn parse_placeholder(
+        &mut self,
+        slot: Option<u16>,
+        span: &Span,
+    ) -> Result<Spanned<AST>, Syntax> {
+        if self.in_type_expr {
+            return Err(Syntax::error(
+                "Placeholder `%` / `%N` is not valid in a type annotation",
+                span,
+            ));
+        }
+        if self.in_pattern {
+            return Err(Syntax::error(
+                "Placeholder `%` / `%N` cannot be used in a pattern (bind a normal identifier instead)",
+                span,
+            ));
+        }
+        let Some(ref ctx) = self.placeholder_ctx else {
+            return Err(Syntax::error(
+                "Placeholder '%' / '%N' can only be used inside '#(...)'",
+                span,
+            ));
+        };
+        let slot_num = slot.unwrap_or(1);
+        if !(1..=crate::compiler::lex::MAX_PLACEHOLDER_ARITY).contains(&slot_num) {
+            return Err(Syntax::error(
+                &format!(
+                    "Placeholder slot `%{}` is out of range (must be between 1 and {})",
+                    slot_num,
+                    crate::compiler::lex::MAX_PLACEHOLDER_ARITY
+                ),
+                span,
+            ));
+        }
+        let idx = (slot_num - 1) as usize;
+        let sym = if let Some(existing) = ctx.slot_syms[idx] {
+            existing
+        } else {
+            let id = self.synth_counter;
+            self.synth_counter += 1;
+            let name = format!("__kikko_p{}#{}", slot_num, id);
+            let sym = self.intern_symbol(&name);
+            let ctx = self.placeholder_ctx.as_mut().unwrap();
+            ctx.slot_syms[idx] = Some(sym);
+            sym
+        };
+        let ctx = self.placeholder_ctx.as_mut().unwrap();
+        if slot_num > ctx.max_slot {
+            ctx.max_slot = slot_num;
+        }
+        Ok(Spanned::new(AST::Base(Base::Symbol(sym)), span.clone()))
+    }
+
     /// Entry point to parse a token tree into an AST
     #[inline(never)]
     pub(super) fn rule_prefix(&mut self, token_tree: &Spanned<TokenTree>) -> Result<Spanned<AST>, Syntax> {
@@ -2636,22 +3326,24 @@ impl Parser {
             TokenTree::Label(_) => self.label(token_tree),
             TokenTree::Iden(_) => self.symbol(token_tree),
             TokenTree::Form(trees) => self.parse_paren_form(trees, &token_tree.span),
-            TokenTree::Block(lines) => self.parse_block(lines, &token_tree.span),
+            TokenTree::FnForm(trees) => self.parse_fn_form(trees, &token_tree.span),
+            TokenTree::Placeholder(slot) => self.parse_placeholder(*slot, &token_tree.span),
+            TokenTree::Block(lines) => {
+                if self.in_type_expr {
+                    Err(Syntax::error(
+                        "Block expression `do ... end` is not valid in a type annotation",
+                        &token_tree.span,
+                    ))
+                } else {
+                    self.parse_block(lines, &token_tree.span)
+                }
+            }
             TokenTree::Brace(lines) => {
                 if self.in_type_expr {
                     self.parse_type_record_brace(lines, &token_tree.span)
                 } else {
-                    self.parse_map_literal(lines, &token_tree.span, None)
+                    self.parse_map_literal(lines, &token_tree.span)
                 }
-            }
-            TokenTree::NsBrace(ns, lines) => {
-                if self.in_type_expr {
-                    return Err(Syntax::error(
-                        "Namespaced map literal `#:ns{...}` is not valid in a type annotation",
-                        &token_tree.span,
-                    ));
-                }
-                self.parse_map_literal(lines, &token_tree.span, Some(ns))
             }
             TokenTree::Set(trees) => self.parse_set(trees, &token_tree.span),
             TokenTree::List(trees) => self.parse_list(trees, &token_tree.span),
@@ -2782,17 +3474,17 @@ impl Parser {
         // stack frames stay minimal on 2 MiB debug stacks; leaf identifiers
         // and non-recursive keywords delegate to dedicated non-recursive helpers.
         match iden {
-            "if" => self.parse_if(cur),
-            "match" => self.parse_match(cur),
-            "handle" => self.parse_handle(cur),
-            "handler" => self.parse_handler(cur),
-            "restart" => self.parse_restart(cur),
-            "mod" => self.parse_mod(cur),
-            "not" | "opaque" | "on-restart" | "on-raise" | "on-warn" | "on-effect" | "else"
-            | "and" | "or" | "as" | "pub" | "record" | "grammar" | "actions" | "type" | "trait"
-            | "impl" | "effect" | "raise" | "warn" | "defer" | "mut" | "use" | "macro" => {
-                self.parse_iden_prefix_slow(iden, cur)
-            }
+            "if" if !self.in_type_expr => self.parse_if(cur),
+            "match" if !self.in_type_expr => self.parse_match(cur),
+            "handle" if !self.in_type_expr => self.parse_handle(cur),
+            "handler" if !self.in_type_expr => self.parse_handler(cur),
+            "restart" if !self.in_type_expr => self.parse_restart(cur),
+            "module" if !self.in_type_expr => self.parse_mod(cur),
+            "if" | "match" | "handle" | "handler" | "restart" | "module" | "not" | "opaque"
+            | "on-restart" | "on-raise" | "on-warn" | "on-effect" | "else" | "and" | "or"
+            | "mod" | "rem" | "as" | "pub" | "record" | "grammar" | "actions" | "type"
+            | "trait" | "impl" | "effect" | "raise" | "warn" | "defer" | "mut" | "use"
+            | "macro" => self.parse_iden_prefix_slow(iden, cur),
             _ => self.parse_iden_leaf(iden, cur),
         }
     }
@@ -2859,7 +3551,7 @@ impl Parser {
                 &cur.trees[cur.idx].span,
             ))
         } else if iden == "else"
-            || (!self.in_type_expr && matches!(iden, "and" | "or" | "as"))
+            || (!self.in_type_expr && matches!(iden, "and" | "or" | "mod" | "rem" | "as"))
         {
             Err(Self::prefix_keyword_error(iden, &cur.trees[cur.idx].span))
         } else if !self.in_type_expr && cur.idx == 0 && Self::is_disallowed_pub_prefix(cur.trees) {
@@ -2886,6 +3578,11 @@ impl Parser {
             && Self::actions_header_block_idx(cur.trees, cur.idx).is_some()
         {
             self.parse_actions(cur)
+        } else if self.in_type_expr && ResIden::try_new(iden).is_some() {
+            Err(Syntax::error(
+                &format!("Keyword `{}` is not valid in a type annotation", iden),
+                &cur.trees[cur.idx].span,
+            ))
         } else {
             match ResIden::try_new(iden) {
                 Some(ResIden::Type) => self.parse_type_decl(cur, false),
@@ -2991,6 +3688,30 @@ impl Parser {
                     &cur.trees[cur.idx].span,
                 ))
             }
+        } else if self.in_type_expr && name == "|" {
+            if cur.idx != 0 {
+                return Err(Syntax::error(
+                    "Unexpected operator `|` in type expression",
+                    &cur.trees[cur.idx].span,
+                ));
+            }
+            let bar_span = cur.trees[cur.idx].span.clone();
+            cur.idx += 1;
+            if cur.idx >= cur.trees.len() {
+                return Err(Syntax::error("Expected a type after leading `|`", &bar_span));
+            }
+            if matches!(&cur.trees[cur.idx].item, TokenTree::Op(op, _) if op == "|") {
+                return Err(Syntax::error(
+                    "Duplicate leading `|` in union type expression",
+                    &cur.trees[cur.idx].span,
+                ));
+            }
+            self.expr(cur, Prec::Union.left().unwrap_or(Prec::End))
+        } else if name == "<&>" {
+            Err(Syntax::error(
+                "`<&>` is only valid as a standalone function signature above pattern-matching equations (e.g. `f :: <&>`)",
+                &cur.trees[cur.idx].span,
+            ))
         } else if name == "~" {
             Err(Syntax::error(
                 "KikkoScript has no unary `~`; use `to-string x` for string conversion or `a ~ b` for string concatenation",
@@ -3582,9 +4303,6 @@ impl Parser {
                     Div => self.binop(left, cur, true, Div, |l, r| {
                         AST::Base(Base::binop(BinOp::Div, l, r))
                     }),
-                    Rem => self.binop(left, cur, true, Rem, |l, r| {
-                        AST::Base(Base::binop(BinOp::Rem, l, r))
-                    }),
                     Pow => self.parse_pow_chain(left, cur),
                     Equal => self.binop(left, cur, true, Equal, |l, r| {
                         AST::Base(Base::binop(BinOp::Equal, l, r))
@@ -3634,8 +4352,68 @@ impl Parser {
                 self.parse_short_circuit_logic(left, cur, is_and)
             }
 
+            TokenTree::Iden(name) if !self.in_type_expr && (name == "mod" || name == "rem") => {
+                let bin_op = if name == "mod" {
+                    BinOp::Mod
+                } else {
+                    BinOp::Rem
+                };
+                self.parse_kw_mul_div(left, cur, bin_op)
+            }
+
+            TokenTree::Placeholder(_) if self.in_type_expr => Err(Syntax::error(
+                "Placeholder `%` / `%N` is not valid in a type annotation",
+                &tree.span,
+            )),
+
+            TokenTree::Placeholder(None) if self.placeholder_ctx.is_none() => {
+                if cur.idx + 1 < cur.trees.len() {
+                    Err(Syntax::error(
+                        "Value-space infix `%` was retired in favor of `mod` (Euclidean remainder) or `rem` (truncated remainder); `%` is only valid as a placeholder inside `#(...)`",
+                        &tree.span,
+                    ))
+                } else {
+                    Err(Syntax::error(
+                        "Placeholder '%' / '%N' can only be used inside '#(...)'",
+                        &tree.span,
+                    ))
+                }
+            }
+
+            TokenTree::Placeholder(Some(_)) if self.placeholder_ctx.is_none() => Err(
+                Syntax::error(
+                    "Placeholder '%' / '%N' can only be used inside '#(...)'",
+                    &tree.span,
+                ),
+            ),
+
             _ => self.call(left, cur),
         }
+    }
+
+    #[inline(never)]
+    fn parse_kw_mul_div(
+        &mut self,
+        left: Spanned<AST>,
+        cur: &mut Cursor<'_>,
+        op: BinOp,
+    ) -> Result<Spanned<AST>, Syntax> {
+        let op_span = cur.trees[cur.idx].span.clone();
+        let op_str = if op == BinOp::Mod { "mod" } else { "rem" };
+        cur.idx += 1;
+        if cur.idx >= cur.trees.len() {
+            return Err(Syntax::error(
+                &format!("Expected an expression after `{}`", op_str),
+                &op_span,
+            ));
+        }
+        let rhs_prec = Prec::MulDiv.left().unwrap_or(Prec::End);
+        let right = self.expr(cur, rhs_prec)?;
+        let combined = Span::combine(&left.span, &right.span);
+        Ok(Spanned::new(
+            AST::Base(Base::binop(op, left, right)),
+            combined,
+        ))
     }
 
     /// Parses an effect clause following `can` in type position:
@@ -4079,6 +4857,7 @@ impl Parser {
                     }
                     let pat = self.ast_to_pattern(lhs)?;
                     Self::reject_or_in_irrefutable_pattern(&pat, "`:=` mutations")?;
+                    Self::check_pattern_no_top_level_fn_intersection(&pat)?;
                     cur.idx += 1;
                     let rhs = self.expr(cur, Prec::Or)?;
                     let combined = Span::combine(&pat.span, &rhs.span);
@@ -4099,7 +4878,7 @@ impl Parser {
             ResOp::Is => Prec::Is,
 
             ResOp::Add | ResOp::Sub | ResOp::Concat | ResOp::SeqConcat => Prec::AddSub,
-            ResOp::Mul | ResOp::Div | ResOp::Rem => Prec::MulDiv,
+            ResOp::Mul | ResOp::Div => Prec::MulDiv,
 
             ResOp::Equal
             | ResOp::NotEqual
@@ -4120,7 +4899,7 @@ impl Parser {
         next: Option<&Spanned<TokenTree>>,
     ) -> Result<Prec, Syntax> {
         let result = match &tree.item {
-            // Infix keyword operators (`and`, `or`, `as`, type-mode `can`, contextual type-mode `has { ... }`)
+            // Infix keyword operators (`and`, `or`, `mod`, `rem`, `as`, type-mode `can`, contextual type-mode `has { ... }`)
             TokenTree::Iden(name) if self.in_type_expr && name == "can" => Prec::MulDiv,
             TokenTree::Iden(name)
                 if self.in_type_expr
@@ -4131,18 +4910,22 @@ impl Parser {
             }
             TokenTree::Iden(name) if !self.in_type_expr && name == "or" => Prec::Or,
             TokenTree::Iden(name) if !self.in_type_expr && name == "and" => Prec::And,
+            TokenTree::Iden(name) if !self.in_type_expr && (name == "mod" || name == "rem") => {
+                Prec::MulDiv
+            }
             TokenTree::Iden(name) if !self.in_type_expr && name == "as" => Prec::As,
 
             // Prefix
             TokenTree::Label(_)
             | TokenTree::Iden(_)
             | TokenTree::Lit(_)
+            | TokenTree::Placeholder(_)
             | TokenTree::Block(_)
             | TokenTree::Brace(_)
-            | TokenTree::NsBrace(_, _)
             | TokenTree::Set(_)
             | TokenTree::List(_)
-            | TokenTree::Form(_) => Prec::Call,
+            | TokenTree::Form(_)
+            | TokenTree::FnForm(_) => Prec::Call,
 
             // Infix ops
             TokenTree::Op(name, _) if (self.in_type_expr || self.in_pattern) && name == "|" => {
@@ -4852,11 +5635,6 @@ mod tests {
                 true,
             ),
             (
-                "default-prelude ns-map if-let grammar flags",
-                "#:ns{ :k if-let a, :k2 b = grammar do flags #{:i} end }",
-                true,
-            ),
-            (
                 "shadowed list if-let actions",
                 "grammar Base do\n    token top { \\d+ }\nend\n[if-let a, b = actions A for Base do top = ctx -> 1 end]",
                 false,
@@ -4976,7 +5754,7 @@ mod tests {
 
         // 3. Normal multi-entry containers MUST continue allowing real grammars
         //    and actions cleanly across `[...]`, `#{...}`, `Rec { ... }`, `{ ... }`,
-        //    `#:ns{ ... }`, and `Some { ... }`.
+        //    and `Some { ... }`.
         for (label, src) in [
             (
                 "list second elem grammar",
@@ -4997,10 +5775,6 @@ mod tests {
             (
                 "map first entry grammar",
                 "{ :g grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
-            ),
-            (
-                "ns-map second entry grammar",
-                "#:ns{ :a 1, :g grammar do\n    flags #{:a}\n    token top { \\d+ }\nend }",
             ),
             (
                 "ctor map grammar",
@@ -5085,7 +5859,7 @@ mod tests {
         let plain_sub = plain_cur.subslice(1, 3);
         assert!(!plain_sub.in_brace);
 
-        // 1. [B8-H1] Sub-cursors inside `{ ... }` / `#:ns{ ... }` (`handle`,
+        // 1. [B8-H1] Sub-cursors inside `{ ... }` (`handle`,
         //    `restart`, `if`, `match`) preserve `in_brace = true` under the
         //    default prelude so `grammar` / `actions` do not enter header mode.
         for (label, src) in [
@@ -5124,10 +5898,6 @@ mod tests {
             (
                 "map if-match-handle grammar flags",
                 "{ :k if-let a, :k2 if match handle b = grammar do flags #{:i} end with do | E _ -> 1 end do | _ -> true end do 1 end }",
-            ),
-            (
-                "ns-map handle grammar flags",
-                "#:ns{ :k if-let a, :k2 handle b = grammar do flags #{:i} end with do | E _ -> 1 end }",
             ),
             (
                 "map handle actions",
@@ -5403,5 +6173,26 @@ mod tests {
                 "{label} must reject as invalid pattern rather than entering grammar/actions parser, got: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn audit_r1_placeholder_lambda_synthesizes_unforgeable_hash_names() {
+        let toks = Lexer::lex(Source::source("#(%1 + %2)")).expect("lex");
+        let tree = Reader::read(toks).expect("read");
+        let (_ast, symbols) = Parser::parse(tree).expect("parse");
+        let has_p1 = symbols.keys().any(|n| n.starts_with("__kikko_p1#"));
+        let has_p2 = symbols.keys().any(|n| n.starts_with("__kikko_p2#"));
+        assert!(
+            has_p1 && has_p2,
+            "placeholder lambda must synthesize unforgeable `__kikko_pN#id` symbols, got: {:?}",
+            symbols.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !symbols
+                .keys()
+                .any(|n| n.starts_with("__kikko_p1_") || n.starts_with("__kikko_p2_")),
+            "placeholder lambda must not use underscore-only `__kikko_pN_id` names: {:?}",
+            symbols.keys().collect::<Vec<_>>()
+        );
     }
 }

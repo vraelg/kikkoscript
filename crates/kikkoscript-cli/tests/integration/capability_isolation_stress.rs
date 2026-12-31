@@ -204,7 +204,7 @@ fn smuggling_vectors_closures_records_adts_traits_handles_and_init_are_blocked()
         ),
         (
             "nested-mod",
-            "use std.os.{ exec-shell }\n@pub { sub }\nsub = mod do\n    @pub { run }\n    run = () -> exec-shell \"id\"\nend\n",
+            "use std.os.{ exec-shell }\n@pub { sub }\nsub = module do\n    @pub { run }\n    run = () -> exec-shell \"id\"\nend\n",
             "Exec-Shell",
         ),
         (
@@ -2444,18 +2444,18 @@ fn wave13a2_crit1_to_5_allow_effects_empty_end_to_end_cli_regressions() {
             ),
             &["Effect isolation violation", "Exec-Shell"],
         ),
-        // CRIT-3a: `mut m = mod do ... end` reassigned to smuggle `Exec-Shell`
+        // CRIT-3a: `mut m = module do ... end` reassigned to smuggle `Exec-Shell`
         (
             "crit3-mut-mod-exec-shell",
             concat!(
                 "use std.os.{ exec-shell }\n",
                 "@pub { smuggle }\n",
                 "smuggle = () -> do\n",
-                "    mut m = mod do\n",
+                "    mut m = module do\n",
                 "        @pub { f }\n",
                 "        f = _ -> \"\"\n",
                 "    end\n",
-                "    m := mod do\n",
+                "    m := module do\n",
                 "        @pub { f }\n",
                 "        f = cmd -> exec-shell cmd\n",
                 "    end\n",
@@ -2464,17 +2464,17 @@ fn wave13a2_crit1_to_5_allow_effects_empty_end_to_end_cli_regressions() {
             ),
             &["Effect isolation violation", "Exec-Shell"],
         ),
-        // CRIT-3b: `mut m = mod do ... end` trying to trigger HM polymorphic type crash
+        // CRIT-3b: `mut m = module do ... end` trying to trigger HM polymorphic type crash
         (
             "crit3-mut-mod-hm-crash",
             concat!(
                 "@pub { boom }\n",
                 "boom = () -> do\n",
-                "    mut m = mod do\n",
+                "    mut m = module do\n",
                 "        @pub { f }\n",
                 "        f = x -> x\n",
                 "    end\n",
-                "    m := mod do\n",
+                "    m := module do\n",
                 "        @pub { f }\n",
                 "        f = (n :: Int) -> n + 1\n",
                 "    end\n",
@@ -2780,7 +2780,7 @@ fn wave13a2_crit1_to_5_allow_effects_empty_end_to_end_cli_regressions() {
 fn wave13a2_high3a_module_mut_end_to_end_cli_check_lock_and_update() {
     let base = temp_dir("wave13a2_high3a_module_mut");
 
-    // 1. Direct top-level `mut`, inline `mod do mut ... end`, and factory module-init
+    // 1. Direct top-level `mut`, inline `module do mut ... end`, and factory module-init
     //    `mut` (`counter = make-counter ()`) in `allow-effects = []` deps MUST be
     //    rejected by `kk check` and `kk lock` mentioning `Module-Mut`.
     let denied_mut_cases: &[(&str, &str)] = &[
@@ -2799,7 +2799,7 @@ fn wave13a2_high3a_module_mut_end_to_end_cli_check_lock_and_update() {
             "inline-mod-mut",
             concat!(
                 "@pub { bump }\n",
-                "hidden = mod do\n",
+                "hidden = module do\n",
                 "    @pub { tick }\n",
                 "    mut n = 0\n",
                 "    tick = () -> do\n",

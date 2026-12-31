@@ -124,7 +124,7 @@ pub use compiler::{
     compile_module_tree_checked,
     compile_source,
     compile_source_checked,
-    interface::{CompiledModule, ModuleCache, ModuleId, ModuleInterface},
+    interface::{CompiledModule, InterfaceHash, ModuleCache, ModuleId, ModuleInterface},
     separate::{
         analyze_package_effects, collect_package_effects, PackageEffectReport,
         MODULE_MUT_CAPABILITY,
@@ -157,18 +157,18 @@ pub use inspect::{
 #[cfg(feature = "derive")]
 pub use kikkoscript_derive::{Effect, Inject};
 pub use prelude::{
-    compile_module_with_prelude, compile_module_with_prelude_cache,
+    builtin_stdlib_fingerprint, compile_module_with_prelude, compile_module_with_prelude_cache,
     compile_module_with_prelude_checked, compile_with_prelude, compile_with_prelude_checked,
     prelude_source, std_cli_source, std_concurrency_source, std_crypto_source, std_fmt_source,
     std_grammar_source, std_ii_source, std_io_source, std_json_source, std_map_source,
     std_net_source, std_ord_source, std_os_source, std_par_source, std_path_source,
-    std_pred_source, std_spec_source, std_stream_source, std_supervisor_source, std_term_source,
-    typecheck_module_with_prelude, typecheck_module_with_prelude_with_edition,
+    std_pred_source, std_queue_source, std_spec_source, std_stream_source, std_supervisor_source,
+    std_term_source, typecheck_module_with_prelude, typecheck_module_with_prelude_with_edition,
     typecheck_with_prelude, PRELUDE_SOURCE, STD_CLI_SOURCE, STD_CONCURRENCY_SOURCE,
     STD_CRYPTO_SOURCE, STD_FMT_SOURCE, STD_GRAMMAR_SOURCE, STD_II_SOURCE, STD_IO_SOURCE,
     STD_JSON_SOURCE, STD_MAP_SOURCE, STD_NET_SOURCE, STD_ORD_SOURCE, STD_OS_SOURCE,
-    STD_PAR_SOURCE, STD_PATH_SOURCE, STD_PRED_SOURCE, STD_SPEC_SOURCE, STD_STREAM_SOURCE,
-    STD_SUPERVISOR_SOURCE, STD_TERM_SOURCE,
+    STD_PAR_SOURCE, STD_PATH_SOURCE, STD_PRED_SOURCE, STD_QUEUE_SOURCE, STD_SPEC_SOURCE,
+    STD_STREAM_SOURCE, STD_SUPERVISOR_SOURCE, STD_TERM_SOURCE,
 };
 pub use session::{is_balanced_input, Session, SessionError};
 pub use vm::{
@@ -283,6 +283,7 @@ const _: () = {
     assert_send_sync::<SandboxConfig>();
     assert_send_sync::<Edition>();
     assert_send_sync::<ModuleInterface>();
+    assert_send_sync::<InterfaceHash>();
     assert_send_sync::<CompiledModule>();
     assert_send_sync::<CompiledGrammar>();
     assert_send_sync::<IncrementalHighlighter>();

@@ -196,7 +196,7 @@ struct SiblingBodyIndex {
     submodules: HashMap<String, UniqueSymbol>,
 }
 
-/// Indexes top-level sibling module declarations (e.g. `math = mod do ... end`
+/// Indexes top-level sibling module declarations (e.g. `math = module do ... end`
 /// lowered from `src/math.kk`) into `index` so `use math.{...}` and `math.fn`
 /// in `user_source` resolve hover docs, cross-file go-to-definition links
 /// (values, functions, types, records, opaque types, traits, methods, effects,
@@ -832,19 +832,25 @@ pub(super) fn collect_macro_body_referenced_idents(tree: &Spanned<TokenTree>) ->
                 TokenTree::Iden(s) => {
                     params.insert(s.clone());
                 }
-                TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+                TokenTree::Block(lines) | TokenTree::Brace(lines) => {
                     for line in lines.iter().rev() {
                         for tok in line.item.iter().rev() {
                             work.push(tok);
                         }
                     }
                 }
-                TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
+                TokenTree::Form(xs)
+                | TokenTree::FnForm(xs)
+                | TokenTree::List(xs)
+                | TokenTree::Set(xs) => {
                     for x in xs.iter().rev() {
                         work.push(x);
                     }
                 }
-                TokenTree::Label(_) | TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
+                TokenTree::Label(_)
+                | TokenTree::Lit(_)
+                | TokenTree::Op(_, _)
+                | TokenTree::Placeholder(_) => {}
             }
         }
     }
@@ -875,19 +881,20 @@ pub(super) fn collect_macro_body_referenced_idents(tree: &Spanned<TokenTree>) ->
                         }
                         prev_is_unquote = false;
                     }
-                    TokenTree::Block(lines)
-                    | TokenTree::Brace(lines)
-                    | TokenTree::NsBrace(_, lines) => {
+                    TokenTree::Block(lines) | TokenTree::Brace(lines) => {
                         prev_is_unquote = false;
                         for line in lines {
                             child_slices.push(&line.item);
                         }
                     }
-                    TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
+                    TokenTree::Form(xs)
+                    | TokenTree::FnForm(xs)
+                    | TokenTree::List(xs)
+                    | TokenTree::Set(xs) => {
                         prev_is_unquote = false;
                         child_slices.push(xs);
                     }
-                    TokenTree::Lit(_) | TokenTree::Op(_, _) => {
+                    TokenTree::Lit(_) | TokenTree::Op(_, _) | TokenTree::Placeholder(_) => {
                         prev_is_unquote = false;
                     }
                 }
@@ -928,7 +935,7 @@ pub(super) fn collect_macro_body_referenced_idents(tree: &Spanned<TokenTree>) ->
     let mut work: Vec<&Spanned<TokenTree>> = vec![tree];
     while let Some(t) = work.pop() {
         match &t.item {
-            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+            TokenTree::Block(lines) | TokenTree::Brace(lines) => {
                 let mut children: Vec<&Spanned<TokenTree>> = Vec::new();
                 for line in lines {
                     if line.item.len() >= 4
@@ -946,12 +953,19 @@ pub(super) fn collect_macro_body_referenced_idents(tree: &Spanned<TokenTree>) ->
                     work.push(child);
                 }
             }
-            TokenTree::Form(xs) | TokenTree::List(xs) | TokenTree::Set(xs) => {
+            TokenTree::Form(xs)
+            | TokenTree::FnForm(xs)
+            | TokenTree::List(xs)
+            | TokenTree::Set(xs) => {
                 for x in xs.iter().rev() {
                     work.push(x);
                 }
             }
-            TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
+            TokenTree::Iden(_)
+            | TokenTree::Label(_)
+            | TokenTree::Lit(_)
+            | TokenTree::Op(_, _)
+            | TokenTree::Placeholder(_) => {}
         }
     }
     out
@@ -1205,7 +1219,7 @@ pub(super) fn collect_cross_module_macro_refs(
     while let Some(tree) = work.pop() {
         let mut children: Vec<&Spanned<TokenTree>> = Vec::new();
         match &tree.item {
-            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+            TokenTree::Block(lines) | TokenTree::Brace(lines) => {
                 for line in lines {
                     let items = &line.item;
                     // Handle `[@pub] use <mod>.{ ... }`
@@ -1311,7 +1325,10 @@ pub(super) fn collect_cross_module_macro_refs(
                     );
                 }
             }
-            TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
+            TokenTree::Set(items)
+            | TokenTree::List(items)
+            | TokenTree::Form(items)
+            | TokenTree::FnForm(items) => {
                 scan_qualified_macro_items(
                     items,
                     user_source,
@@ -1322,7 +1339,11 @@ pub(super) fn collect_cross_module_macro_refs(
                     &mut children,
                 );
             }
-            TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
+            TokenTree::Iden(_)
+            | TokenTree::Label(_)
+            | TokenTree::Op(_, _)
+            | TokenTree::Lit(_)
+            | TokenTree::Placeholder(_) => {}
         }
         for child in children.into_iter().rev() {
             work.push(child);
@@ -1373,7 +1394,7 @@ pub(super) fn collect_raw_macro_refs(
                     }
                 }
             }
-            TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+            TokenTree::Brace(lines) => {
                 for line in lines {
                     for (i, item) in line.item.iter().enumerate() {
                         if i > 0 && matches!(&line.item[i - 1].item, TokenTree::Op(op, _) if op == ".") {
@@ -1383,7 +1404,10 @@ pub(super) fn collect_raw_macro_refs(
                     }
                 }
             }
-            TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
+            TokenTree::Set(items)
+            | TokenTree::List(items)
+            | TokenTree::Form(items)
+            | TokenTree::FnForm(items) => {
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 && matches!(&items[i - 1].item, TokenTree::Op(op, _) if op == ".") {
                         continue;
@@ -1427,7 +1451,10 @@ pub(super) fn collect_raw_macro_refs(
                     }
                 }
             }
-            TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
+            TokenTree::Label(_)
+            | TokenTree::Op(_, _)
+            | TokenTree::Lit(_)
+            | TokenTree::Placeholder(_) => {}
         }
         for child in children.into_iter().rev() {
             work.push(child);
@@ -1594,11 +1621,11 @@ fn find_use_list_item_ranges(
                 let mut depth = 1usize;
                 while j < toks.len() && depth > 0 {
                     match &toks[j].item {
-                        Token::Open(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => {
+                        Token::Open(Delim::Curly | Delim::Set) => {
                             depth += 1;
                             j += 1;
                         }
-                        Token::Close(Delim::Curly | Delim::Set | Delim::NsCurly(_)) => {
+                        Token::Close(Delim::Curly | Delim::Set) => {
                             depth -= 1;
                             j += 1;
                         }
@@ -1881,6 +1908,97 @@ fn find_pub_alias_export_range(
     None
 }
 
+/// Collects the byte start offset of every standalone `name :: ...` signature
+/// head occurring at delimiter depth 0 within `contents[range_start..range_end]`.
+pub(super) fn collect_stacked_sig_head_offsets(
+    contents: &str,
+    range_start: usize,
+    range_end: usize,
+    name: &str,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let Some(slice) = contents.get(range_start..range_end) else {
+        return out;
+    };
+    let bytes = slice.as_bytes();
+    let name_bytes = name.as_bytes();
+    if name_bytes.is_empty() {
+        return out;
+    }
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut delim_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if at_line_start {
+            if b == b' ' || b == b'\t' || b == b'\r' {
+                i += 1;
+                continue;
+            }
+            if b == b'\n' {
+                i += 1;
+                continue;
+            }
+            at_line_start = false;
+            if delim_depth == 0
+                && bytes[i..].starts_with(name_bytes)
+                && i + name_bytes.len() < bytes.len()
+            {
+                let mut j = i + name_bytes.len();
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"::") && bytes.get(j + 2) != Some(&b':') {
+                    out.push(range_start + i);
+                    i = j + 2;
+                    continue;
+                }
+            }
+        }
+        match b {
+            b'\n' => {
+                at_line_start = true;
+                i += 1;
+            }
+            b';' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let q = b;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        at_line_start = true;
+                    }
+                    i += 1;
+                }
+            }
+            b'(' | b'[' | b'{' => {
+                delim_depth = delim_depth.saturating_add(1);
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                delim_depth = delim_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_pattern_defs(
     root_pat: &Spanned<Pattern<UniqueSymbol>>,
@@ -1904,32 +2022,37 @@ fn collect_pattern_defs(
     while let Some(item) = work.pop() {
         match item {
             PatDefWork::AfterTyped(pat, inner) => {
-                // Record the standalone type-signature name (`foo :: T` above
-                // `foo = ...`) as an occurrence sharing the same key so rename
-                // keeps the signature line synchronized with the definition.
+                // Record every standalone type-signature head (`foo :: T` or
+                // stacked `foo :: T1` / `foo :: T2` / `foo :: <&>` above `foo = ...`)
+                // as an occurrence sharing the same key so rename keeps every
+                // signature line synchronized with the definition.
                 if is_user_span(&pat.span, user_source) && is_user_span(&inner.span, user_source) {
                     let outer_start = pat.span.start();
                     if outer_start < inner.span.start() {
                         if let Pattern::Symbol(sym) = &inner.item {
                             if let Some(name) = names.get(sym) {
-                                let sig_end = outer_start.saturating_add(name.len());
-                                if user_source.contents.get(outer_start..sig_end)
-                                    == Some(name.as_str())
-                                {
+                                let sym_kind = index
+                                    .sym_kinds
+                                    .get(sym)
+                                    .copied()
+                                    .unwrap_or(SymbolKindTag::Value);
+                                let is_exported = index.sym_is_exported.contains(sym);
+                                let key = index.key_for_sym(*sym, sym_kind);
+                                let target_range = index.sym_defs.get(sym).copied();
+                                let offsets = collect_stacked_sig_head_offsets(
+                                    &user_source.contents,
+                                    outer_start,
+                                    inner.span.start(),
+                                    name,
+                                );
+                                for off in offsets {
                                     let sig_range = span_to_text_range(&Span::new(
                                         user_source,
-                                        outer_start,
+                                        off,
                                         name.len(),
                                     ));
-                                    let sym_kind = index
-                                        .sym_kinds
-                                        .get(sym)
-                                        .copied()
-                                        .unwrap_or(SymbolKindTag::Value);
-                                    let is_exported = index.sym_is_exported.contains(sym);
-                                    let key = index.key_for_sym(*sym, sym_kind);
                                     occurrences.push(SymbolOccurrence {
-                                        key,
+                                        key: key.clone(),
                                         name: name.clone(),
                                         range: sig_range,
                                         role: OccurrenceRole::Reference,
@@ -1937,7 +2060,7 @@ fn collect_pattern_defs(
                                         is_exported,
                                         is_builtin: false,
                                         target_path: None,
-                                        target_range: index.sym_defs.get(sym).copied(),
+                                        target_range,
                                     });
                                 }
                             }
@@ -2345,7 +2468,7 @@ pub(super) fn collect_defs_and_symbols(
                         Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
                             // Record top-level `std.*` symbols (such as `OpenTopLevel` rebinds for
                             // `Write`, `Exit`, `Read-File`, `Par-Map`, `Term-Enter-Raw`) without
-                            // sweeping in `<prelude>` internals or `std = mod do ... end`.
+                            // sweeping in `<prelude>` internals or `std = module do ... end`.
                             if is_top_level
                                 && owner_mod.is_none()
                                 && matches!(base, Base::Assign(_, _))
@@ -3191,13 +3314,24 @@ pub(super) fn collect_defs_and_symbols(
                                     });
                                 }
                                 TypeDeclBody::Record {
-                                    contract: Some(c), ..
+                                    defaults,
+                                    contract,
+                                    ..
                                 } => {
-                                    work.push(DefWork::Visit {
-                                        node: &c.predicate,
-                                        is_top_level: false,
-                                        owner_mod: None,
-                                    });
+                                    if let Some(c) = contract {
+                                        work.push(DefWork::Visit {
+                                            node: &c.predicate,
+                                            is_top_level: false,
+                                            owner_mod: None,
+                                        });
+                                    }
+                                    for (_, def_expr) in defaults.iter().rev() {
+                                        work.push(DefWork::Visit {
+                                            node: def_expr,
+                                            is_top_level: false,
+                                            owner_mod: None,
+                                        });
+                                    }
                                 }
                                 _ => {}
                             }
@@ -3370,7 +3504,9 @@ pub(super) fn collect_defs_and_symbols(
                                 });
                             }
                         }
-                        Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                        Base::Record(fs)
+                        | Base::NominalRecord(_, fs)
+                        | Base::NominalRecordDefaults(_, fs) => {
                             for (_, v) in fs.iter().rev() {
                                 work.push(DefWork::Visit {
                                     node: v,

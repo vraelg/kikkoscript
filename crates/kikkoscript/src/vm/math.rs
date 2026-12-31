@@ -442,6 +442,43 @@ pub fn tan(x: f64) -> f64 {
 #[cfg(not(feature = "std"))]
 pub use pure_core::tan;
 
+/// `#![no_std]`-safe IEEE-754 Euclidean remainder (`l mod r`) for non-zero `r`.
+///
+/// For finite `l` and finite non-zero `r`, returns a value in `[+0.0, |r|)`.
+/// Preserves IEEE-754 NaN/Inf propagation (`NaN` for NaN operands or infinite
+/// dividend; `l` for non-negative finite `l` and infinite `r`; `+Inf` for
+/// negative finite `l` and infinite `r`).
+#[inline]
+pub fn rem_euclid(l: f64, r: f64) -> f64 {
+    if !l.is_finite() || !r.is_finite() {
+        return if r.is_infinite() && l.is_finite() {
+            if l < 0.0 {
+                f64::INFINITY
+            } else if l == 0.0 {
+                0.0
+            } else {
+                l
+            }
+        } else {
+            f64::NAN
+        };
+    }
+    let abs_r = f64::from_bits(r.to_bits() & 0x7fff_ffff_ffff_ffff);
+    let rem = l % abs_r;
+    if rem < 0.0 {
+        let adjusted = rem + abs_r;
+        if adjusted >= abs_r {
+            0.0
+        } else {
+            adjusted
+        }
+    } else if rem == 0.0 {
+        0.0
+    } else {
+        rem
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::pure_core;

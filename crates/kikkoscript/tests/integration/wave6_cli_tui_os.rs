@@ -239,11 +239,11 @@ end)
 use std.io.{ println, eprintln, flush, read-line, read-stdin, is-tty }
 
 l1 = read-line ()
-rem = result-or "ERR" (read-stdin ())
+remaining = result-or "ERR" (read-stdin ())
 println "to-out"
 eprintln "to-err"
 flush ()
-(l1, rem, (is-tty :stdin, is-tty :stdout, is-tty :stderr))
+(l1, remaining, (is-tty :stdin, is-tty :stdout, is-tty :stderr))
 "#,
         )
         .expect("host-backed std.io must succeed");
@@ -665,7 +665,7 @@ final-m = scope (s -> do
 end)
 final-m.selected
 "#,
-        src.rsplit_once("mod do").map(|(head, _)| head).unwrap_or(src)
+        src.rsplit_once("module do").map(|(head, _)| head).unwrap_or(src)
     );
     let sel: i64 = Host::sandbox(5_000_000)
         .with_term_driver(Box::new(&mut driver))

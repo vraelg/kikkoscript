@@ -55,7 +55,7 @@ end
 | :--- | :--- |
 | [`crates/kikkoscript-common/`](./crates/kikkoscript-common/) | `#![no_std]` 24B `Data`, 16B SSO `KkStr`, exact `Rat`, `Bytes`/`Secret-Bytes`, `.kkb` v2 bytecode, Unicode 17, `SHA`/`BLAKE`/`Ed25519`, LTM-DFA regex & grammar engine |
 | [`crates/kikkoscript-derive/`](./crates/kikkoscript-derive/) | Zero-dep `#[derive(Inject)]` and `#[derive(Effect)]` proc-macros |
-| [`crates/kikkoscript/`](./crates/kikkoscript/) | Compiler, static type & effect checker, bytecode VM, `prelude.kk` + 19 on-demand `std.*` modules, Rust `Host` FFI, `.ii` data format, `#![no_std]` JSON |
+| [`crates/kikkoscript/`](./crates/kikkoscript/) | Compiler, static type & effect checker, bytecode VM, `prelude.kk` + 20 on-demand `std.*` modules, Rust `Host` FFI, `.ii` data format, `#![no_std]` JSON |
 | [`crates/kikkoscript-cli/`](./crates/kikkoscript-cli/) | `kk` CLI, Umibudo resolver, LSP server, formatter, doc generator, grammar debugger |
 | [`examples/`](./examples/) | Standalone `.kk` scripts (policy checker, linter, CSV ledger, fleet TUI) and [`examples/rust-adapter/`](./examples/rust-adapter/) FFI fixture |
 

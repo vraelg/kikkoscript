@@ -10,7 +10,7 @@
 //!   interpolation), single-quoted `'raw'` strings, and Raku-tier dedenting
 //!   heredocs `"""..."""` / `'''...'''` (any delimiter width `N >= 3`).
 //! - First-class `:keyword` / `:ns/name` keywords, `[...]` lists, `{ :k v }`
-//!   maps, `#{...}` sets, `#:ns{...}` auto-namespaced maps, nominal
+//!   maps, `#{...}` sets, nominal
 //!   `Record { k = v }` records, `Some` / `None` options, and extensible tagged
 //!   literals (`#inst`, `#uuid`, `#rat`, `#float`, and host-registered custom
 //!   tags via [`TagRegistry`]).
@@ -1646,23 +1646,23 @@ mod tests {
     fn no_std_core_ii_roundtrip() {
         let doc = r#"
 ; Header comment
-#:db{
-    :host "127.0.0.1",
-    :port 5432,
-    :_/env :prod,
-    :timeout 0.1,
-    :ratio #rat "1/3",
-    :scale 1.5e-2,
-    :flags #{:tls, :pool},
-    :tags [Some "a", None, ()],
-    :created #inst "2026-12-18T06:00:00Z",
-    :id #uuid "550e8400-e29b-41d4-a716-446655440000",
-    :raw 'C:\Users\name\${not-eval}',
-    :heredoc '''
+{
+    :db/host "127.0.0.1",
+    :db/port 5432,
+    :env :prod,
+    :db/timeout 0.1,
+    :db/ratio #rat "1/3",
+    :db/scale 1.5e-2,
+    :db/flags #{:tls, :pool},
+    :db/tags [Some "a", None, ()],
+    :db/created #inst "2026-12-18T06:00:00Z",
+    :db/id #uuid "550e8400-e29b-41d4-a716-446655440000",
+    :db/raw 'C:\Users\name\${not-eval}',
+    :db/heredoc '''
         line 1
           line 2
         ''',
-    :cfg Server-Cfg { host = "app", retries = 3 },
+    :db/cfg Server-Cfg { host = "app", retries = 3 },
     #_ :discarded-key #_ 999
 }
 "#;
@@ -1701,7 +1701,7 @@ mod tests {
         let formatted = format(doc).expect("format ii");
         assert!(formatted.contains("; Header comment"));
         assert!(formatted.contains("#_"));
-        assert!(formatted.contains("#:db{"));
+        assert!(formatted.contains(":db/host"));
         assert_eq!(format(&formatted).unwrap(), formatted);
         assert_eq!(parse(&formatted).unwrap(), val);
 
@@ -1713,7 +1713,7 @@ mod tests {
     #[test]
     fn no_std_rejects_duplicates_bad_tags_and_deep_nesting() {
         assert!(parse("{ :a 1, :a 2 }").is_err());
-        assert!(parse("#:db{ :host \"a\", :db/host \"b\" }").is_err());
+        assert!(parse("#:db{ :host \"a\" }").is_err());
         assert!(parse("#{:a, :a}").is_err());
         assert!(parse("Rec { a = 1, a = 2 }").is_err());
         assert!(parse(r#"#inst "2026-02-29T00:00:00Z""#).is_err());

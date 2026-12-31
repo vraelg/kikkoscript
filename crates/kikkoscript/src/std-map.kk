@@ -19,9 +19,9 @@ record Map-Selected-All[k, v] = {
     missing :: List[k],
 }
 
-std = mod do
+std = module do
     @pub { map }
-    map = mod do
+    map = module do
         @pub {
             select, select-all,
             get-in, assoc-in, update-in, deep-merge,

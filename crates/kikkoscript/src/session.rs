@@ -121,7 +121,6 @@ pub fn is_balanced_input(input: &str) -> bool {
         matches!(
             b,
             b'!' | b'$'
-                | b'%'
                 | b'&'
                 | b'*'
                 | b'+'
@@ -341,32 +340,17 @@ pub fn is_balanced_input(input: &str) -> bool {
                 i += 2;
                 continue;
             }
-            if input[i..].starts_with("#:") {
-                let mut j = i + 2;
-                if let Some(first) = input[j..].chars().next() {
-                    if first.is_alphabetic() || first == '_' {
-                        j += first.len_utf8();
-                        while let Some(c) = input[j..].chars().next() {
-                            if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                                j += c.len_utf8();
-                            } else {
-                                break;
-                            }
-                        }
-                        if input[j..].starts_with('{') {
-                            if !at_discard_base {
-                                mark_curly_entry_non_start(&mut delim_stack);
-                            }
-                            delim_stack.push(BalanceFrame::Other);
-                            overall_depth += 1;
-                            prev_op = None;
-                            prev_was_label = false;
-                            prev_word = None;
-                            i = j + 1;
-                            continue;
-                        }
-                    }
+            if input[i..].starts_with("#(") {
+                if !at_discard_base {
+                    mark_curly_entry_non_start(&mut delim_stack);
                 }
+                delim_stack.push(BalanceFrame::Paren);
+                overall_depth += 1;
+                prev_op = None;
+                prev_was_label = false;
+                prev_word = None;
+                i += 2;
+                continue;
             }
             // Any other `#` (including `#;` or bare `#`) is an immediate lex
             // error in `Lexer`, so submit the buffer right away rather than
@@ -472,6 +456,32 @@ pub fn is_balanced_input(input: &str) -> bool {
                 } else {
                     break;
                 }
+            }
+            if at_discard_base {
+                complete_discard_at_base(
+                    &mut discard_stack,
+                    delim_stack.len(),
+                    &input[i..],
+                    &mut prev_op,
+                    &mut prev_was_label,
+                    &mut prev_word,
+                    &mut expect_grammar_body,
+                );
+            } else {
+                prev_op = None;
+                prev_was_label = false;
+                prev_word = None;
+                mark_curly_entry_non_start(&mut delim_stack);
+                if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_atom();
+                }
+            }
+            continue;
+        }
+        if ch == '%' {
+            i += cl;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
             }
             if at_discard_base {
                 complete_discard_at_base(
@@ -896,6 +906,7 @@ fn seal_portable_type_def(def: &PortableTypeDef) -> Option<PortableTypeDef> {
             qualified_name: rec.qualified_name.clone(),
             param_count: rec.param_count,
             fields: Vec::new(),
+            defaults: BTreeMap::new(),
             is_opaque: true,
             sealed: true,
             contract_field_name: None,
@@ -939,19 +950,26 @@ fn token_tree_contains_actions(root: &Spanned<crate::construct::token::TokenTree
     while let Some(node) = stack.pop() {
         match node {
             TokenTree::Iden(s) if s == "actions" => return true,
-            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+            TokenTree::Block(lines) | TokenTree::Brace(lines) => {
                 for line in lines {
                     for tok in &line.item {
                         stack.push(&tok.item);
                     }
                 }
             }
-            TokenTree::Form(items) | TokenTree::List(items) | TokenTree::Set(items) => {
+            TokenTree::Form(items)
+            | TokenTree::FnForm(items)
+            | TokenTree::List(items)
+            | TokenTree::Set(items) => {
                 for tok in items {
                     stack.push(&tok.item);
                 }
             }
-            TokenTree::Lit(_) | TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Op(_, _) => {}
+            TokenTree::Lit(_)
+            | TokenTree::Iden(_)
+            | TokenTree::Label(_)
+            | TokenTree::Op(_, _)
+            | TokenTree::Placeholder(_) => {}
         }
     }
     false
@@ -969,19 +987,22 @@ fn collect_token_tree_idents(root: &Spanned<crate::construct::token::TokenTree>)
             TokenTree::Iden(s) | TokenTree::Label(s) => {
                 out.insert(s.as_str());
             }
-            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+            TokenTree::Block(lines) | TokenTree::Brace(lines) => {
                 for line in lines {
                     for tok in &line.item {
                         stack.push(&tok.item);
                     }
                 }
             }
-            TokenTree::Form(items) | TokenTree::List(items) | TokenTree::Set(items) => {
+            TokenTree::Form(items)
+            | TokenTree::FnForm(items)
+            | TokenTree::List(items)
+            | TokenTree::Set(items) => {
                 for tok in items {
                     stack.push(&tok.item);
                 }
             }
-            TokenTree::Lit(_) | TokenTree::Op(_, _) => {}
+            TokenTree::Lit(_) | TokenTree::Op(_, _) | TokenTree::Placeholder(_) => {}
         }
     }
     out
@@ -1377,7 +1398,7 @@ pub struct Session {
     /// static trait, contract, and escape-sink checking persists across turns.
     env_schemes: HashMap<String, Scheme>,
     /// Persisted module-export schemes (recursively across nested submodules)
-    /// for user-defined `mod do ... end` values in the session.
+    /// for user-defined `module do ... end` values in the session.
     env_module_schemes: HashMap<String, SessionModuleSchemes>,
     /// Static rule schemas for persisted top-level `grammar` bindings so
     /// subsequent REPL prompts can define `actions Name for Grammar do ... end`.
@@ -1653,6 +1674,7 @@ impl Session {
                 spec: rec.contains_key("spec"),
                 ii: rec.contains_key("ii"),
                 crypto: rec.contains_key("crypto"),
+                queue: rec.contains_key("queue"),
             },
             _ => StdNeeds::default(),
         }
@@ -2364,7 +2386,7 @@ impl Session {
             || ResIden::try_new(name).is_some()
             || matches!(
                 name.as_str(),
-                "else" | "and" | "or" | "with" | "do" | "end" | "as"
+                "else" | "and" | "or" | "mod" | "rem" | "with" | "do" | "end" | "as"
             )
         {
             return false;
@@ -2396,7 +2418,7 @@ impl Session {
             return false;
         }
         let is_sig_only_shape = ty_tokens.iter().any(|t| match &t.item {
-            TokenTree::Op(op, _) => matches!(op.as_str(), "->" | "=>"),
+            TokenTree::Op(op, _) => matches!(op.as_str(), "->" | "=>" | "<&>"),
             TokenTree::Iden(kw) => matches!(kw.as_str(), "can" | "has"),
             _ => false,
         });
@@ -4901,13 +4923,13 @@ fn intern_sym(symbols: &mut HashMap<String, SharedSymbol>, name: &str) -> Shared
 }
 
 /// Maximum AST steps permitted when analyzing direct top-level exports of an
-/// inline `mod do ... end` block for pre-hoist `use` filtering.
+/// inline `module do ... end` block for pre-hoist `use` filtering.
 const MAX_INLINE_MOD_ANALYSIS_STEPS: usize = 4096;
 /// Maximum nested inline submodule depth inspected by `analyze_inline_module_exports`.
 const MAX_INLINE_MOD_ANALYSIS_DEPTH: usize = 8;
 
 /// Summary of strictly type-only exported names (no co-exported runtime
-/// binding under the same exported name) for an inline `mod do ... end` block.
+/// binding under the same exported name) for an inline `module do ... end` block.
 #[derive(Debug, Clone, Default)]
 struct InlineModExportSummary {
     type_only_exports: HashSet<String>,
@@ -4999,7 +5021,7 @@ fn resolve_lexical_mod<'a>(
     outer_mods.get(root)
 }
 
-/// Analyzes direct top-level statements of an inline `mod do ... end` body in
+/// Analyzes direct top-level statements of an inline `module do ... end` body in
 /// forward order (without descending into nested `Base::Block`s) and returns
 /// strictly type-only exported names honoring `@pub` and `@pub use` rules.
 /// Metered against `MAX_INLINE_MOD_ANALYSIS_STEPS` and fails closed to an empty
@@ -5573,7 +5595,8 @@ mod tests {
             "actions A for G do\n    end = _ -> 1\nend",
             "{ do = do 1 end, end = do 2 end }",
             "#{ do 1 end }",
-            "#:ns{ :k do 1 end }",
+            "#(do % + 1 end)",
+            "#(% + 1)",
             "if r.end do 1 else if { do, end }.do == 1 do 2 else 3 end",
             "do\n    r = { do, end }\n    s = Record { ..r, end }\n    (r.do, s.end)\nend",
         ];
@@ -5607,7 +5630,8 @@ mod tests {
             "Record {\n    end",
             "{ do = do 1 end, end = do 2",
             "#{ do 1",
-            "#:ns{ :k do 1",
+            "#(do % + 1",
+            "#(% + 1",
             "if r.end do\n    1\nelse if { do, end }.do == 1 do\n    2\n",
         ];
         for case in unclosed_cases {
@@ -5847,14 +5871,14 @@ mod tests {
         }
 
         // 2. Module aliases (`use std.map as sm`) and user module re-exports
-        //    (`m = mod do @pub use std.map.{ get-in } end`) preserve path-fn
+        //    (`m = module do @pub use std.map.{ get-in } end`) preserve path-fn
         //    metadata and exclude path fns from structural records across prompts.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str("use std.map as sm")
                 .expect("module alias `use std.map as sm` must succeed");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub use std.map.{ get-in, assoc-in, update-in }\n\
                  end",
             )
@@ -5989,7 +6013,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Tag, get-in }\n\
                      type Tag = | Tag Int\n\
                      use std.map.{ get-in }\n\
@@ -6120,10 +6144,10 @@ mod tests {
         // fails closed across Prompt 1 -> Prompt 2 instead of falling back to `infer_data_template_ty`.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
-            let mut src = String::from("m0 = mod do\n    @pub use std.map.{ get-in }\nend\n");
+            let mut src = String::from("m0 = module do\n    @pub use std.map.{ get-in }\nend\n");
             for i in 0..34 {
                 src.push_str(&format!(
-                    "m{} = mod do\n    @pub {{ sub }}\n    sub = m{}\nend\n",
+                    "m{} = module do\n    @pub {{ sub }}\n    sub = m{}\nend\n",
                     i + 1,
                     i
                 ));
@@ -6163,7 +6187,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let err = sess
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { Fake }\n\
                          record Fake = { get-in :: Int }\n\
                      end\n\
@@ -6212,7 +6236,7 @@ mod tests {
             sess.eval_str("mut gi = 1")
                 .expect("Prompt 1 mut gi = 1 must succeed");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Foo }\n\
                      type Foo = | Foo Int\n\
                      use std.map.{ get-in as Foo }\n\
@@ -6246,7 +6270,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { f as Foo }\n\
                      type Foo = | Foo Int\n\
                      use std.map.{ get-in as f }\n\
@@ -6275,7 +6299,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Tag as PublicTag, get-in }\n\
                      type Tag = | Tag Int\n\
                      use std.map.{ get-in }\n\
@@ -6306,7 +6330,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
                 "type T = String\n\
-                 m = mod do\n\
+                 m = module do\n\
                      @pub { Wrap, make }\n\
                      type T = Int\n\
                      type Wrap = | W T\n\
@@ -6331,7 +6355,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Val, make }\n\
                      type Val = | Mk String\n\
                      type Val = | Mk Int\n\
@@ -6359,7 +6383,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
                 "type Pos = Int\n\
-                 m = mod do\n\
+                 m = module do\n\
                      @pub { Box, make, read }\n\
                      type Pos = Int where (x -> x > 0)\n\
                      record Box = { n :: Pos }\n\
@@ -6387,7 +6411,7 @@ mod tests {
             sess.eval_str("type Val = | Mk String")
                 .expect("Prompt 1 top-level Val must succeed");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Val, make }\n\
                      type Val = | Mk Int\n\
                      make = () -> Mk 42\n\
@@ -6420,7 +6444,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             assert!(
                 sess.eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { Fake }\n\
                          record Fake = { x :: Int }\n\
                      end\n\
@@ -6462,7 +6486,7 @@ mod tests {
                  mut msm_neg :: (Int | not Int) = \"init\"\n\
                  msm_neg := std\n\
                  b = Box { v = std.map }\n\
-                 m = mod do\n\
+                 m = module do\n\
                      @pub { x, y }\n\
                      x :: (Int | not Int) = std.map\n\
                      y :: (Int | not Int) = std\n\
@@ -6584,7 +6608,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { make, open }\n\
                      opaque type Vault = | Secret Int\n\
                      make = () -> Secret 42\n\
@@ -6604,7 +6628,7 @@ mod tests {
             );
             assert!(
                 sess.eval_str(
-                    "m2 = mod do\n\
+                    "m2 = module do\n\
                          @pub { open }\n\
                          opaque type Vault = | Secret String\n\
                          open :: Vault -> Int = v -> match v do | Secret s -> str-len s end\n\
@@ -6620,7 +6644,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { make, read }\n\
                      opaque record Token = { n :: Int }\n\
                      make = () -> Token { n = 42 }\n\
@@ -6640,7 +6664,7 @@ mod tests {
             );
             assert!(
                 sess.eval_str(
-                    "m2 = mod do\n\
+                    "m2 = module do\n\
                          @pub { read }\n\
                          opaque record Token = { n :: String }\n\
                          read :: Token -> Int = t -> str-len t.n\n\
@@ -6657,7 +6681,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { make, read }\n\
                      type Pos = Int where (x -> x > 0)\n\
                      record Box = { n :: Pos }\n\
@@ -6678,7 +6702,7 @@ mod tests {
             );
             assert!(
                 sess.eval_str(
-                    "m2 = mod do\n\
+                    "m2 = module do\n\
                          @pub { mk }\n\
                          record Box = { n :: Int }\n\
                          mk = () -> Box { n = -5 }\n\
@@ -6692,7 +6716,7 @@ mod tests {
             let mut sess2 = Session::with_prelude().expect("prelude session");
             sess2
                 .eval_str(
-                    "m1 = mod do\n\
+                    "m1 = module do\n\
                          @pub { make, take }\n\
                          type Pos = Int where (x -> x > 0)\n\
                          type Alias = Pos\n\
@@ -6710,7 +6734,7 @@ mod tests {
             assert!(
                 sess2
                     .eval_str(
-                        "m2 = mod do\n\
+                        "m2 = module do\n\
                              @pub { fake }\n\
                              type Pos = Int\n\
                              type Alias = Pos\n\
@@ -6751,7 +6775,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { make }\n\
                      record Box = { x :: Int }\n\
                      make = () -> Box { x = 42 }\n\
@@ -6771,7 +6795,7 @@ mod tests {
             );
             assert!(
                 sess.eval_str(
-                    "m2 = mod do\n\
+                    "m2 = module do\n\
                          @pub { read }\n\
                          record Box = { x :: String }\n\
                          read :: Box -> Int = b -> str-len b.x\n\
@@ -6828,7 +6852,7 @@ mod tests {
                  run = f -> handle f () with k do\n\
                      | Secret () -> k.resume 42\n\
                  end\n\
-                 m = mod do\n\
+                 m = module do\n\
                      @pub { run }\n\
                      run = f -> handle f () with k do\n\
                          | Secret () -> k.resume 42\n\
@@ -6922,7 +6946,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             for i in 0..25 {
                 let code = format!(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub {{ R, make }}\n\
                          record R = {{ x :: Int }}\n\
                          make = () -> R {{ x = {} }}\n\
@@ -6951,11 +6975,11 @@ mod tests {
             sess.eval_str("v = 1")
                 .expect("R4-B-M1 Trigger A Prompt 1 must succeed");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T }\n\
                      type T = | T Int\n\
                  end\n\
-                 mut m = mod do\n\
+                 mut m = module do\n\
                      @pub { x as T }\n\
                      x = 99\n\
                  end\n\
@@ -6969,11 +6993,11 @@ mod tests {
             );
 
             sess.eval_str(
-                "d = mod do\n\
+                "d = module do\n\
                      @pub { T }\n\
                      type T = | T Int\n\
                  end\n\
-                 (d, _) = (mod do\n\
+                 (d, _) = (module do\n\
                      @pub { x as T }\n\
                      x = 77\n\
                  end, 0)\n\
@@ -6991,12 +7015,12 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "inner = mod do\n\
+                "inner = module do\n\
                      @pub { T }\n\
                      type T = | T Int\n\
                  end\n\
-                 outer = mod do\n\
-                     inner = mod do\n\
+                 outer = module do\n\
+                     inner = module do\n\
                          @pub { x as T }\n\
                          x = 99\n\
                      end\n\
@@ -7024,7 +7048,7 @@ mod tests {
                 "std must be present in prelude_names after loading std.map"
             );
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Foo }\n\
                      type Foo = | Foo Int\n\
                  end\n\
@@ -7033,7 +7057,7 @@ mod tests {
                  use m2.{ Foo as std }\n\
                  use m as m3\n\
                  use m3.{ Foo as Foo3 }\n\
-                 m4 = mod do\n\
+                 m4 = module do\n\
                      @pub { sub }\n\
                      sub = m\n\
                  end\n\
@@ -7072,7 +7096,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { Ask, make }\n\
                      effect Ask\n\
                      record Runner = { run :: () -> Int can Ask }\n\
@@ -7089,7 +7113,7 @@ mod tests {
             let mut sess2 = Session::with_prelude().expect("prelude session");
             sess2
                 .eval_str(
-                    "m1 = mod do\n\
+                    "m1 = module do\n\
                          @pub { Ask, make }\n\
                          effect Ask\n\
                          record Runner = { run :: () -> Int can Ask }\n\
@@ -7119,7 +7143,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { Ask, make }\n\
                      effect Ask\n\
                      record Runner = { run :: () -> Int can Ask }\n\
@@ -7145,7 +7169,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { Ask, make, run-ask }\n\
                      effect Ask\n\
                      record Runner = { run :: () -> Int can Ask }\n\
@@ -7230,13 +7254,13 @@ mod tests {
             );
         }
 
-        // R5-A-C1 Trigger B: `effect E; m = mod do @pub { Cb, run }; ... end; use m.{ Cb }`
+        // R5-A-C1 Trigger B: `effect E; m = module do @pub { Cb, run }; ... end; use m.{ Cb }`
         // -> Prompt 2 fresh `effect E; m.run (Cb { ... })` must fail statically.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
                 "effect E\n\
-                 m = mod do\n\
+                 m = module do\n\
                      @pub { Cb, run }\n\
                      record Cb = { f :: Int -> Int can E }\n\
                      run :: Cb -> Int = cb -> handle (cb.f 42) with k do\n\
@@ -7272,7 +7296,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { T, make }\n\
                      record T = { x :: String }\n\
                      make = () -> T { x = \"hello\" }\n\
@@ -7286,7 +7310,7 @@ mod tests {
             )
             .expect("R5-A-C2 Trigger A Prompt 2 must succeed");
             sess.eval_str(
-                "m2 = mod do\n\
+                "m2 = module do\n\
                      @pub { T }\n\
                      record T = { x :: Int }\n\
                  end\n\
@@ -7309,7 +7333,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { Secret, make }\n\
                      opaque record Secret = { x :: Int }\n\
                      make = () -> Secret { x = 42 }\n\
@@ -7381,7 +7405,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m1 = mod do\n\
+                "m1 = module do\n\
                      @pub { T, make }\n\
                      record T = { x :: String }\n\
                      make = () -> T { x = \"hello\" }\n\
@@ -7396,7 +7420,7 @@ mod tests {
             .expect("R5-A-C2 Contracted Trigger A Prompt 2 must succeed");
             assert!(
                 sess.eval_str(
-                    "m2 = mod do\n\
+                    "m2 = module do\n\
                          @pub { T }\n\
                          record T = { x :: Int }\n\
                      end\n\
@@ -7407,7 +7431,7 @@ mod tests {
                 "R5-A-C2 Contracted Trigger A same-prompt use m2.T must reject b.inner.x + 1"
             );
             sess.eval_str(
-                "m2 = mod do\n\
+                "m2 = module do\n\
                      @pub { T }\n\
                      record T = { x :: Int }\n\
                  end\n\
@@ -7423,7 +7447,7 @@ mod tests {
             let mut sess2 = Session::with_prelude().expect("prelude session");
             sess2
                 .eval_str(
-                    "m1 = mod do\n\
+                    "m1 = module do\n\
                          @pub { T, make }\n\
                          record T = { x :: String }\n\
                          make = () -> T { x = \"hello\" }\n\
@@ -7582,7 +7606,7 @@ mod tests {
             sess_mod
                 .eval_str(
                     "v = do\n\
-                         m = mod do\n\
+                         m = module do\n\
                              @pub { make }\n\
                              opaque record Secret = { x :: Int }\n\
                              make = () -> Secret { x = 1 }\n\
@@ -7611,16 +7635,16 @@ mod tests {
             sess.eval_str("v = 1")
                 .expect("R5-B-M1 Prompt 1 must succeed");
             sess.eval_str(
-                "inner = mod do\n\
+                "inner = module do\n\
                      @pub { T }\n\
                      type T = | T Int\n\
                  end\n\
-                 outer = mod do\n\
-                     inner = mod do\n\
+                 outer = module do\n\
+                     inner = module do\n\
                          @pub { x as T }\n\
                          x = 99\n\
                      end\n\
-                     sub = mod do\n\
+                     sub = module do\n\
                          @pub use inner.{ T }\n\
                      end\n\
                      @pub { sub }\n\
@@ -7636,13 +7660,13 @@ mod tests {
 
             // 3-level nesting (`outer` -> `mid` -> `sub`) also respects lexical parent frames.
             sess.eval_str(
-                "outer3 = mod do\n\
-                     inner = mod do\n\
+                "outer3 = module do\n\
+                     inner = module do\n\
                          @pub { x as T }\n\
                          x = 123\n\
                      end\n\
-                     mid = mod do\n\
-                         sub = mod do\n\
+                     mid = module do\n\
+                         sub = module do\n\
                              @pub use inner.{ T }\n\
                          end\n\
                          @pub { sub }\n\
@@ -7759,7 +7783,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Secret, make }\n\
                      opaque record Secret = { x :: Int }\n\
                      make = () -> Secret { x = 42 }\n\
@@ -8158,7 +8182,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { X, make }\n\
                      record X = { n :: Int } where (x -> x.n > 0)\n\
                      make = n -> X { n = n }\n\
@@ -8180,7 +8204,7 @@ mod tests {
             let mut sess_impl = Session::with_prelude().expect("prelude session");
             sess_impl
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { X, make }\n\
                          record X = { n :: Int } where (x -> x.n > 0)\n\
                          make = n -> X { n = n }\n\
@@ -8200,7 +8224,7 @@ mod tests {
             let mut sess_pos = Session::with_prelude().expect("prelude session");
             sess_pos
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { Secret, make }\n\
                          opaque record Secret = { n :: Int }\n\
                          make = () -> Secret { n = 7 }\n\
@@ -8496,7 +8520,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Tag }\n\
                      record Tag = { k :: Int }\n\
                  end\n\
@@ -8532,7 +8556,7 @@ mod tests {
             let mut sess_pred = Session::with_prelude().expect("prelude session");
             sess_pred
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { Tag }\n\
                          record Tag = { k :: Int }\n\
                      end\n\
@@ -8556,7 +8580,7 @@ mod tests {
             let mut sess_alias = Session::with_prelude().expect("prelude session");
             sess_alias
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { Tag }\n\
                          record Tag = { k :: Int }\n\
                      end\n\
@@ -8581,7 +8605,7 @@ mod tests {
             let mut sess_impl = Session::with_prelude().expect("prelude session");
             sess_impl
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { Tag }\n\
                          record Tag = { k :: Int }\n\
                      end\n\
@@ -8606,7 +8630,7 @@ mod tests {
             sess_local
                 .eval_str(
                     "type Checked = Int where (x -> do\n\
-                         lm = mod do\n\
+                         lm = module do\n\
                              @pub { Tag }\n\
                              record Tag = { k :: Int }\n\
                          end\n\
@@ -8638,7 +8662,7 @@ mod tests {
             let mut sess1 = Session::with_prelude().expect("prelude session");
             sess1
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { X, make }\n\
                          record X = { n :: Int } where (x -> x.n > 0)\n\
                          make = n -> X { n = n }\n\
@@ -8665,7 +8689,7 @@ mod tests {
             let mut sess2 = Session::with_prelude().expect("prelude session");
             sess2
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { X, make }\n\
                          record X = { n :: Int } where (x -> x.n > 0)\n\
                          make = n -> X { n = n }\n\
@@ -8749,7 +8773,7 @@ mod tests {
             sess.eval_str(
                 "type AliasPos = Pos\n\
                  record BoxPos = { p :: Pos }\n\
-                 m = mod do\n\
+                 m = module do\n\
                      @pub { Tag }\n\
                      record Tag = { s :: String }\n\
                  end\n\
@@ -8977,7 +9001,9 @@ mod tests {
             sess.eval_str(
                 "type A = | Tag { k :: Int }\n\
                  type Checked = Int where (x -> do\n\
-                     f :: (Int -> Int) & (String -> Int) = v -> match v do\n\
+                     f :: Int -> Int\n\
+                     f :: String -> Int\n\
+                     f = v -> match v do\n\
                          | Tag { k } -> k\n\
                          | n -> if is-int n do n else 0 end\n\
                      end\n\
@@ -9012,7 +9038,9 @@ mod tests {
                     "type B = | Mk Int\n\
                      type AliasInt = Int\n\
                      type Checked2 = Int where (x -> do\n\
-                         f :: (Int -> Int) & (String -> Int) = v -> match v do\n\
+                         f :: Int -> Int\n\
+                         f :: String -> Int\n\
+                         f = v -> match v do\n\
                              | Mk (n :: AliasInt) -> n\n\
                              | n -> if is-int n do n else 0 end\n\
                          end\n\
@@ -9049,18 +9077,18 @@ mod tests {
 
     #[test]
     fn w12a_r8_module_origin_provenance_regressions() {
-        // R8-A-C1: submodule re-export laundering (`lm = mod do @pub { sub }; sub = m end;
+        // R8-A-C1: submodule re-export laundering (`lm = module do @pub { sub }; sub = m end;
         // use lm.sub.{ Tag }`) inside a `record Wrap` `where` predicate must detect the leaf
         // `ModuleExports::origin` of `m` and retire `Wrap` to a sealed stub on commit.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Tag }\n\
                      record Tag = { k :: Int }\n\
                  end\n\
                  record Wrap = { x :: Int } where (w -> do\n\
-                     lm = mod do\n\
+                     lm = module do\n\
                          @pub { sub }\n\
                          sub = m\n\
                      end\n\
@@ -9091,7 +9119,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
                 "trait Check[a] do check :: a -> Bool end\n\
-                 m = mod do\n\
+                 m = module do\n\
                      @pub { dummy }\n\
                      impl Check for Int do check = x -> x > 0 end\n\
                      dummy = 1\n\
@@ -9129,7 +9157,7 @@ mod tests {
             let mut sess_pred = Session::with_prelude().expect("prelude session");
             sess_pred
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { Check, check, run-check }\n\
                          trait Check[a] do check :: a -> Bool end\n\
                          impl Check for Int do check = x -> x > 0 end\n\
@@ -9157,7 +9185,7 @@ mod tests {
             let mut sess_impl = Session::with_prelude().expect("prelude session");
             sess_impl
                 .eval_str(
-                    "m = mod do\n\
+                    "m = module do\n\
                          @pub { Check, check, run-check }\n\
                          trait Check[a] do check :: a -> Bool end\n\
                          impl Check for Int do check = x -> x > 0 end\n\
@@ -9183,7 +9211,7 @@ mod tests {
                 .eval_str(
                     "trait TopCheck[a] do top-check :: a -> Bool end\n\
                      impl TopCheck for Int do top-check = x -> x > 0 end\n\
-                     m = mod do\n\
+                     m = module do\n\
                          @pub { run-check }\n\
                          run-check = x -> top-check x\n\
                      end\n\
@@ -9210,11 +9238,11 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
                 "type Checked = Int where (x -> do\n\
-                     inner = mod do\n\
+                     inner = module do\n\
                          @pub { Tag }\n\
                          record Tag = { k :: Int }\n\
                      end\n\
-                     outer = mod do\n\
+                     outer = module do\n\
                          @pub { sub }\n\
                          sub = inner\n\
                      end\n\
@@ -9327,7 +9355,7 @@ mod tests {
                  record Holder[a] = { h :: a }\n\
                  rec = Holder { h = Ask }\n\
                  tup = (Ask, 1)\n\
-                 mh = mod do\n\
+                 mh = module do\n\
                      @pub { h }\n\
                      h = Ask\n\
                  end\n\
@@ -9452,6 +9480,7 @@ mod tests {
                 qualified_name: rec_q.clone(),
                 param_count: 0,
                 fields: vec![("x".to_string(), PortableTypeExpr::Int)],
+                defaults: BTreeMap::new(),
                 is_opaque: false,
                 sealed: false,
                 contract_field_name: None,
@@ -9554,6 +9583,7 @@ mod tests {
                         qualified_name: qname,
                         param_count: 0,
                         fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                        defaults: BTreeMap::new(),
                         is_opaque: false,
                         sealed: false,
                         contract_field_name: None,
@@ -9591,7 +9621,9 @@ mod tests {
                 "type A = | Tag Int\n\
                  type A = Int\n\
                  type Checked = Int where (x -> do\n\
-                     f :: (Int -> Int) & (String -> Int) = v -> match v do\n\
+                     f :: Int -> Int\n\
+                     f :: String -> Int\n\
+                     f = v -> match v do\n\
                          | Tag n -> n\n\
                          | n -> if is-int n do n else 0 end\n\
                      end\n\
@@ -9789,7 +9821,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let base_impls = sess.active_impl_decls.len();
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Secret }\n\
                      effect Secret\n\
                  end\n\
@@ -9909,7 +9941,7 @@ mod tests {
                 "R9-B-C2: Guarded must inherit Tag from replayed __impl_hist_ Inner via Outer"
             );
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Tag }\n\
                      record Tag = { s :: String }\n\
                  end\n\
@@ -9996,7 +10028,7 @@ mod tests {
         }
 
         // R9-B-H1 + Panel A Finding 3: delayed generative-effect unification AFTER `type Checked`
-        // (`_ = [Ask] == r.v`) must still retire `Checked` cleanly.
+        // (`_ = [Ask] ++ r.v`) must still retire `Checked` cleanly.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
@@ -10004,7 +10036,7 @@ mod tests {
                  record Pair[a] = { k :: Int, v :: List[a] }\n\
                  r = (x -> x) (Pair { k = 1, v = [] })\n\
                  type Checked = Int where (n -> r.k + n > 0)\n\
-                 _ = [Ask] == r.v",
+                 _ = [Ask] ++ r.v",
             )
             .expect("R9-B-H1 delayed generative effect Prompt 1 must succeed");
             assert!(
@@ -10045,14 +10077,14 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             let mut src = String::from(
-                "m0 = mod do\n\
+                "m0 = module do\n\
                      @pub { leaf }\n\
                      leaf = x -> x + 1\n\
                  end\n",
             );
             for i in 0..34 {
                 src.push_str(&format!(
-                    "m{} = mod do\n\
+                    "m{} = module do\n\
                          @pub {{ sub }}\n\
                          sub = m{}\n\
                      end\n",
@@ -10153,6 +10185,7 @@ mod tests {
                     qualified_name: orphan_q.clone(),
                     param_count: 0,
                     fields: vec![("k".to_string(), PortableTypeExpr::Int)],
+                    defaults: BTreeMap::new(),
                     is_opaque: false,
                     sealed: false,
                     contract_field_name: None,
@@ -10202,6 +10235,7 @@ mod tests {
                         qualified_name: qname.clone(),
                         param_count: 0,
                         fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                        defaults: BTreeMap::new(),
                         is_opaque: false,
                         sealed: false,
                         contract_field_name: None,
@@ -10273,6 +10307,7 @@ mod tests {
                         qualified_name: qname.clone(),
                         param_count: 0,
                         fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                        defaults: BTreeMap::new(),
                         is_opaque: false,
                         sealed: false,
                         contract_field_name: None,
@@ -10350,6 +10385,7 @@ mod tests {
                         qualified_name: qname,
                         param_count: 0,
                         fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                        defaults: BTreeMap::new(),
                         is_opaque: false,
                         sealed: false,
                         contract_field_name: None,
@@ -10418,14 +10454,16 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { A, B }\n\
                      opaque type A = | Tag Int\n\
                      opaque type B = | STag { n :: Int }\n\
                  end\n\
                  use m.{ A, B }\n\
                  type Checked = Int where (x -> do\n\
-                     f :: (Int -> Int) & (String -> Int) = v -> match v do\n\
+                     f :: Int -> Int\n\
+                     f :: String -> Int\n\
+                     f = v -> match v do\n\
                          | Tag n -> n\n\
                          | STag { n } -> n\n\
                          | n -> if is-int n do n else 0 end\n\
@@ -10491,7 +10529,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let base_impls = sess.active_impl_decls.len();
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, f }\n\
                      trait T[a] do f :: a -> Int end\n\
                  end\n\
@@ -10544,7 +10582,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { g }\n\
                      g = x -> do\n\
                          _ = to-string x\n\
@@ -10576,7 +10614,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, f, g }\n\
                      trait T[a] do f :: a -> Int end\n\
                      impl T for Int do f = x -> x end\n\
@@ -10716,7 +10754,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { f }\n\
                      f = x -> x > 0\n\
                  end\n\
@@ -10775,7 +10813,7 @@ mod tests {
             );
         }
 
-        // R10-B-H2 Trigger 3A (contract): `mut m = mod do @pub { id }; id = x -> x end`
+        // R10-B-H2 Trigger 3A (contract): `mut m = module do @pub { id }; id = x -> x end`
         // is monomorphic (CRIT-3: `mut` bindings never register polymorphic
         // `scopes.modules` exports), so calling `m.id` at both `String` and
         // `Int` is rejected statically and `Pos` is never persisted.
@@ -10783,7 +10821,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             assert!(
                 sess.eval_str(
-                    "mut m = mod do\n\
+                    "mut m = module do\n\
                          @pub { id }\n\
                          id = x -> x\n\
                      end\n\
@@ -10791,7 +10829,7 @@ mod tests {
                          _ = m.id \"hi\"\n\
                          m.id x > 0\n\
                      end)\n\
-                     m := mod do\n\
+                     m := module do\n\
                          @pub { id }\n\
                          id = x -> x + 1\n\
                      end",
@@ -10819,7 +10857,7 @@ mod tests {
             assert!(
                 sess.eval_str(
                     "trait Check[a] do chk :: a -> Bool end\n\
-                     mut m = mod do\n\
+                     mut m = module do\n\
                          @pub { id }\n\
                          id = x -> x\n\
                      end\n\
@@ -10829,7 +10867,7 @@ mod tests {
                              m.id x > 0\n\
                          end\n\
                      end\n\
-                     m := mod do\n\
+                     m := module do\n\
                          @pub { id }\n\
                          id = x -> x + 1\n\
                      end",
@@ -10855,7 +10893,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             assert!(
                 sess.eval_str(
-                    "mut m = mod do\n\
+                    "mut m = module do\n\
                          @pub { id }\n\
                          id = x -> x\n\
                      end\n\
@@ -11112,6 +11150,7 @@ mod tests {
                     qualified_name: "Orphan@root.t999".to_string(),
                     param_count: 0,
                     fields: Vec::new(),
+                    defaults: BTreeMap::new(),
                     is_opaque: false,
                     sealed: false,
                     contract_field_name: None,
@@ -11150,7 +11189,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Secret, make }\n\
                      opaque record Secret = { v :: Int }\n\
                      make = n -> Secret { v = n }\n\
@@ -11269,7 +11308,7 @@ mod tests {
             "_ = do\n    type Local = Int\n    ()\nend\ntype C = Int where (x -> (x :: Local) > 0)",
             "_ = do\n    record Local = { n :: Int }\n    ()\nend\ntype C = Int where (x -> (Local { n = x }).n > 0)",
             "_ = do\n    type Local = | LTag Int\n    ()\nend\ntype C = Int where (x -> match LTag x do | LTag n -> n > 0 end)",
-            "m = mod do\n    @pub { Boxed }\n    record Boxed = { n :: Int }\nend\n_ = do\n    use m.{ Boxed }\n    ()\nend\ntype C = Int where (x -> (Boxed { n = x }).n > 0)",
+            "m = module do\n    @pub { Boxed }\n    record Boxed = { n :: Int }\nend\n_ = do\n    use m.{ Boxed }\n    ()\nend\ntype C = Int where (x -> (Boxed { n = x }).n > 0)",
         ] {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(prompt1)
@@ -11323,7 +11362,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let base_impls = sess.active_impl_decls.len();
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, f }\n\
                      trait T[a] do f :: a -> Int end\n\
                  end\n\
@@ -11403,7 +11442,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let base_impls = sess.active_impl_decls.len();
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, f }\n\
                      trait T[a] do f :: a -> Int end\n\
                  end\n\
@@ -11486,7 +11525,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, f }\n\
                      trait T[a] do f :: a -> Int end\n\
                  end\n\
@@ -11511,7 +11550,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, f }\n\
                      trait T[a] do f :: a -> Int end\n\
                  end\n\
@@ -11568,7 +11607,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { g }\n\
                      g = x -> to-string x\n\
                  end\n\
@@ -11822,6 +11861,7 @@ mod tests {
                     qualified_name: "KeepSibling@root.t77".to_string(),
                     param_count: 0,
                     fields: Vec::new(),
+                    defaults: BTreeMap::new(),
                     is_opaque: false,
                     sealed: false,
                     contract_field_name: None,
@@ -11834,6 +11874,7 @@ mod tests {
                     qualified_name: "DropOrphan@root.t88".to_string(),
                     param_count: 0,
                     fields: Vec::new(),
+                    defaults: BTreeMap::new(),
                     is_opaque: false,
                     sealed: false,
                     contract_field_name: None,
@@ -11923,7 +11964,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, foo }\n\
                      type T = Int\n\
                      foo = x -> (to-string x, 1 :: T)\n\
@@ -12026,7 +12067,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { Tag, dummy }\n\
                      use std.pred.{ Accepts }\n\
                      record Tag = { n :: Int }\n\
@@ -12123,7 +12164,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T }\n\
                      record T = { n :: Int }\n\
                  end\n\
@@ -12585,11 +12626,11 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T }\n\
                      record T = { n :: Int }\n\
                  end\n\
-                 other = mod do\n\
+                 other = module do\n\
                      @pub { x }\n\
                      x = 1\n\
                  end\n\
@@ -12614,7 +12655,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, x }\n\
                      record T = { n :: Int }\n\
                      x = 1\n\
@@ -12640,7 +12681,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                      @pub { T, x }\n\
                      record T = { n :: Int }\n\
                      x = 1\n\
@@ -13038,7 +13079,7 @@ mod tests {
                    end\n\
                    show-it x\n\
                  end)\n\
-                 m = mod do\n\
+                 m = module do\n\
                    @pub { k }\n\
                    impl Pair for [Int, String] do pair-op = _ _ -> \"ok\" end\n\
                    k = 1\n\
@@ -13090,7 +13131,7 @@ mod tests {
             sess.eval_str(
                 "effect MyEff = (Condition)\n\
                  wrap = x -> do\n\
-                   m = mod do\n\
+                   m = module do\n\
                      @pub { MyEff }\n\
                      type MyEff = Int\n\
                    end\n\
@@ -13122,7 +13163,7 @@ mod tests {
                    ()\n\
                  end\n\
                  wrap = x -> do\n\
-                   m = mod do\n\
+                   m = module do\n\
                      @pub { Local }\n\
                      effect Local = (Condition)\n\
                    end\n\
@@ -13152,7 +13193,7 @@ mod tests {
             sess.eval_str(
                 "type Local = Int\n\
                  wrap = x -> do\n\
-                   m = mod do\n\
+                   m = module do\n\
                      @pub { Local }\n\
                      effect Local = (Condition)\n\
                    end\n\
@@ -13188,12 +13229,12 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             assert_eq!(
                 sess.eval_str(
-                    "m1 = mod do\n\
+                    "m1 = module do\n\
                        @pub { T, tag }\n\
                        trait T[a] do tag :: a -> Int end\n\
                      end\n\
                      use m1.{ T }\n\
-                     m2 = mod do\n\
+                     m2 = module do\n\
                        @pub use m1.{ T }\n\
                      end\n\
                      use m2.{ T as T2 }\n\
@@ -13386,14 +13427,14 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "base = mod do\n\
+                "base = module do\n\
                    @pub { Secret, v }\n\
                    record Secret = { a :: Int } where (r -> r.a > 0)\n\
                    v = 1\n\
                  end\n\
                  use base.{ Secret as Ghost }\n\
                  wrap = x -> (do\n\
-                   m = mod do\n\
+                   m = module do\n\
                      @pub { Ghost }\n\
                      @pub use base.{ v }\n\
                      effect Ghost = (Condition)\n\
@@ -13421,13 +13462,13 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let res = sess
                 .eval_str(
-                    "base = mod do\n\
+                    "base = module do\n\
                        @pub { Secret, v }\n\
                        record Secret = { a :: Int } where (r -> r.a > 0)\n\
                        v = 1\n\
                      end\n\
                      use base.{ Secret as Ghost }\n\
-                     m = mod do\n\
+                     m = module do\n\
                        @pub { Ghost }\n\
                        @pub use base.{ v }\n\
                        effect Ghost = (Condition)\n\
@@ -13447,9 +13488,9 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let res = sess
                 .eval_str(
-                    "outer = mod do\n\
+                    "outer = module do\n\
                        @pub { Pos }\n\
-                       sub = mod do\n\
+                       sub = module do\n\
                          @pub { Pos }\n\
                          type Pos = Int where (v -> v > 0)\n\
                        end\n\
@@ -13463,7 +13504,7 @@ mod tests {
 
             sess.eval_str(
                 "wrap = x -> (do\n\
-                   sub = mod do\n\
+                   sub = module do\n\
                      @pub { Pos }\n\
                      type Pos = Int where (v -> v > 0)\n\
                    end\n\
@@ -13491,11 +13532,11 @@ mod tests {
             let res = sess
                 .eval_str(
                     "trait Foo[a] do my-op :: a -> String end\n\
-                     m1 = mod do\n\
+                     m1 = module do\n\
                        @pub { Foo, foreign-op }\n\
                        trait Foo[a] do foreign-op :: a -> String end\n\
                      end\n\
-                     m2 = mod do\n\
+                     m2 = module do\n\
                        @pub { Foo }\n\
                        use m1.{ foreign-op }\n\
                        type Foo = Int\n\
@@ -13514,11 +13555,11 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let res = sess
                 .eval_str(
-                    "m1 = mod do\n\
+                    "m1 = module do\n\
                        @pub { Foo, foreign-op }\n\
                        trait Foo[a] do foreign-op :: a -> String end\n\
                      end\n\
-                     m2 = mod do\n\
+                     m2 = module do\n\
                        @pub { Foo }\n\
                        use m1.{ foreign-op }\n\
                        effect Foo = (Condition)\n\
@@ -13539,11 +13580,11 @@ mod tests {
             let res = sess
                 .eval_str(
                     "trait Foo[a] do my-op :: a -> String end\n\
-                     m1 = mod do\n\
+                     m1 = module do\n\
                        @pub { Foo, foreign-op }\n\
                        trait Foo[a] do foreign-op :: a -> String end\n\
                      end\n\
-                     m2 = mod do\n\
+                     m2 = module do\n\
                        @pub { Foo }\n\
                        use m1.{ Foo as PrivateFoo }\n\
                        type Foo = Int\n\
@@ -13563,12 +13604,12 @@ mod tests {
             let res = sess
                 .eval_str(
                     "trait Foo[a] do my-op :: a -> String end\n\
-                     m1 = mod do\n\
+                     m1 = module do\n\
                        @pub { Foo, foreign-op, run-foreign }\n\
                        trait Foo[a] do foreign-op :: a -> String end\n\
                        run-foreign = x -> foreign-op x\n\
                      end\n\
-                     m2 = mod do\n\
+                     m2 = module do\n\
                        @pub { Foo }\n\
                        use m1.{ run-foreign }\n\
                        type Foo = Int\n\
@@ -13586,11 +13627,11 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let res = sess
                 .eval_str(
-                    "m1 = mod do\n\
+                    "m1 = module do\n\
                        @pub { Foo, foreign-op }\n\
                        trait Foo[a] do foreign-op :: a -> String end\n\
                      end\n\
-                     m2 = mod do\n\
+                     m2 = module do\n\
                        @pub { Foo, foreign-op }\n\
                        use m1.{ Foo, foreign-op }\n\
                      end\n\
@@ -13827,7 +13868,7 @@ mod tests {
             sess.eval_str("std = 1")
                 .expect("Prompt 0 shadowing std must succeed");
             sess.eval_str(
-                "opts = mod do\n\
+                "opts = module do\n\
                    @pub { max-depth, max-steps, max-bytes }\n\
                    max-depth = 10\n\
                    max-steps = 100\n\
@@ -13984,7 +14025,7 @@ mod tests {
                 err
             );
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                    @pub { mk }\n\
                    record Json = { b :: String }\n\
                    mk = () -> Json { b = \"x\" }\n\
@@ -14032,7 +14073,7 @@ mod tests {
                 .eval_str(
                     "record Json = { a :: Int }\n\
                      j = Json { a = 1 }\n\
-                     m = mod do\n\
+                     m = module do\n\
                        @pub { mk }\n\
                        record Json = { b :: String }\n\
                        mk = () -> Json { b = \"x\" }\n\
@@ -14161,7 +14202,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let res = sess
                 .eval_str(
-                    "my_pred = mod do\n\
+                    "my_pred = module do\n\
                        @pub { Accepts }\n\
                        use std.pred.{ Accepts }\n\
                      end\n\
@@ -14184,7 +14225,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let res = sess
                 .eval_str(
-                    "my_pred = mod do\n\
+                    "my_pred = module do\n\
                        @pub use std.pred.{ Accepts }\n\
                      end\n\
                      use my_pred.{ Accepts }\n\
@@ -14205,14 +14246,14 @@ mod tests {
             let res = sess
                 .eval_str(
                     "use std.pred.{ Accepts }\n\
-                     my_pred = mod do\n\
+                     my_pred = module do\n\
                        @pub { Accepts }\n\
                        use std.pred.{ Accepts }\n\
                      end\n\
-                     outer_wrap = mod do\n\
+                     outer_wrap = module do\n\
                        @pub { inner_pred }\n\
                        use std.pred.{ Accepts }\n\
-                       inner_pred = mod do\n\
+                       inner_pred = module do\n\
                          @pub { Accepts }\n\
                          use std.pred.{ Accepts }\n\
                        end\n\
@@ -14234,7 +14275,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let res = sess
                 .eval_str(
-                    "my_pred = mod do\n\
+                    "my_pred = module do\n\
                        @pub { MyAccepts }\n\
                        use std.pred.{ Accepts as MyAccepts }\n\
                      end\n\
@@ -14254,7 +14295,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let res = sess
                 .eval_str(
-                    "my_pred = mod do\n\
+                    "my_pred = module do\n\
                        @pub { Accepts as ExportedAccepts }\n\
                        use std.pred.{ Accepts }\n\
                      end\n\
@@ -14278,15 +14319,15 @@ mod tests {
                 .eval_str(
                     "use std.{ pred }\n\
                      p = std.pred\n\
-                     reexp1 = mod do\n\
+                     reexp1 = module do\n\
                        @pub { Accepts }\n\
                        use pred.{ Accepts }\n\
                      end\n\
-                     reexp2 = mod do\n\
+                     reexp2 = module do\n\
                        @pub { Accepts }\n\
                        use p.{ Accepts }\n\
                      end\n\
-                     reexp3 = mod do\n\
+                     reexp3 = module do\n\
                        @pub { Accepts }\n\
                        use reexp1.{ Accepts }\n\
                      end\n\
@@ -14310,22 +14351,22 @@ mod tests {
             let res = sess
                 .eval_str(
                     "trait Accepts[a] do my-op :: a -> String end\n\
-                     m_method = mod do\n\
+                     m_method = module do\n\
                        @pub { Accepts }\n\
                        use std.pred.{ accepts }\n\
                        type Accepts = Int\n\
                      end\n\
-                     m_rename = mod do\n\
+                     m_rename = module do\n\
                        @pub { Accepts }\n\
                        use std.pred.{ Accepts as PrivAcc }\n\
                        type Accepts = Int\n\
                      end\n\
-                     m_bound = mod do\n\
+                     m_bound = module do\n\
                        @pub { Accepts }\n\
                        use std.pred.{ matches }\n\
                        type Accepts = Int\n\
                      end\n\
-                     m_eff = mod do\n\
+                     m_eff = module do\n\
                        @pub { Accepts }\n\
                        use std.pred.{ accepts }\n\
                        effect Accepts = (Condition)\n\
@@ -14349,7 +14390,7 @@ mod tests {
             let mut sess = Session::with_prelude().expect("prelude session");
             let err = sess
                 .eval_str(
-                    "cap_mod = mod do\n\
+                    "cap_mod = module do\n\
                        @pub { Cap, use-cap }\n\
                        opaque type Cap = | MkCap\n\
                        use-cap :: Cap -> String\n\
@@ -14520,14 +14561,14 @@ mod tests {
 
     #[test]
     fn session_user_aliased_builtin_submodules_retag_origin_and_never_poison() {
-        // 1a. `p = std.pred` with shapeless `reexp = mod do @pub { Accepts }; use p.{ Accepts } end`
+        // 1a. `p = std.pred` with shapeless `reexp = module do @pub { Accepts }; use p.{ Accepts } end`
         //     inside a constrained fn `wrap` must overflow capture and leave Prompt 2 clean.
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
                 "p = std.pred\n\
                  wrap = x -> (do\n\
-                   reexp = mod do\n\
+                   reexp = module do\n\
                      @pub { Accepts }\n\
                      use p.{ Accepts }\n\
                    end\n\
@@ -14559,7 +14600,7 @@ mod tests {
             let prompt1 = format!(
                 "{}\n\
                  wrap = x -> (do\n\
-                   reexp = mod do\n\
+                   reexp = module do\n\
                      @pub {{ Accepts }}\n\
                      use pred.{{ Accepts }}\n\
                    end\n\
@@ -14605,10 +14646,10 @@ mod tests {
             );
         }
 
-        // 2. User module re-exporting `std.pred` (`m = mod do @pub { pred }; use std.{ pred } end`)
+        // 2. User module re-exporting `std.pred` (`m = module do @pub { pred }; use std.{ pred } end`)
         //    used via `use m.pred.{ Accepts }` and `use m.{ pred }; use pred.{ Accepts }` in `wrap`.
         for body in [
-            "reexp = mod do\n  @pub { Accepts }\n  use m.pred.{ Accepts }\nend\n(to-string x, 1)",
+            "reexp = module do\n  @pub { Accepts }\n  use m.pred.{ Accepts }\nend\n(to-string x, 1)",
             "use m.pred.{ Accepts }\n(to-string x, 1)",
             "use m.{ pred }\nuse pred.{ Accepts }\n(to-string x, 1)",
         ] {
@@ -14616,7 +14657,7 @@ mod tests {
             sess.eval_str("std.pred.in-range 1 2")
                 .expect("preload std.pred must succeed");
             let prompt1 = format!(
-                "m = mod do\n\
+                "m = module do\n\
                    @pub {{ pred }}\n\
                    use std.{{ pred }}\n\
                  end\n\
@@ -14735,7 +14776,7 @@ mod tests {
 
     #[test]
     fn pinned_builtin_canonical_defs_block_session_shadow_forgeries() {
-        let cap_setup = "cap_mod = mod do\n\
+        let cap_setup = "cap_mod = module do\n\
                            @pub { Cap, use-cap }\n\
                            opaque type Cap = | MkCap\n\
                            use-cap :: Cap -> String\n\
@@ -14920,6 +14961,7 @@ mod tests {
                         qualified_name: qname,
                         param_count: 0,
                         fields: vec![("v".to_string(), PortableTypeExpr::Int)],
+                        defaults: BTreeMap::new(),
                         is_opaque: false,
                         sealed: false,
                         contract_field_name: None,
@@ -14969,7 +15011,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                    @pub { x }\n\
                    x = 1\n\
                    @pub use std.map.{ get-in }\n\
@@ -15004,7 +15046,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                    @pub { x }\n\
                    x = 1\n\
                    @pub use std.map.{ get-in }\n\
@@ -15030,7 +15072,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                    @pub { x }\n\
                    x = 1\n\
                    @pub use std.map.{ get-in }\n\
@@ -15064,7 +15106,7 @@ mod tests {
                 "_ = handle std.par.map (n -> n) [1] with k do\n\
                    | Par-Map (f, xs) -> k.resume (map f xs)\n\
                  end\n\
-                 m = mod do\n\
+                 m = module do\n\
                    @pub { x, pm }\n\
                    x = 1\n\
                    pm = Par-Map\n\
@@ -15106,7 +15148,7 @@ mod tests {
         {
             let mut sess = Session::with_prelude().expect("prelude session");
             sess.eval_str(
-                "m = mod do\n\
+                "m = module do\n\
                    @pub { x, f }\n\
                    x = 1\n\
                    f = n -> n + 1\n\
@@ -15153,7 +15195,7 @@ mod tests {
                 "grammar std-g do\n\
                    token num { \\d+ }\n\
                  end\n\
-                 std-mod = mod do\n\
+                 std-mod = module do\n\
                    @pub { Sub-G }\n\
                    grammar Sub-G do\n\
                      token word { \\w+ }\n\

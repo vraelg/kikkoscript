@@ -51,9 +51,9 @@ effect Term-Size
 effect Term-Write
 effect Term-Read-Event
 
-std = mod do
+std = module do
     @pub { term }
-    term = mod do
+    term = module do
         @pub {
             size, write, read-event,
             with-raw-term, with-alt-screen, with-hidden-cursor, with-tui, with-suspended-tui,
@@ -230,7 +230,7 @@ std = mod do
         else if str-display-width text <= max-w do
             text
         else if not (str-contains "\x1B" text) do
-            go-plain = rem used acc -> match rem do
+            go-plain = remaining used acc -> match remaining do
                 | [] -> str-concat (list-reverse acc)
                 | [g, ..tail] -> do
                     gw = str-display-width g
@@ -263,7 +263,7 @@ std = mod do
                     | _ -> false
                 end
             end
-            flush-pending = rem acc osc8-open -> match rem do
+            flush-pending = remaining acc osc8-open -> match remaining do
                 | [] -> (acc, osc8-open)
                 | [seq, ..tail] ->
                     flush-pending tail [seq, ..acc] (next-osc8 seq osc8-open)
@@ -359,8 +359,8 @@ std = mod do
                     "┌" ~ (str-repeat inner "─") ~ "┐"
                 else
                     label = " " ~ clipped ~ " "
-                    rem = max 0 (inner - str-display-width label)
-                    "┌" ~ label ~ (str-repeat rem "─") ~ "┐"
+                    pad-w = max 0 (inner - str-display-width label)
+                    "┌" ~ label ~ (str-repeat pad-w "─") ~ "┐"
                 end
             end
             body = map (line -> "│" ~ (pad-width-right inner (sanitize-line line)) ~ "│") lines
@@ -371,7 +371,7 @@ std = mod do
         ;;; Renders a selectable list widget highlighting 0-based `selected` row.
         render-list :: Bool -> Int -> Int -> List[String] -> List[String]
         render-list = no-color selected width items -> do
-            go = idx rem acc -> match rem do
+            go = idx remaining acc -> match remaining do
                 | [] -> list-reverse acc
                 | [item, ..tail] -> do
                     is-sel = idx == selected
@@ -429,7 +429,7 @@ std = mod do
             split-word = word -> if str-display-width word <= w do
                 [word]
             else
-                go-g = rem cur cur-w acc -> match rem do
+                go-g = remaining cur cur-w acc -> match remaining do
                     | [] -> if is-empty cur do acc else [..acc, str-concat cur] end
                     | [g, ..tail] -> do
                         gw = str-display-width g
@@ -451,7 +451,7 @@ std = mod do
                     [""]
                 else
                     chunks = flat-map split-word words
-                    pack = rem cur cur-w acc -> match rem do
+                    pack = remaining cur cur-w acc -> match remaining do
                         | [] -> [..acc, cur]
                         | [chunk, ..tail] -> do
                             cw = str-display-width chunk

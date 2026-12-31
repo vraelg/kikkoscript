@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
@@ -11,12 +12,12 @@ use kikkoscript::{
         try_discover_test_functions, DocTestOutcome, DocTestResult,
     },
     json::escape_string as json_escape,
-    kernel, typecheck_with_prelude, Closure, Data,
-    Edition, Fiber, Host, Module, RaisedEffect, ResumeSignal, Session, Source, Step,
+    kernel, typecheck_with_prelude, Closure, Data, Edition, Fiber, Host, InferredType, Module,
+    RaisedEffect, ResumeSignal, Scheme, Session, Source, Step, Ty, VarKind,
 };
 
 use crate::{
-    cache::PersistentCache,
+    cache::{PersistentCache, TestPurityCacheEntry, TestVerdictCacheEntry},
     cli::TestOpts,
     deps::{KeyBasePolicy, ResolveOptions},
     doc::{
@@ -121,12 +122,15 @@ fn handle_test_effect(
     kernel::handle_io(eff, out).map(|res| res.map_err(|e| e.to_string()))
 }
 
+const STANDALONE_VERDICT_KEY: &str = "<file>";
+
 /// Outcome of a single discovered test or doctest case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestCaseResult {
     pub name: String,
     pub passed: bool,
     pub ignored: bool,
+    pub cached: bool,
     pub detail: Option<String>,
 }
 
@@ -167,18 +171,21 @@ fn doctest_to_case(dt: DocTestResult) -> TestCaseResult {
             name: dt.name,
             passed: true,
             ignored: false,
+            cached: false,
             detail: None,
         },
         DocTestOutcome::Ignored => TestCaseResult {
             name: dt.name,
             passed: true,
             ignored: true,
+            cached: false,
             detail: None,
         },
         DocTestOutcome::Failed(detail) => TestCaseResult {
             name: dt.name,
             passed: false,
             ignored: false,
+            cached: false,
             detail: Some(detail),
         },
     }
@@ -222,6 +229,7 @@ fn run_test_source_filtered(
                 name: label.to_string(),
                 passed: false,
                 ignored: false,
+                cached: false,
                 detail: Some(syntax.to_string()),
             }];
         }
@@ -246,6 +254,7 @@ fn run_test_source_filtered(
                 name: label.to_string(),
                 passed: false,
                 ignored: false,
+                cached: false,
                 detail: Some(syntax.to_string()),
             }];
         }
@@ -260,6 +269,7 @@ fn run_test_source_filtered(
                     name: label.to_string(),
                     passed: false,
                     ignored: false,
+                    cached: false,
                     detail: Some(err.to_string()),
                 }]
             }
@@ -279,6 +289,7 @@ fn run_test_source_filtered(
                 name: label.to_string(),
                 passed: false,
                 ignored: false,
+                cached: false,
                 detail: Some(err.to_string()),
             }];
         }
@@ -312,6 +323,7 @@ fn run_test_source_filtered(
                     name: label.to_string(),
                     passed: true,
                     ignored: false,
+                    cached: false,
                     detail: None,
                 });
             } else {
@@ -342,18 +354,26 @@ fn run_test_source_filtered(
     results
 }
 
-fn run_test_fiber(fiber: Fiber, limits: TestLimits) -> Result<Data, String> {
+/// Runs a test fiber under `limits`, returning `(value, saw_host_effect)` where
+/// `saw_host_effect` is `true` if any non-`Warning` host effect (`Write`,
+/// `Write-Err`, `Flush`, `Show`, `Choice`, etc.) was handled during execution.
+fn run_test_fiber(fiber: Fiber, limits: TestLimits) -> Result<(Data, bool), String> {
     let mut fiber = fiber
         .with_step_budget(limits.step_budget)
         .with_max_frames(limits.max_frames)
         .with_memory_budget(limits.memory_budget);
     let mut out = BoundedTestSink::new(MAX_TEST_CAPTURE_BYTES);
     let mut input: Option<ResumeSignal> = None;
+    let mut saw_host_effect = false;
     loop {
         match fiber.resume_signal(input) {
-            Ok(Step::Done(val)) => return Ok(val),
+            Ok(Step::Done(val)) => return Ok((val, saw_host_effect)),
             Ok(Step::Effect(mut eff)) => {
+                let is_warning = eff.is_warning();
                 if let Some(res) = handle_test_effect(&mut eff, &mut out) {
+                    if !is_warning {
+                        saw_host_effect = true;
+                    }
                     input = Some(ResumeSignal::Value(res?));
                     continue;
                 }
@@ -371,12 +391,14 @@ fn outcome_to_case(name: String, outcome: Result<(), String>) -> TestCaseResult 
             name,
             passed: true,
             ignored: false,
+            cached: false,
             detail: None,
         },
         Err(detail) => TestCaseResult {
             name,
             passed: false,
             ignored: false,
+            cached: false,
             detail: Some(detail),
         },
     }
@@ -392,29 +414,106 @@ fn run_test_closure(
     outcome_to_case(case_name, outcome)
 }
 
+/// Returns `true` iff `ty` is a zero-arg (`()` or unconstrained polymorphic)
+/// test function whose concrete effect row contains at most deterministic
+/// `Condition` and `Warning` tags.
+fn is_pure_test_fn_ty(ty: &Ty, scheme: &Scheme) -> bool {
+    if !scheme.trait_bounds.is_empty() {
+        return false;
+    }
+    let Ty::Function { arg, ret: _, effect } = ty else {
+        return false;
+    };
+    let arg_ok = match arg.as_ref() {
+        Ty::Unit => true,
+        Ty::Var(v) => {
+            let is_any = scheme
+                .ty_vars
+                .iter()
+                .any(|(id, kind)| id == v && *kind == VarKind::Any);
+            let has_rc = scheme.record_constraints.iter().any(|(id, _)| id == v);
+            is_any && !has_rc
+        }
+        _ => false,
+    };
+    if !arg_ok {
+        return false;
+    }
+    let (tags, _tail) = effect.flatten();
+    tags.iter().all(|t| t.is_condition() || t.is_warning())
+}
+
+/// Extracts static purity metadata from the single-pass compile result of a
+/// test module (`has_module_init_mut`, top-level `inferred.effects`, and each
+/// discovered `test-*` function's signature).
+fn extract_test_purity(
+    inferred: &InferredType,
+    has_module_init_mut: bool,
+    test_names: &[String],
+) -> TestPurityCacheEntry {
+    let init_pure = !has_module_init_mut
+        && inferred
+            .effects
+            .iter()
+            .all(|t| t.is_condition() || t.is_warning());
+    let mut pure_fns = BTreeSet::new();
+    if init_pure {
+        if test_names.is_empty() {
+            pure_fns.insert(STANDALONE_VERDICT_KEY.to_string());
+        } else if test_names.len() == 1 {
+            if is_pure_test_fn_ty(&inferred.scheme.ty, &inferred.scheme) {
+                pure_fns.insert(test_names[0].clone());
+            }
+        } else if let Ty::Tuple(elems) = &inferred.scheme.ty {
+            if elems.len() == test_names.len() {
+                for (name, elem_ty) in test_names.iter().zip(elems) {
+                    if is_pure_test_fn_ty(elem_ty, &inferred.scheme) {
+                        pure_fns.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    TestPurityCacheEntry {
+        init_pure,
+        pure_fns,
+    }
+}
+
 fn compile_test_module_with_cache(
     target_mod: &Module,
     edition: Edition,
     harness_fp: &str,
+    test_names: &[String],
     cache: Option<&PersistentCache>,
-) -> Result<Closure, String> {
-    let key = cache.map(|_| {
-        PersistentCache::compute_module_tree_key(target_mod, edition, true, harness_fp.as_bytes())
+) -> Result<(Closure, Option<TestPurityCacheEntry>), String> {
+    let keys = cache.map(|_| {
+        (
+            PersistentCache::compute_module_tree_key(target_mod, edition, true, harness_fp.as_bytes()),
+            PersistentCache::compute_test_purity_key(target_mod, edition, harness_fp),
+        )
     });
-    if let (Some(c), Some(k)) = (cache, key) {
-        if let Some(bc) = c.load_bytecode(k, false) {
-            return Ok(Closure::wrap(Arc::clone(bc.lambda())));
+    if let (Some(c), Some((kkb_key, purity_key))) = (cache, keys) {
+        if let Some(bc) = c.load_bytecode(kkb_key, false) {
+            let purity = c.load_test_purity(purity_key);
+            return Ok((Closure::wrap(Arc::clone(bc.lambda())), purity));
         }
     }
-    let bc = Host::new()
+    let (bc, inferred_opt, has_module_init_mut) = Host::new()
         .with_typecheck(true)
         .with_edition(edition)
-        .compile_module_bytecode(target_mod)
+        .compile_module_bytecode_with_purity(target_mod)
         .map_err(|e| e.to_string())?;
-    if let (Some(c), Some(k)) = (cache, key) {
-        let _ = c.store_bytecode(k, &bc);
+    let purity = inferred_opt
+        .as_ref()
+        .map(|inf| extract_test_purity(inf, has_module_init_mut, test_names));
+    if let (Some(c), Some((kkb_key, purity_key))) = (cache, keys) {
+        let _ = c.store_bytecode(kkb_key, &bc);
+        if let Some(ref p) = purity {
+            let _ = c.store_test_purity(purity_key, p);
+        }
     }
-    Ok(Closure::wrap(Arc::clone(bc.lambda())))
+    Ok((Closure::wrap(Arc::clone(bc.lambda())), purity))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -435,6 +534,7 @@ fn run_test_source_with_siblings(
                 name: label.to_string(),
                 passed: false,
                 ignored: false,
+                cached: false,
                 detail: Some(syntax.to_string()),
             }];
         }
@@ -464,24 +564,73 @@ fn run_test_source_with_siblings(
 
         if test_names.is_empty() {
             let test_mod = Module::from_parts(Arc::clone(&source), siblings);
-            let closure = match compile_test_module_with_cache(
-                &test_mod,
-                edition,
-                "test:v1;harness=",
-                cache,
-            ) {
-                Ok(c) => c,
-                Err(detail) => {
-                    return vec![TestCaseResult {
+            let harness_fp = "test:v1;harness=";
+            let verdict_key = cache.map(|_| {
+                PersistentCache::compute_test_verdict_key(
+                    &test_mod,
+                    edition,
+                    harness_fp,
+                    limits.step_budget,
+                    limits.max_frames,
+                    limits.memory_budget,
+                )
+            });
+            if let (Some(c), Some(vk)) = (cache, verdict_key) {
+                if c.load_test_verdicts(vk)
+                    .is_some_and(|v| v.passed.contains(STANDALONE_VERDICT_KEY))
+                {
+                    results.push(TestCaseResult {
                         name: label.to_string(),
-                        passed: false,
+                        passed: true,
                         ignored: false,
-                        detail: Some(detail),
-                    }]
+                        cached: true,
+                        detail: None,
+                    });
                 }
-            };
-            let outcome = run_test_fiber(Fiber::init(closure), limits).map(|_| ());
-            results.push(outcome_to_case(label.to_string(), outcome));
+            }
+            if results.is_empty() {
+                let (closure, purity) = match compile_test_module_with_cache(
+                    &test_mod,
+                    edition,
+                    harness_fp,
+                    &[],
+                    cache,
+                ) {
+                    Ok(pair) => pair,
+                    Err(detail) => {
+                        return vec![TestCaseResult {
+                            name: label.to_string(),
+                            passed: false,
+                            ignored: false,
+                            cached: false,
+                            detail: Some(detail),
+                        }]
+                    }
+                };
+                match run_test_fiber(Fiber::init(closure), limits) {
+                    Ok((_, saw_host_effect)) => {
+                        if !saw_host_effect
+                            && purity.as_ref().is_some_and(|p| {
+                                p.init_pure && p.pure_fns.contains(STANDALONE_VERDICT_KEY)
+                            })
+                        {
+                            if let (Some(c), Some(vk)) = (cache, verdict_key) {
+                                let mut passed = BTreeSet::new();
+                                passed.insert(STANDALONE_VERDICT_KEY.to_string());
+                                let entry = TestVerdictCacheEntry {
+                                    passed,
+                                    callable: BTreeSet::new(),
+                                };
+                                let _ = c.store_test_verdicts(vk, &entry);
+                            }
+                        }
+                        results.push(outcome_to_case(label.to_string(), Ok(())));
+                    }
+                    Err(detail) => {
+                        results.push(outcome_to_case(label.to_string(), Err(detail)));
+                    }
+                }
+            }
         } else {
             let tail = if test_names.len() == 1 {
                 test_names[0].clone()
@@ -492,70 +641,165 @@ fn run_test_source_with_siblings(
             let wrapped_src = Source::named(&wrapped_contents, &source.path_display());
             let wrapped_mod = Module::from_parts(wrapped_src, siblings);
             let harness_fp = format!("test:v1;harness={}", test_names.join(","));
-            let init_closure = match compile_test_module_with_cache(
-                &wrapped_mod,
-                edition,
-                &harness_fp,
-                cache,
-            ) {
-                Ok(c) => c,
-                Err(detail) => {
-                    return vec![TestCaseResult {
-                        name: label.to_string(),
-                        passed: false,
-                        ignored: false,
-                        detail: Some(detail),
-                    }]
-                }
+            let verdict_key = cache.map(|_| {
+                PersistentCache::compute_test_verdict_key(
+                    &wrapped_mod,
+                    edition,
+                    &harness_fp,
+                    limits.step_budget,
+                    limits.max_frames,
+                    limits.memory_budget,
+                )
+            });
+            let cached_entry = match (cache, verdict_key) {
+                (Some(c), Some(vk)) => c.load_test_verdicts(vk),
+                _ => None,
             };
-            let collected = match run_test_fiber(Fiber::init(init_closure), limits) {
-                Ok(val) => {
-                    if test_names.len() == 1 {
-                        vec![val]
-                    } else if let Data::Tuple(elems) = val {
-                        elems.into_vec()
-                    } else {
-                        vec![]
+            let (cached_passed, cached_callable) = match cached_entry {
+                Some(entry) => (entry.passed, Some(entry.callable)),
+                None => (BTreeSet::new(), None),
+            };
+
+            let all_matching_cached = !cached_passed.is_empty()
+                && cached_callable.as_ref().is_some_and(|callable| {
+                    !callable.is_empty()
+                        && callable.iter().all(|fn_name| {
+                            let case_name = format!("{}::{}", label, fn_name);
+                            !matches_filter(&case_name, filter) || cached_passed.contains(fn_name)
+                        })
+                });
+
+            if all_matching_cached {
+                let callable = cached_callable.as_ref().unwrap();
+                for fn_name in test_names {
+                    if !callable.contains(&fn_name) {
+                        continue;
                     }
-                }
-                Err(detail) => {
-                    return vec![TestCaseResult {
-                        name: label.to_string(),
-                        passed: false,
-                        ignored: false,
-                        detail: Some(detail),
-                    }]
-                }
-            };
-            let mut ran_any = false;
-            let mut matched_any_closure = false;
-            for (fn_name, val) in test_names.into_iter().zip(collected) {
-                let closure = match val {
-                    Data::Closure(c) => Some((*c).clone()),
-                    Data::Lambda(l) if l.captures.is_empty() => Some(Closure::wrap(l)),
-                    _ => None,
-                };
-                if let Some(c) = closure {
-                    ran_any = true;
                     let case_name = format!("{}::{}", label, fn_name);
                     if !matches_filter(&case_name, filter) {
                         *filtered_out += 1;
                         continue;
                     }
-                    matched_any_closure = true;
-                    results.push(run_test_closure(case_name, c, span.clone(), limits));
-                }
-            }
-            if !ran_any && !matched_any_closure {
-                if matches_filter(label, filter) {
                     results.push(TestCaseResult {
-                        name: label.to_string(),
+                        name: case_name,
                         passed: true,
                         ignored: false,
+                        cached: true,
                         detail: None,
                     });
-                } else {
-                    *filtered_out += 1;
+                }
+            } else {
+                let (init_closure, purity) = match compile_test_module_with_cache(
+                    &wrapped_mod,
+                    edition,
+                    &harness_fp,
+                    &test_names,
+                    cache,
+                ) {
+                    Ok(pair) => pair,
+                    Err(detail) => {
+                        return vec![TestCaseResult {
+                            name: label.to_string(),
+                            passed: false,
+                            ignored: false,
+                            cached: false,
+                            detail: Some(detail),
+                        }]
+                    }
+                };
+                let (collected, init_saw_host_effect) =
+                    match run_test_fiber(Fiber::init(init_closure), limits) {
+                        Ok((val, saw_host_effect)) => {
+                            let vals = if test_names.len() == 1 {
+                                vec![val]
+                            } else if let Data::Tuple(elems) = val {
+                                elems.into_vec()
+                            } else {
+                                vec![]
+                            };
+                            (vals, saw_host_effect)
+                        }
+                        Err(detail) => {
+                            return vec![TestCaseResult {
+                                name: label.to_string(),
+                                passed: false,
+                                ignored: false,
+                                cached: false,
+                                detail: Some(detail),
+                            }]
+                        }
+                    };
+                let mut new_passed = cached_passed.clone();
+                let mut callable_names = BTreeSet::new();
+                let mut updated_verdicts = false;
+                let mut ran_any = false;
+                let mut matched_any_closure = false;
+                for (fn_name, val) in test_names.into_iter().zip(collected) {
+                    let closure = match val {
+                        Data::Closure(c) => Some((*c).clone()),
+                        Data::Lambda(l) if l.captures.is_empty() => Some(Closure::wrap(l)),
+                        _ => None,
+                    };
+                    if let Some(c) = closure {
+                        callable_names.insert(fn_name.clone());
+                        ran_any = true;
+                        let case_name = format!("{}::{}", label, fn_name);
+                        if !matches_filter(&case_name, filter) {
+                            *filtered_out += 1;
+                            continue;
+                        }
+                        matched_any_closure = true;
+                        if cached_passed.contains(&fn_name) {
+                            results.push(TestCaseResult {
+                                name: case_name,
+                                passed: true,
+                                ignored: false,
+                                cached: true,
+                                detail: None,
+                            });
+                            continue;
+                        }
+                        match run_test_fiber(Fiber::init_call(c, Data::Unit, span.clone()), limits)
+                        {
+                            Ok((_, fn_saw_host_effect)) => {
+                                if !init_saw_host_effect
+                                    && !fn_saw_host_effect
+                                    && purity.as_ref().is_some_and(|p| {
+                                        p.init_pure && p.pure_fns.contains(&fn_name)
+                                    })
+                                    && new_passed.insert(fn_name.clone())
+                                {
+                                    updated_verdicts = true;
+                                }
+                                results.push(outcome_to_case(case_name, Ok(())));
+                            }
+                            Err(detail) => {
+                                results.push(outcome_to_case(case_name, Err(detail)));
+                            }
+                        }
+                    }
+                }
+                if updated_verdicts {
+                    if let (Some(c), Some(vk)) = (cache, verdict_key) {
+                        let entry = TestVerdictCacheEntry {
+                            passed: new_passed,
+                            callable: callable_names,
+                        };
+                        let _ = c.store_test_verdicts(vk, &entry);
+                    }
+                }
+                if !ran_any && !matched_any_closure {
+                    if matches_filter(label, filter) {
+                        results.push(TestCaseResult {
+                            name: label.to_string(),
+                            passed: true,
+                            ignored: false,
+                            cached: false,
+                            detail: None,
+                        });
+                    } else {
+                        *filtered_out += 1;
+                    }
                 }
             }
         }
@@ -618,9 +862,10 @@ fn format_test_json_summary(summary: &TestRunSummary) -> String {
             None => "null".to_string(),
         };
         tests.push_str(&format!(
-            "{{\"name\":{},\"status\":{},\"error\":{}}}",
+            "{{\"name\":{},\"status\":{},\"cached\":{},\"error\":{}}}",
             json_escape(&case.name),
             json_escape(status),
+            case.cached,
             err_json,
         ));
     }
@@ -727,14 +972,14 @@ pub fn run_tests_with_opts(
                 None => {
                     let has_explicit_cache = opts.cache_dir.is_some()
                         || std::env::var_os("KK_CACHE_DIR").is_some_and(|v| !v.is_empty());
-                    let cache = if !opts.no_cache && has_explicit_cache {
+                    let cache = if has_explicit_cache {
                         let base = clean_path
                             .parent()
                             .filter(|p| !p.as_os_str().is_empty())
                             .unwrap_or_else(|| Path::new("."));
                         crate::cache::resolve_persistent_cache(
                             opts.cache_dir.as_deref(),
-                            false,
+                            opts.no_cache,
                             base,
                         )?
                     } else {
@@ -892,10 +1137,10 @@ pub fn run_tests_with_opts(
                 }
                 let has_explicit_cache = opts.cache_dir.is_some()
                     || std::env::var_os("KK_CACHE_DIR").is_some_and(|v| !v.is_empty());
-                let dir_cache = if !opts.no_cache && has_explicit_cache {
+                let dir_cache = if has_explicit_cache {
                     crate::cache::resolve_persistent_cache(
                         opts.cache_dir.as_deref(),
-                        false,
+                        opts.no_cache,
                         &clean_path,
                     )?
                 } else {
@@ -976,7 +1221,11 @@ pub fn run_tests_with_opts(
         if case.ignored {
             let _ = writeln!(out, "test {} ... ignored", case.name);
         } else if case.passed {
-            let _ = writeln!(out, "test {} ... ok", case.name);
+            if case.cached {
+                let _ = writeln!(out, "test {} ... ok (cached)", case.name);
+            } else {
+                let _ = writeln!(out, "test {} ... ok", case.name);
+            }
         } else {
             let _ = writeln!(out, "test {} ... FAILED", case.name);
             if let Some(detail) = &case.detail {
@@ -1339,6 +1588,163 @@ def-failing-test test-macro-fail
             "expected Type mismatch detail, got: {:?}",
             bad_summary.cases
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit_r1_cached_filtered_out_skips_non_callable_test_bindings_and_rejects_conflicting_cache_flags()
+    {
+        let base = std::env::temp_dir().join(format!(
+            "kk_test_audit_r1_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cache_dir = base.join("cache");
+        let standalone_dir = base.join("plain_dir");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&standalone_dir).unwrap();
+
+        // [A-LOW-4] File with a non-callable `test-fixture = 42` plus callable `test-alpha`:
+        // cold (`--no-cache`), first cached, and warm cached `-k alpha` runs must all report
+        // `filtered_out == 0`.
+        let file_one = standalone_dir.join("fixture_only_alpha.kk");
+        fs::write(
+            &file_one,
+            "test-fixture = 42\ntest-alpha = () -> assert-eq 1 1\n",
+        )
+        .unwrap();
+
+        let mut out_cold = Vec::new();
+        let cold = run_tests_with_opts(
+            &TestOpts {
+                path: file_one.clone(),
+                filter: Some("alpha".to_string()),
+                no_cache: true,
+                cache_dir: None,
+                ..TestOpts::default()
+            },
+            &mut out_cold,
+        )
+        .expect("cold filtered test run");
+        assert_eq!(cold.passed(), 1);
+        assert_eq!(cold.filtered_out, 0);
+
+        let mut out_fill = Vec::new();
+        let fill = run_tests_with_opts(
+            &TestOpts {
+                path: file_one.clone(),
+                filter: Some("alpha".to_string()),
+                no_cache: false,
+                cache_dir: Some(cache_dir.clone()),
+                ..TestOpts::default()
+            },
+            &mut out_fill,
+        )
+        .expect("cache-populating filtered test run");
+        assert_eq!(fill.passed(), 1);
+        assert_eq!(fill.filtered_out, 0);
+
+        let mut out_warm = Vec::new();
+        let warm = run_tests_with_opts(
+            &TestOpts {
+                path: file_one.clone(),
+                filter: Some("alpha".to_string()),
+                no_cache: false,
+                cache_dir: Some(cache_dir.clone()),
+                ..TestOpts::default()
+            },
+            &mut out_warm,
+        )
+        .expect("warm cached filtered test run");
+        assert_eq!(warm.passed(), 1);
+        assert_eq!(
+            warm.cases.iter().filter(|c| c.cached).count(),
+            1,
+            "expected warm run to hit verdict cache"
+        );
+        assert_eq!(
+            warm.filtered_out, cold.filtered_out,
+            "warm cached filtered_out must match cold run (0, ignoring non-callable test-fixture)"
+        );
+
+        // Also verify when a second callable test IS filtered out alongside a non-callable fixture:
+        // both cold and warm runs report filtered_out == 1 (counting test-beta, not test-fixture).
+        let file_two = standalone_dir.join("fixture_plus_two.kk");
+        fs::write(
+            &file_two,
+            "test-fixture = 42\ntest-alpha = () -> assert-eq 1 1\ntest-beta = () -> assert-eq 2 2\n",
+        )
+        .unwrap();
+
+        let mut out_two_cold = Vec::new();
+        let two_cold = run_tests_with_opts(
+            &TestOpts {
+                path: file_two.clone(),
+                filter: Some("alpha".to_string()),
+                no_cache: true,
+                cache_dir: None,
+                ..TestOpts::default()
+            },
+            &mut out_two_cold,
+        )
+        .expect("cold two-test run");
+        assert_eq!(two_cold.passed(), 1);
+        assert_eq!(two_cold.filtered_out, 1);
+
+        let mut out_two_fill = Vec::new();
+        let _ = run_tests_with_opts(
+            &TestOpts {
+                path: file_two.clone(),
+                filter: Some("alpha".to_string()),
+                no_cache: false,
+                cache_dir: Some(cache_dir.clone()),
+                ..TestOpts::default()
+            },
+            &mut out_two_fill,
+        )
+        .expect("fill two-test run");
+
+        let mut out_two_warm = Vec::new();
+        let two_warm = run_tests_with_opts(
+            &TestOpts {
+                path: file_two.clone(),
+                filter: Some("alpha".to_string()),
+                no_cache: false,
+                cache_dir: Some(cache_dir.clone()),
+                ..TestOpts::default()
+            },
+            &mut out_two_warm,
+        )
+        .expect("warm two-test run");
+        assert_eq!(two_warm.passed(), 1);
+        assert_eq!(two_warm.cases.iter().filter(|c| c.cached).count(), 1);
+        assert_eq!(two_warm.filtered_out, two_cold.filtered_out);
+
+        // [A-LOW-5] `test_with_opts` must fail closed on `no_cache: true` + `cache_dir: Some(...)`
+        // for both a standalone file and a non-package directory.
+        for (label, target) in [
+            ("standalone file", file_one.clone()),
+            ("non-package dir", standalone_dir.clone()),
+        ] {
+            let err = test_with_opts(TestOpts {
+                path: target,
+                no_cache: true,
+                cache_dir: Some(cache_dir.clone()),
+                ..TestOpts::default()
+            })
+            .expect_err(&format!(
+                "A-LOW-5 `{}` must reject conflicting no_cache + cache_dir",
+                label
+            ))
+            .to_string();
+            assert!(
+                err.contains("Cannot combine `--cache-dir` with `--no-cache`"),
+                "unexpected conflict error for `{}`: {}",
+                label,
+                err
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

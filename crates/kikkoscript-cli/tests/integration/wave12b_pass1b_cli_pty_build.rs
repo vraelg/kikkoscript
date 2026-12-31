@@ -641,7 +641,7 @@ mocked = do
         | Dir-Lookup name -> k.resume (Err ("missing:" ~ name))
         | Dir-Read-File _ -> k.resume (Ok "unused")
     end
-    (dir-caps (), dir-cap "repo", dir-cap "other")
+    (dir-caps (), map-ok (_ -> ()) (dir-cap "repo"), map-ok (_ -> ()) (dir-cap "other"))
 end
 
 assert-eq mocked (["out", "repo"], Err "mock-denied-repo", Err "missing:other")

@@ -616,6 +616,23 @@ impl Fiber {
                     None => Ok(BuiltinOutcome::Value(Data::none_shared())),
                 }
             }
+            Builtin::BytesIndexOfByte | Builtin::BytesLastIndexOfByte => {
+                let op = builtin.name();
+                let (byte_data, hay_data) = expect_tuple2(span, arg, op)?;
+                let byte_int = expect_int(span, byte_data, op)?;
+                let hay = expect_bytes(span, hay_data, op)?;
+                let Ok(b) = u8::try_from(byte_int) else {
+                    return Ok(BuiltinOutcome::Value(Data::none_shared()));
+                };
+                let reverse = builtin == Builtin::BytesLastIndexOfByte;
+                match self.find_bytes_slice_budgeted(&hay, &[b], reverse, op, span)? {
+                    Some(pos) => Ok(BuiltinOutcome::Value(Data::label(
+                        "Some",
+                        Data::Integer(pos as i64),
+                    ))),
+                    None => Ok(BuiltinOutcome::Value(Data::none_shared())),
+                }
+            }
             Builtin::SecretFromBytes => {
                 let buf = expect_bytes(span, arg, "secret-from-bytes")?;
                 self.charge_work_steps(buf.len().saturating_add(64))?;

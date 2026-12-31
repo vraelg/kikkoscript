@@ -19,7 +19,7 @@ use kikkoscript::{
 #[test]
 fn single_item_unbraced_macro_import_auto_qualifies_module_helpers() {
     let src = r#"
-math-mac = mod do
+math-mac = module do
     @pub { scale, doubled }
     scale = n -> n * 2
     macro doubled = [e] -> quote do
@@ -38,7 +38,10 @@ doubled scale
 #[test]
 fn raku_multi_sub_literal_dispatch_in_castagna_intersection() {
     let ok_src = r#"
-a :: ([&] ('monday' -> true) ('tuesday' -> false) ('wednesday' -> true)) = day -> match day do
+a :: 'monday' -> true
+a :: 'tuesday' -> false
+a :: 'wednesday' -> true
+a = day -> match day do
     | 'monday'    -> true
     | 'tuesday'   -> false
     | 'wednesday' -> true
@@ -54,7 +57,10 @@ r :: true = a d
     assert_eq!(out, (true, false, true, true));
 
     let bad_src = r#"
-a :: ([&] ('monday' -> true) ('tuesday' -> false) ('wednesday' -> true)) = day -> match day do
+a :: 'monday' -> true
+a :: 'tuesday' -> false
+a :: 'wednesday' -> true
+a = day -> match day do
     | 'monday'    -> true
     | 'tuesday'   -> false
     | 'wednesday' -> true
@@ -1801,7 +1807,7 @@ bad
     let mod_mut_poly = Host::new()
         .check_str(
             r#"
-m = mod do
+m = module do
     mut cell = []
     set = x -> do cell := [x] end
     get = () -> cell
@@ -1860,8 +1866,8 @@ f "boom"
     let shadow_std_err = Host::new()
         .check_str(
             r#"
-std = mod do
-    map = mod do
+std = module do
+    map = module do
         get-in = p m -> 123
         assoc-in = p v m -> m
         update-in = p fb f m -> m
@@ -2041,8 +2047,8 @@ fn wave_2_orphaned_codepaths_session_macros_edition_and_std_needs_regressions() 
     };
 
     // 1. Crate-root re-exports for STD_*_SOURCE, Span, MacroOrigin, Edition.
-    assert!(STD_CONCURRENCY_SOURCE.contains("std = mod do"));
-    assert!(STD_JSON_SOURCE.contains("std = mod do"));
+    assert!(STD_CONCURRENCY_SOURCE.contains("std = module do"));
+    assert!(STD_JSON_SOURCE.contains("std = module do"));
     let _span_check: Span = Span::point(&Source::source("1"), 0);
     let _origin_ty: Option<MacroOrigin> = None;
     let host_ed = Host::new().with_edition(Edition::E2026);
@@ -2444,10 +2450,10 @@ end
             r#"
 use std.ord.{ compare-float, compare-num, sort-with }
 nan = sqrt (-1.0)
-c1 = compare-float nan nan == 0
-c2 = compare-float 999999.0 nan == -1
-c3 = compare-float nan 999999.0 == 1
-c4 = compare-num nan 0.0 == 1
+c1 = compare-float nan nan == EQ
+c2 = compare-float 999999.0 nan == LT
+c3 = compare-float nan 999999.0 == GT
+c4 = compare-num nan 0.0 == GT
 sorted = sort-with compare-float [3.0, nan, 1.0, 2.0]
 c5 = match sorted do
     | [1.0, 2.0, 3.0, last] -> is-nan last
@@ -2819,7 +2825,7 @@ effect Ask
 ; Open-row handler using `k.decline ()` propagates `Ask` without effect-row cycle
 pass-odd :: (() -> Int can (Ask, ..e)) -> Int can (Ask, ..e)
 pass-odd = thunk -> handle (thunk ()) with k do
-    | Ask n if n % 2 == 0 -> k.resume (n * 10)
+    | Ask n if n mod 2 == 0 -> k.resume (n * 10)
     | Ask _ -> k.decline ()
 end
 
@@ -2863,11 +2869,11 @@ end
         .expect("CRIT-2 positive controls must pass");
     assert_eq!(crit2_pos, (123, true, 99));
 
-    // --- CRIT-3: `mut m = mod do ... end` is not registered as a polymorphic module ---
+    // --- CRIT-3: `mut m = module do ... end` is not registered as a polymorphic module ---
     assert_rejects(
         "CRIT-3a: mut module binding cannot be used polymorphically at Int and String",
         r#"
-mut m = mod do
+mut m = module do
     @pub { id }
     id = x -> x
 end
@@ -2878,11 +2884,11 @@ end
     assert_rejects(
         "CRIT-3b: mut module binding reassignment cannot forge Int -> String unsafeCoerce",
         r#"
-mut m = mod do
+mut m = module do
     @pub { f }
     f = x -> x
 end
-m := mod do
+m := module do
     @pub { f }
     f = (n :: Int) -> n + 1
 end
@@ -2893,7 +2899,7 @@ m.f "boom"
     assert_rejects(
         "CRIT-3c: `use m.{ Pos }` rejected on mutable module binding",
         r#"
-mut m = mod do
+mut m = module do
     @pub { Pos }
     type Pos = Int where n -> n > 0
 end
@@ -2992,7 +2998,7 @@ end
     let crit4_opaque_sealed: bool = Host::sandbox(200_000)
         .eval_str_as(
             r#"
-vault = mod do
+vault = module do
     @pub { Token, make }
     opaque record Token = { raw :: String }
     make = s -> Token { raw = s }
@@ -3039,7 +3045,7 @@ type Pos-Fn = Int -> Int where f -> f 1 > 0
 record Box-Rec = { n :: Int } where b -> b.n > 0
 type Non-Empty = List[Int] where xs -> count xs > 0
 
-vault = mod do
+vault = module do
     @pub { Safe-Port, make }
     opaque record Safe-Port = { p :: Int } where r -> r.p >= 1 and r.p <= 65535
     make = p -> Safe-Port { p = p }
@@ -3199,7 +3205,7 @@ end
         "HIGH-1f: effectful mod body is not pure_init (cannot generalize)",
         r#"
 effect Ping
-m = mod do
+m = module do
     @pub { x }
     x = Ping ()
 end
@@ -3320,7 +3326,7 @@ end
     assert_rejects(
         "HIGH-1g: mod body with local mut cell cannot generalize via is_pure_init",
         r#"
-m = mod do
+m = module do
     @pub { get, set }
     mut cell = None
     set = x -> cell := Some x
@@ -4048,7 +4054,7 @@ end
             .eval_str_as(
                 r#"
 type Port = Int where p -> p >= 1 and p <= 65535
-type Even = Int where n -> n % 2 == 0
+type Even = Int where n -> n mod 2 == 0
 
 ; 3a. Failing contract on first element must leave both `a` and `b` untouched.
 mut a1 :: Port = 8080
@@ -4087,7 +4093,7 @@ end
             .eval_str_as(
                 r#"
 type Port = Int where p -> p >= 1 and p <= 65535
-type Even = Int where n -> n % 2 == 0
+type Even = Int where n -> n mod 2 == 0
 
 ; 3d. Later `(a :: Even, b) := (8082, 2)` must not retro-inject `Even` into earlier `8081` init
 ;     or into a later plain `(a, b) := (8083, 3)` reassignment.
@@ -4178,7 +4184,7 @@ end
         assert_rejects(
             "Must-Fix #4d: forward-block binding referencing impure module export must not generalize",
             r#"
-m = mod do
+m = module do
     @pub { slot }
     mut c = 0
     slot = do
@@ -4680,7 +4686,7 @@ end
 
     // --- R1-B-H1 + R1-A-H1: Forward `mut` contracts across `TypeUse` and compound patterns ---
     let h1_type_use = r#"
-m = mod do
+m = module do
     @pub { Port }
     type Port = Int where (n -> n > 0)
 end
@@ -4700,7 +4706,7 @@ read-x ()
     );
 
     let h1_type_use_compound = r#"
-m = mod do
+m = module do
     @pub { Port }
     type Port = Int where (n -> n > 0)
 end
@@ -4720,7 +4726,7 @@ read-x ()
     );
 
     let h1_before_type_use = r#"
-m = mod do
+m = module do
     @pub { Port }
     type Port = Int where (n -> n > 0)
 end
@@ -4909,7 +4915,8 @@ else
     "other"
 end
 
-classify-inter :: (Int -> String) & (not Int -> String)
+classify-inter :: Int -> String
+classify-inter :: (not Int) -> String
 classify-inter = x -> if is-int x do
     "int"
 else if is-list x do
@@ -4944,7 +4951,7 @@ end
     let m2_ctor_shadow = r#"
 type Outer = | Mk Int
 f = () -> do
-    m = mod do
+    m = module do
         @pub { Boxed }
         type Pos = Int where (n -> n > 0)
         type Boxed = | Mk Pos
@@ -5328,7 +5335,7 @@ f ()
             "forward stacked Even + Pos",
             r#"
 type Pos = Int where (n -> n > 0)
-type Even = Int where (n -> n % 2 == 0)
+type Even = Int where (n -> n mod 2 == 0)
 call-f = n -> f n
 (f :: (Int -> Even can Condition)) :: (Int -> Pos can Condition) = x -> x
 neg-even-fails = handle do
@@ -5351,7 +5358,7 @@ pos-even-ok = call-f 4 == 4
             "non-forward stacked Even + Pos",
             r#"
 type Pos = Int where (n -> n > 0)
-type Even = Int where (n -> n % 2 == 0)
+type Even = Int where (n -> n mod 2 == 0)
 (f :: (Int -> Even can Condition)) :: (Int -> Pos can Condition) = x -> x
 neg-even-fails = handle do
     _ = f (-2)
@@ -5484,7 +5491,7 @@ do
     mut x = 1
     _ = x
 end
-corrupt = mod do
+corrupt = module do
     @pub { run }
     type Extra = Int where (n -> n > 0)
     run = () -> do x := -5 end
@@ -5496,11 +5503,11 @@ corrupt.run ()
         (
             "Repro A2: inner mod Extra before outer mut x :: Extra",
             r#"
-m = mod do
+m = module do
     @pub { Extra }
     type Extra = Int where (n -> n > 0)
 end
-corrupt = mod do
+corrupt = module do
     @pub { run }
     type Extra = Int
     run = () -> do x := -5 end
@@ -5514,7 +5521,7 @@ corrupt.run ()
             "Repro B: outer uncontracted Port shadowed by later use m.{ Port }",
             r#"
 type Port = Int
-m = mod do
+m = module do
     @pub { Port }
     type Port = Int where (n -> n > 0)
 end
@@ -5539,7 +5546,7 @@ x
         .eval_str(
             r#"
 type Port = Int
-m = mod do
+m = module do
     @pub { Port }
     type Port = Int where (n -> n > 0)
 end
@@ -5563,7 +5570,7 @@ read-x ()
     let h2_legit_err = Host::sandbox(100_000)
         .eval_str(
             r#"
-m = mod do
+m = module do
     @pub { Port }
     type Port = Int where (n -> n > 0)
 end
@@ -5588,7 +5595,7 @@ read-x ()
                 r#"
 x = do
     type Alias[a] = Option[a]
-    m = mod do
+    m = module do
         @pub { Alias }
         type Alias[a] = Option[a] where _ -> true
     end
@@ -5608,7 +5615,7 @@ end
                 r#"
 x = do
     type Local[a] = | Mk (Option[a])
-    m = mod do
+    m = module do
         @pub { Boxed }
         type Any-Opt[a] = Option[a] where _ -> true
         type Boxed[a] = | Mk (Any-Opt[a])
@@ -5636,7 +5643,8 @@ keep-not-int-list = x -> if is-list x do x else x end
 keep-not-rec :: (not { a :: Int }) -> (not { a :: Int })
 keep-not-rec = x -> if is-record x do x else x end
 
-split-list :: (List[not Never] -> Int) & (not List[not Never] -> String)
+split-list :: List[not Never] -> Int
+split-list :: (not List[not Never]) -> String
 split-list = x -> if is-list x do count x else "not-a-list" end
 
 double-neg-list :: (not (not List[Int])) -> List[Int]
@@ -5790,7 +5798,8 @@ f (Rec-B { b = 123 }, Rec-A { a = 1 })
             "return contract stacked on pure intersection",
             r#"
 type Pos = Int where (n -> n > 0)
-(f :: (Int -> Pos can Condition)) :: ((Int -> Int can ()) & (String -> String can ())) = x -> x
+type Pure-Inter = (Int -> Int can ()) & (String -> String can ())
+(f :: (Int -> Pos can Condition)) :: Pure-Inter = x -> x
 f "boom"
 "#,
         ),
@@ -5798,7 +5807,8 @@ f "boom"
             "return contract stacked on pure intersection (can () escape)",
             r#"
 type Pos = Int where (n -> n > 0)
-(f :: (Int -> Pos can Condition)) :: ((Int -> Int can ()) & (String -> String can ())) = x -> x
+type Pure-Inter = (Int -> Int can ()) & (String -> String can ())
+(f :: (Int -> Pos can Condition)) :: Pure-Inter = x -> x
 f (-1)
 "#,
         ),
@@ -5806,7 +5816,8 @@ f (-1)
             "param contract stacked on pure intersection",
             r#"
 type Pos = Int where (n -> n > 0)
-(f :: (Pos -> Int can Condition)) :: ((Int -> Int can ()) & (String -> String can ())) = x -> x
+type Pure-Inter = (Int -> Int can ()) & (String -> String can ())
+(f :: (Pos -> Int can Condition)) :: Pure-Inter = x -> x
 f "boom"
 "#,
         ),
@@ -5814,8 +5825,9 @@ f "boom"
             "forward-referenced return contract stacked on pure intersection",
             r#"
 type Pos = Int where (n -> n > 0)
+type Pure-Inter = (Int -> Int can ()) & (String -> String can ())
 get-f = () -> f
-(f :: (Int -> Pos can Condition)) :: ((Int -> Int can ()) & (String -> String can ())) = x -> x
+(f :: (Int -> Pos can Condition)) :: Pure-Inter = x -> x
 (get-f ()) "boom"
 "#,
         ),
@@ -5823,7 +5835,8 @@ get-f = () -> f
             "curried outer intersection with inner return contract",
             r#"
 type Pos = Int where (n -> n > 0)
-(f :: (Int -> Int -> Pos can Condition)) :: ((Int -> Int -> Int can ()) & (String -> String -> String can ())) = _ -> x -> x
+type Curried-Inter = (Int -> Int -> Int can ()) & (String -> String -> String can ())
+(f :: (Int -> Int -> Pos can Condition)) :: Curried-Inter = _ -> x -> x
 f "a" "b"
 "#,
         ),
@@ -5839,7 +5852,8 @@ type Pos = Int where (n -> n > 0)
             "destructured tuple param contract stacked on intersection",
             r#"
 type Pos = Int where (n -> n > 0)
-(f :: ((Pos, Int) -> Int can Condition)) :: (((Int, Int) -> Int can ()) & ((String, Int) -> Int can ())) = (x, y) -> y
+type Tup-Inter = ((Int, Int) -> Int can ()) & ((String, Int) -> Int can ())
+(f :: ((Pos, Int) -> Int can Condition)) :: Tup-Inter = (x, y) -> y
 f ("boom", 1)
 "#,
         ),
@@ -5861,7 +5875,8 @@ f ("boom", 1)
     let c2_control: (i64, String) = Host::sandbox(100_000)
         .eval_str_as(
             r#"
-(f :: (Int -> Int can ())) :: ((Int -> Int can ()) & (String -> String can ())) = x -> x
+type Pure-Inter = (Int -> Int can ()) & (String -> String can ())
+(f :: (Int -> Int can ())) :: Pure-Inter = x -> x
 (f 42, f "ok")
 "#,
         )
@@ -5873,7 +5888,7 @@ f ("boom", 1)
         .eval_str_as(
             r#"
 type Port = Int
-m = mod do
+m = module do
     @pub { Port }
     type Port = String where (s -> str-len s > 0)
 end
@@ -5892,7 +5907,7 @@ x
         .eval_str(
             r#"
 type Port = Int where (n -> n > 0)
-m = mod do
+m = module do
     @pub { Port }
     type Port = Int
 end
@@ -5915,7 +5930,7 @@ x
         .eval_str_as(
             r#"
 type Port = Int
-m = mod do
+m = module do
     @pub { Port }
     type Port = String where (s -> str-len s > 0)
 end
@@ -5934,7 +5949,7 @@ read-x ()
         .eval_str(
             r#"
 type Port = Int where (n -> n > 0)
-m = mod do
+m = module do
     @pub { Port }
     type Port = Int
 end
@@ -6043,7 +6058,7 @@ end
         (
             "lowered use m.{ Inner, dummy } block shadowing",
             r#"
-m = mod do
+m = module do
     @pub { Inner, dummy }
     type Inner[a] = Option[a]
     dummy = ()
@@ -6093,7 +6108,7 @@ f [1, 2, 3]
 
     // --- R3-B-H3 / R3-A-M2: Large flat forward-mut block completes linearly within budget ---
     let mut big_block = String::from(
-        "m = mod do\n    @pub { Pos }\n    type Pos = Int where (n -> n > 0)\nend\n",
+        "m = module do\n    @pub { Pos }\n    type Pos = Int where (n -> n > 0)\nend\n",
     );
     let list_elems = (0..250)
         .map(|i| format!("x{}", i))
@@ -6247,7 +6262,7 @@ read-y ()
             "R4-C1 Exploit 1c: tuple compound mut with RHS TypeUse shadow to String",
             r#"
 type T = Int where (n -> n > 0)
-m = mod do
+m = module do
     @pub { T }
     type T = String
 end
@@ -6265,7 +6280,7 @@ read-x ()
             "R4-C1 Exploit 1d: as-alias compound mut with RHS TypeUse shadow to String",
             r#"
 type T = Int where (n -> n > 0)
-m = mod do
+m = module do
     @pub { T }
     type T = String
 end
@@ -6359,7 +6374,7 @@ read-y ()
             "R4-C1 Exploit 2b-tuple-use: RHS TypeUse introduces contract",
             r#"
 type T = Int
-m = mod do
+m = module do
     @pub { T }
     type T = Int where (n -> n > 0)
 end
@@ -6377,7 +6392,7 @@ read-x ()
             "R4-C1 Exploit 2b-as-use: RHS TypeUse introduces contract",
             r#"
 type T = Int
-m = mod do
+m = module do
     @pub { T }
     type T = Int where (n -> n > 0)
 end
@@ -6632,13 +6647,13 @@ end
         );
     }
 
-    // --- R4-B-L2: Inline `mod do ... end` contract/alias exposure with forward `mut` ---
+    // --- R4-B-L2: Inline `module do ... end` contract/alias exposure with forward `mut` ---
     // (Direct `type_exports: None` / `expose_types_to_outer: true` coverage lives in
     // `infer.rs::w13a2_r4_b_l2_inline_mod_exposure_refreshes_pending_forward_mut`.)
     let l2_inline_contract_err = Host::sandbox(100_000)
         .eval_str(
             r#"
-m = mod do
+m = module do
     @pub { Pos }
     type Pos = Int where (n -> n > 0)
 end
@@ -6659,7 +6674,7 @@ read-x ()
     let l2_inline_contract_ok: i64 = Host::sandbox(100_000)
         .eval_str_as(
             r#"
-m = mod do
+m = module do
     @pub { Pos }
     type Pos = Int where (n -> n > 0)
 end
@@ -6677,7 +6692,7 @@ read-x ()
         .eval_str(
             r#"
 type Pos = Int where (n -> n > 0)
-m = mod do
+m = module do
     @pub { My-Pos }
     type My-Pos = Pos
 end
@@ -6701,7 +6716,7 @@ read-x ()
 type Pos = Int
 read-x = () -> x
 mut (x :: Pos, y) = do
-    m = mod do
+    m = module do
         @pub { Pos }
         type Pos = Int where (n -> n > 0)
     end
@@ -6934,7 +6949,7 @@ read-x ()
         (
             "R5-H1 site 1a: infer_block_forward_assign contract shadowed via use",
             r#"
-clean-dep = mod do
+clean-dep = module do
     @pub { Any-Opt }
     type Any-Opt[a] = Option[a]
 end
@@ -6952,7 +6967,7 @@ _ = use-x
         (
             "R5-H1 site 1b: infer_block_forward_assign refutable Some shadowed via use",
             r#"
-clean-dep = mod do
+clean-dep = module do
     @pub { Only }
     type Only = | Some Int
 end
@@ -6969,7 +6984,7 @@ _ = use-x
         (
             "R5-H1 site 2a: infer_block_clamp_forward_stmt contract shadowed via use",
             r#"
-clean-dep = mod do
+clean-dep = module do
     @pub { Any-Opt }
     type Any-Opt[a] = Option[a]
 end
@@ -6988,7 +7003,7 @@ _ = use-z
         (
             "R5-H1 site 2b: infer_block_clamp_forward_stmt refutable Some shadowed via use",
             r#"
-clean-dep = mod do
+clean-dep = module do
     @pub { Only }
     type Only = | Some Int
 end
@@ -7618,12 +7633,12 @@ pure-k 41
         (
             "R7-H1 Variant A: inline wildcard use + imported struct variant Foo",
             r#"
-m-adt = mod do
+m-adt = module do
     @pub { SomeAdt }
     type SomeAdt = | Foo { x :: Int }
 end
 y = do
-    m-local = mod do
+    m-local = module do
         @pub { Foo }
         record Foo = { x :: Int } where r -> r.x > 0
     end
@@ -7639,7 +7654,7 @@ end
             "R7-H1 Variant A (outer): outer contracted record Foo vs imported struct variant Foo",
             r#"
 record Foo = { x :: Int } where r -> r.x > 0
-m-adt = mod do
+m-adt = module do
     @pub { SomeAdt }
     type SomeAdt = | Foo { x :: Int }
 end
@@ -7655,7 +7670,7 @@ end
             "R7-H1 Variant B: inline wildcard use before nested local ADT struct variant Foo",
             r#"
 y = do
-    m-local = mod do
+    m-local = module do
         @pub { Foo }
         record Foo = { x :: Int } where r -> r.x > 0
     end
@@ -7673,7 +7688,7 @@ end
             "R7-M1 Variant B (Pattern::Record): inline wildcard use introducing multi-variant Foo before local single-variant Foo",
             r#"
 y = do
-    m-local = mod do
+    m-local = module do
         @pub { Multi }
         type Multi = | Foo { x :: Int } | Other
     end
@@ -7914,7 +7929,7 @@ end
 impl Same for [Wrap[a], Wrap[a]] do
     cast = x -> x
 end
-m = mod do
+m = module do
     @pub { f }
     @pub use std.map.{ assoc-in }
     (f, _) = (x -> (cast (Wrap { v = x })).v, 0)
@@ -7935,7 +7950,7 @@ impl Same for [Wrap[a], Wrap[a]] do
     cast = x -> x
 end
 outer = do
-    m = mod do
+    m = module do
         @pub { f }
         @pub use std.map.{ assoc-in }
         (f, _) = (x -> (cast (Wrap { v = x })).v, 0)
@@ -7956,7 +7971,7 @@ end
 impl BadCast for [Int, Int] do
     bcast = x -> x
 end
-m = mod do
+m = module do
     @pub { f }
     (f, _) = (x -> bcast x, 0)
 end
@@ -7974,7 +7989,7 @@ end
 impl Boom for Int do
     boom = x -> x + 1
 end
-m = mod do
+m = module do
     @pub { f }
     f = x -> g x
     g = x -> boom x
@@ -8012,7 +8027,7 @@ impl Eff-Boom for Int can Tick do
         x + 1
     end
 end
-m = mod do
+m = module do
     @pub { f }
     (f, _) = (x -> eff-boom x, 0)
 end
@@ -8040,7 +8055,7 @@ end
 impl Boom for Int do
     boom = x -> x + 1
 end
-m :: { f :: a -> Int } = mod do
+m :: { f :: a -> Int } = module do
     @pub { f }
     (f, _) = (x -> boom x, 0)
 end
@@ -8060,7 +8075,7 @@ m.f 41
     //      mutual recursion inside `mod` (`m.f 41 == 42`),
     //      `__StdMapPathModule` + `Same` consistent `Int`,
     //      effectful `Eff-Boom` inside `mod` under `handle`,
-    //      and first-class polymorphic `m = mod do @pub { x }; x = None end`.
+    //      and first-class polymorphic `m = module do @pub { x }; x = None end`.
     for (label, code) in [
         (
             "R8-A-C1 Repro 1 positive runtime control (destructuring inside mod)",
@@ -8071,7 +8086,7 @@ end
 impl Boom for Int do
     boom = x -> x + 1
 end
-m = mod do
+m = module do
     @pub { f }
     (f, _) = (x -> boom x, 0)
 end
@@ -8087,7 +8102,7 @@ end
 impl Boom for Int do
     boom = x -> x + 1
 end
-m = mod do
+m = module do
     @pub { f }
     f = x -> g x
     g = x -> boom x
@@ -8105,7 +8120,7 @@ end
 impl Same for [Wrap[a], Wrap[a]] do
     cast = x -> x
 end
-m = mod do
+m = module do
     @pub { f }
     @pub use std.map.{ assoc-in }
     (f, _) = (x -> (cast (Wrap { v = x })).v, 0)
@@ -8127,7 +8142,7 @@ impl Eff-Boom for Int can Tick do
         x + 1
     end
 end
-m = mod do
+m = module do
     @pub { f }
     (f, _) = (x -> eff-boom x, 0)
 end
@@ -8141,7 +8156,7 @@ end
         (
             "R8-B-C2 positive control (first-class polymorphic module record)",
             r#"
-m = mod do
+m = module do
     @pub { x }
     x = None
 end
@@ -8537,7 +8552,7 @@ end
         (
             "R9-B-C2 mut mod constrained fn",
             r#"
-mut m = mod do
+mut m = module do
     @pub { f }
     f = x -> to-string x
 end
@@ -8557,7 +8572,7 @@ impl Boom for Int can Boom-Eff do
         x
     end
 end
-mut m = mod do
+mut m = module do
     @pub { f }
     f = x -> boom x
 end
@@ -8568,7 +8583,7 @@ pure-k 1
         (
             "R9-B-C2 mut mod exported trait method",
             r#"
-mut m = mod do
+mut m = module do
     @pub { Foo, foo }
     trait Foo[a] = do
         foo :: a -> String
@@ -8583,7 +8598,7 @@ m.foo 1
         (
             "R9-B-C2 identity-function projection on constrained mod",
             r#"
-m = mod do
+m = module do
     @pub { f }
     f = x -> to-string x
 end
@@ -8594,7 +8609,7 @@ id = x -> x
         (
             "R9-B-C2 tuple-projected constrained mod",
             r#"
-m = mod do
+m = module do
     @pub { f }
     f = x -> to-string x
 end
@@ -8604,7 +8619,7 @@ end
         (
             "R9-B-C2 record-to-map on constrained mod",
             r#"
-m = mod do
+m = module do
     @pub { f }
     f = x -> to-string x
 end
@@ -8614,9 +8629,9 @@ record-to-map m
         (
             "R9-B-C2 mut outer mod with nested constrained submod",
             r#"
-mut m = mod do
+mut m = module do
     @pub { sub }
-    sub = mod do
+    sub = module do
         @pub { f }
         f = x -> to-string x
     end
@@ -8627,9 +8642,9 @@ m.sub.f 1
         (
             "R9-B-C2 mut alias of nested constrained submod",
             r#"
-m = mod do
+m = module do
     @pub { sub }
-    sub = mod do
+    sub = module do
         @pub { f }
         f = x -> to-string x
     end
@@ -8711,7 +8726,7 @@ f = x -> to-string x
         let got_str: String = Host::sandbox(100_000)
             .eval_str_as(
                 r#"
-m = mod do
+m = module do
     @pub { f }
     f = x -> to-string x
 end
@@ -8724,7 +8739,7 @@ m.f 1
         let got_int: i64 = Host::sandbox(100_000)
             .eval_str_as(
                 r#"
-mut m = mod do
+mut m = module do
     @pub { g }
     g = x -> x + 1
 end
@@ -8770,7 +8785,7 @@ _ = ["a", ..x]
         (
             "R10-M1 imported ADT payload referencing contracted Pos",
             r#"
-m = mod do
+m = module do
     @pub { Wrap }
     type Wrap = | Mk Pos
     type Pos = Int where (n -> n > 0)
@@ -8896,7 +8911,7 @@ end
 "#;
         let hom_bad = format!(
             r#"{hom_prefix}
-bad = mod do
+bad = module do
     @pub {{ z }}
     z = "not-int"
 end
@@ -8915,11 +8930,11 @@ g (bad, bad, 0)
         );
         let hom_ok = format!(
             r#"{hom_prefix}
-ok1 = mod do
+ok1 = module do
     @pub {{ c }}
     c = 10
 end
-ok2 = mod do
+ok2 = module do
     @pub {{ c }}
     c = 20
 end
@@ -8973,7 +8988,7 @@ end
             ),
             (
                 "R10-C1 exported g homogeneous mismatch",
-                "use r10_c1_a\nbad = mod do\n    @pub { z }\n    z = \"bad\"\nend\nr10_c1_a.g (bad, bad, 0)\n",
+                "use r10_c1_a\nbad = module do\n    @pub { z }\n    z = \"bad\"\nend\nr10_c1_a.g (bad, bad, 0)\n",
             ),
         ] {
             let mod_b = Module::from_parts(Source::named(b_src, "r10_c1_b.kk"), vec![mod_a.clone()]);
@@ -8991,11 +9006,11 @@ end
                 r#"
 use r10_c1_a
 record BothAB = { a :: Int, b :: Int }
-ok1 = mod do
+ok1 = module do
     @pub { c }
     c = 10
 end
-ok2 = mod do
+ok2 = module do
     @pub { c }
     c = 20
 end
@@ -9243,11 +9258,11 @@ f = (r, xs) -> do
     _ = tag r2 xs
     r2
 end
-m1 = mod do
+m1 = module do
     @pub { x }
     x = 1
 end
-m2 = mod do
+m2 = module do
     @pub { x }
     x = "hi"
 end

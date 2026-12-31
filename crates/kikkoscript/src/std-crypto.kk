@@ -5,9 +5,9 @@
 ;;;; and zeroize-on-drop `Secret-Bytes` helpers. Lazily loaded when a script
 ;;;; references `std.crypto`.
 
-std = mod do
+std = module do
     @pub { crypto }
-    crypto = mod do
+    crypto = module do
         @pub {
             c-sha256 as sha256,
             c-sha256-hex as sha256-hex,

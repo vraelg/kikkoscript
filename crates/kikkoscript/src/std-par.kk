@@ -6,9 +6,9 @@
 ;;;; locally with `on-effect` for deterministic single-threaded testing.
 effect Par-Map
 
-std = mod do
+std = module do
     @pub { par }
-    par = mod do
+    par = module do
         @pub { Par-Map, p-map as map, p-filter as filter, p-flat-map as flat-map }
 
         ;;; Applies a strictly pure function `f` to every element of `xs` across

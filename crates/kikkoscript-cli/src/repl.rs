@@ -327,15 +327,17 @@ mod tests {
         assert!(is_balanced("\"hello ${\"world\"}\""));
         assert!(!is_balanced("\"hello ${\"world\""));
         assert!(!is_balanced("\"hello ${1 + (2\""));
-        // Multi-quote strings (`"""..."""`, `'''...'''`), `${= expr =}`, `/regex/`, `#:ns{...}`
+        // Multi-quote strings (`"""..."""`, `'''...'''`), `${= expr =}`, `/regex/`, `#(...)`
         assert!(!is_balanced("doc = '''\n    line 1\n"));
         assert!(is_balanced("doc = '''\n    line 1\n    '''\n"));
         assert!(!is_balanced("doc = \"\"\"\n    val = ${1 + 2}\n"));
         assert!(is_balanced("doc = \"\"\"\n    val = ${1 + 2}\n    \"\"\"\n"));
         assert!(!is_balanced("s = \"\"\"\" line 1\n"));
         assert!(is_balanced("s = \"\"\"\" line 1\n\"\"\"\""));
-        assert!(!is_balanced("cfg = #:db{ :host \"a\"\n"));
-        assert!(is_balanced("cfg = #:db{ :host \"a\"\n :port 5432 }"));
+        assert!(!is_balanced("inc = #(% + 1\n"));
+        assert!(is_balanced("inc = #(% + 1)"));
+        assert!(!is_balanced("f = #(do % + 1\n"));
+        assert!(is_balanced("f = #(do % + 1\nend)"));
         assert!(is_balanced("xs = [1, #_(2 + 3), 4]"));
         assert!(!is_balanced("pat = /:i cat"));
         assert!(is_balanced("pat = /:i cat/"));

@@ -13,9 +13,9 @@ record Int-Range = {
     hi :: Int,
 }
 
-std = mod do
+std = module do
     @pub { pred }
-    pred = mod do
+    pred = module do
         @pub {
             Accepts, accepts, matches,
             in-range, eq-to, not-eq, one-of,

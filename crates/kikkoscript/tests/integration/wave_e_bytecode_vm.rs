@@ -76,11 +76,19 @@ sum-to = n acc -> if n == 0 do acc else sum-to (n - 1) (acc + n) end
 p1 = add3 1
 p2 = add3 1 2
 g = sum-to 5
-([add3 1 2 3, p1 2 3, p2 3, (add3 1) 2 3, g 10], (p1 == (add3 1), p1 == (add3 2)))
+[add3 1 2 3, p1 2 3, p2 3, (add3 1) 2 3, g 10]
 "#;
-    let res: (Vec<i64>, (bool, bool)) =
-        Host::sandbox(500_000).eval_str_as(src).expect("PAP eval");
-    assert_eq!(res, (vec![321, 321, 321, 321, 25], (true, false)));
+    let res: Vec<i64> = Host::sandbox(500_000).eval_str_as(src).expect("PAP eval");
+    assert_eq!(res, vec![321, 321, 321, 321, 25]);
+
+    // Comparing closures / PAPs with `==` is statically rejected by `trait Eq`.
+    let pap_eq_err = Host::sandbox(500_000)
+        .eval_str("add3 = a b c -> a + b + c\np1 = add3 1\np1 == (add3 1)")
+        .expect_err("comparing closures/PAPs with == must be statically rejected");
+    assert!(
+        format!("{pap_eq_err}").contains("Eq"),
+        "expected Eq error on closure equality, got: {pap_eq_err}"
+    );
 
     // Host::call_fn works incrementally across multi-arg closures via PAPs.
     let mut host = Host::sandbox(500_000);

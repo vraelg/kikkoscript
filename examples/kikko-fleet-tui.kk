@@ -269,7 +269,7 @@ run-headless-demo = () -> do
     }
 end
 
-mod do
+module do
     @pub { run-demo, run-with-queue }
     run-demo = () -> run-headless-demo ()
     run-with-queue = (no-color, hosts, queue, on-tick) -> run-fleet-tui-with-queue no-color hosts queue on-tick

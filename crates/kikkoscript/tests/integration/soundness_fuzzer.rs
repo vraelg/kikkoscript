@@ -913,16 +913,15 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
             ));
 
             let n = arms.len();
-            let sig_arms: Vec<String> = arms
+            let sig_lines: String = arms
                 .iter()
-                .map(|(dom, _, _, out)| format!("({} -> {})", dom, out))
+                .map(|(dom, _, _, out)| format!("multi-fn :: {} -> {}\n", dom, out))
                 .collect();
-            let sig = format!("([&] {})", sig_arms.join(" "));
 
             // Property 1: Valid multi-dispatch definition compiles, passes CFG
             // verifier, checks every witness against its exact singleton output
             // type, and evaluates at runtime to those exact outputs.
-            let mut valid_src = format!("multi-fn :: {} = x -> match x do\n", sig);
+            let mut valid_src = format!("{}multi-fn = x -> match x do\n", sig_lines);
             for (_, pat, _, out) in &arms {
                 valid_src.push_str(&format!("    | {} -> {}\n", pat, out));
             }
@@ -953,7 +952,7 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
             // Property 2: Adversarial mutation of any arm MUST be rejected and
             // pinpoint that exact intersection arm (`Intersection arm (bad+1) of n`).
             let bad_idx = spec.mutate_arm % n;
-            let mut mutated_src = format!("multi-fn :: {} = x -> match x do\n", sig);
+            let mut mutated_src = format!("{}multi-fn = x -> match x do\n", sig_lines);
             for (idx, (_, pat, _, out)) in arms.iter().enumerate() {
                 if idx == bad_idx {
                     if spec.delete_arm_mutation && bad_idx + 1 < n {
@@ -988,7 +987,7 @@ fn proptest_castagna_arbitrary_arity_multi_dispatch() {
             );
 
             // Property 3: Out-of-domain call (`()`) MUST be rejected statically.
-            let mut bad_call_src = format!("multi-fn :: {} = x -> match x do\n", sig);
+            let mut bad_call_src = format!("{}multi-fn = x -> match x do\n", sig_lines);
             for (_, pat, _, out) in &arms {
                 bad_call_src.push_str(&format!("    | {} -> {}\n", pat, out));
             }

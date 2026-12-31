@@ -1,7 +1,7 @@
 //! Separate module compilation, content-addressed [`ModuleCache`] execution,
 //! and verified O(modules) bytecode linking.
 //!
-//! Each compiled module (including `prelude.kk`, all 19 `std-*.kk` modules,
+//! Each compiled module (including `prelude.kk`, all 20 `std-*.kk` modules,
 //! and sibling `.kk` files in a multi-file [`Module`] tree) compiles
 //! independently against its dependencies' [`ModuleInterface`]s into a
 //! [`CompiledModule`] (`interface` + parameterized `init_lambda: Arc<Lambda>`).
@@ -26,13 +26,16 @@ use crate::{
     compiler::{
         collect_top_level_uses_from_tree, compile_sst, elaborate, hidden_mod_name,
         interface::{
-            grammar_rules_cost_capped, grammar_str_cost, CompiledModule,
-            ExternalModuleGrammars, ModuleCache, ModuleGrammarSchemas, ModuleId, ModuleInterface,
-            PortableModuleShape, PortableTypeDef, PortableTypeExpr, DEP_PARAM_PREFIX,
-            MAX_GRAMMAR_SCHEMA_BUDGET,
+            grammar_rules_cost_capped, grammar_str_cost, CompileKey, CompiledModule,
+            ExternalModuleGrammars, InterfaceHash, ModuleCache, ModuleGrammarSchemas, ModuleId,
+            ModuleInterface, PortableModuleShape, PortableTypeDef, PortableTypeExpr,
+            DEP_PARAM_PREFIX, MAX_GRAMMAR_SCHEMA_BUDGET,
         },
         sst_contains_decimal, sst_contains_trait_or_impl,
-        unify::{ExternalCheckOptions, ExternalDep, ExtractModuleSpec, TypedSideTable},
+        unify::{
+            analyze_sst_mut_profile, ExternalCheckOptions, ExternalDep, ExtractModuleSpec,
+            TypedSideTable,
+        },
         Compiler, Desugarer, Expander, HoistMeta, Hoister, Lexer, MacroModule, Parser, Reader,
         Syntax, Unifier,
     },
@@ -222,7 +225,17 @@ fn ast_triggers_open_dep_runtime(
             | Base::TypeDecl(_)
             | Base::TypeAscribe(_, _) => true,
             Base::BinOp(crate::construct::tree::BinOp::SmartMatch, _, _) => true,
+            Base::BinOp(
+                crate::construct::tree::BinOp::Equal | crate::construct::tree::BinOp::NotEqual,
+                l,
+                r,
+            ) => {
+                view.has_custom_eq_impls
+                    || ast_triggers_open_dep_runtime(&l.item, view, depth + 1)
+                    || ast_triggers_open_dep_runtime(&r.item, view, depth + 1)
+            }
             Base::Lit(crate::common::Lit::Decimal(_)) => true,
+            Base::NominalRecordDefaults(_, _) => true,
             Base::NominalRecord(name, fs) => {
                 view.has_contracts
                     || view.contains_contract_name(name)
@@ -1019,7 +1032,9 @@ fn sibling_dep_referenced_in_module(
                         push_node!(&x.item, nd);
                     }
                 }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                Base::Record(fs)
+                | Base::NominalRecord(_, fs)
+                | Base::NominalRecordDefaults(_, fs) => {
                     for (_, v) in fs {
                         push_node!(&v.item, nd);
                     }
@@ -1221,7 +1236,9 @@ fn std_bundle_dep_has_escaping_mut_factory(
                         push_node!(&x.item, nd);
                     }
                 }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                Base::Record(fs)
+                | Base::NominalRecord(_, fs)
+                | Base::NominalRecordDefaults(_, fs) => {
                     for (_, v) in fs {
                         push_node!(&v.item, nd);
                     }
@@ -1325,6 +1342,20 @@ pub(crate) fn compile_module_unit_front(
         is_builtin_std,
         &[],
     );
+    let dep_iface_hashes: Vec<(&str, InterfaceHash)> = deps
+        .iter()
+        .map(|d| (d.param_name.as_str(), d.interface.interface_hash))
+        .collect();
+    let compile_key = CompileKey::compute(
+        canonical_name,
+        source.contents.as_bytes(),
+        &dep_iface_hashes,
+        as_file_module,
+        allow_user_macros,
+        is_builtin_std,
+        &[],
+    );
+    let provenance_id = ModuleId::provenance_for(canonical_name, as_file_module, is_builtin_std);
 
     let tree = match pre_read_tree {
         Some(t) => t,
@@ -1374,7 +1405,7 @@ pub(crate) fn compile_module_unit_front(
     let (sst, scope, meta, shape_opt) =
         Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
     let mut shape = shape_opt.unwrap_or_default();
-    shape.qualify_local_origins(&mod_id.to_hex());
+    shape.qualify_local_origins(&provenance_id.to_hex());
 
     let deps_have_escaping_mut_factory = active_dep_indices.iter().any(|&i| {
         let dep = &deps[i];
@@ -1400,7 +1431,7 @@ pub(crate) fn compile_module_unit_front(
         &sst,
         &meta,
         ExternalCheckOptions {
-            module_id: Some(mod_id),
+            module_id: Some(provenance_id),
             global_tys: &BTreeMap::new(),
             host_effect_sigs: &BTreeMap::new(),
             external_deps: &external_deps,
@@ -1408,6 +1439,8 @@ pub(crate) fn compile_module_unit_front(
             enable_side_table: false,
             extract_module: Some(ExtractModuleSpec {
                 id: mod_id,
+                compile_key,
+                provenance_id,
                 canonical_name: canonical_name.to_string(),
                 dep_order,
                 macros: exported_macros,
@@ -1705,16 +1738,19 @@ fn emit_arg_from_locals(
 struct ElabNamesView<'a> {
     deps: &'a [DepInput<'a>],
     has_contracts: bool,
+    has_custom_eq_impls: bool,
     has_any_name: bool,
 }
 
 impl<'a> ElabNamesView<'a> {
     fn new(deps: &'a [DepInput<'a>]) -> Self {
         let mut has_contracts = false;
+        let mut has_custom_eq_impls = false;
         let mut has_any_name = false;
         for dep in deps {
             let s = &dep.interface.elab_summary;
             has_contracts |= s.has_contracts;
+            has_custom_eq_impls |= s.has_custom_eq_impls;
             if !s.open_names.is_empty()
                 || !s.nested_field_names.is_empty()
                 || !s.contract_names.is_empty()
@@ -1726,13 +1762,14 @@ impl<'a> ElabNamesView<'a> {
         Self {
             deps,
             has_contracts,
+            has_custom_eq_impls,
             has_any_name,
         }
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        !self.has_contracts && !self.has_any_name
+        !self.has_contracts && !self.has_custom_eq_impls && !self.has_any_name
     }
 
     #[inline]
@@ -1825,10 +1862,20 @@ fn sst_uses_elab_names(
                     || sst_uses_elab_names(&r.item, imported_elab_syms, view)
             }
             Base::BinOp(crate::construct::tree::BinOp::SmartMatch, _, _) => true,
+            Base::BinOp(
+                crate::construct::tree::BinOp::Equal | crate::construct::tree::BinOp::NotEqual,
+                l,
+                r,
+            ) => {
+                view.has_custom_eq_impls
+                    || sst_uses_elab_names(&l.item, imported_elab_syms, view)
+                    || sst_uses_elab_names(&r.item, imported_elab_syms, view)
+            }
             Base::BinOp(_, l, r) | Base::Call(l, r) => {
                 sst_uses_elab_names(&l.item, imported_elab_syms, view)
                     || sst_uses_elab_names(&r.item, imported_elab_syms, view)
             }
+            Base::NominalRecordDefaults(_, _) => true,
             Base::NominalRecord(name, fs) => {
                 view.has_contracts
                     || view.contains_contract_name(name)
@@ -2115,9 +2162,10 @@ fn sst_references_any_symbol(sst: &SST, targets: &HashSet<UniqueSymbol>) -> bool
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 xs.iter().any(|x| sst_references_any_symbol(&x.item, targets))
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => fs
-                .iter()
-                .any(|(_, v)| sst_references_any_symbol(&v.item, targets)),
+            Base::Record(fs) | Base::NominalRecord(_, fs) | Base::NominalRecordDefaults(_, fs) => {
+                fs.iter()
+                    .any(|(_, v)| sst_references_any_symbol(&v.item, targets))
+            }
             Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
                 sst_references_any_symbol(&b.item, targets)
                     || fs
@@ -2241,7 +2289,7 @@ fn prune_unused_pure_deps(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_unit_with_deps<'a>(
     user_ast: Spanned<AST>,
-    mut symbols: HashMap<String, SharedSymbol>,
+    symbols: HashMap<String, SharedSymbol>,
     deps: &'a [DepInput<'a>],
     dep_link_builder: DepLinkBuilder<'_>,
     host_global_names: &[String],
@@ -2249,6 +2297,34 @@ pub(crate) fn compile_unit_with_deps<'a>(
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
     run_typecheck: bool,
 ) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
+    let (linked, inferred, _) = compile_unit_with_deps_detailed(
+        user_ast,
+        symbols,
+        deps,
+        dep_link_builder,
+        host_global_names,
+        global_tys,
+        host_effect_sigs,
+        run_typecheck,
+    )?;
+    Ok((linked, inferred))
+}
+
+/// Single-pass variant of [`compile_unit_with_deps`] that additionally computes
+/// whether top-level initialization of this entry unit or any linked dependency
+/// allocates module-level mutable state (`has_module_init_mut`).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_unit_with_deps_detailed<'a>(
+    user_ast: Spanned<AST>,
+    mut symbols: HashMap<String, SharedSymbol>,
+    deps: &'a [DepInput<'a>],
+    dep_link_builder: DepLinkBuilder<'_>,
+    host_global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+    run_typecheck: bool,
+) -> Result<(Arc<Lambda>, Option<InferredType>, bool), Syntax> {
     let user_span = user_ast.span.clone();
     let (
         wrapped_ast,
@@ -2270,6 +2346,39 @@ pub(crate) fn compile_unit_with_deps<'a>(
     let cst = Desugarer::desugar(wrapped_ast)?;
     let (sst, scope, meta, _) =
         Hoister::hoist_with_external_shapes(cst, symbols, external_shapes, has_outer)?;
+
+    let root_mut_profile = if has_outer {
+        if let SST::ScopedLambda(outer) = &sst.item {
+            analyze_sst_mut_profile(&outer.body.item, &outer.scope, &meta.mutable_symbols, false)
+        } else {
+            analyze_sst_mut_profile(&sst.item, &scope, &meta.mutable_symbols, false)
+        }
+    } else {
+        analyze_sst_mut_profile(&sst.item, &scope, &meta.mutable_symbols, false)
+    };
+    let deps_have_module_init_mut = active_dep_indices
+        .iter()
+        .any(|&i| !deps[i].interface.is_builtin_std && deps[i].interface.has_module_init_mut);
+    let deps_have_escaping_mut_factory = active_dep_indices.iter().any(|&i| {
+        let dep = &deps[i];
+        if matches!(dep.kind, DepBindingKind::StdRoot { .. }) {
+            std_bundle_dep_has_escaping_mut_factory(
+                &sst,
+                &meta.symbol_names,
+                &dep.param_name,
+                dep.interface,
+            )
+        } else if matches!(dep.kind, DepBindingKind::SiblingMod { .. }) {
+            dep.interface.has_escaping_mut_factory
+                && sibling_dep_referenced_in_module(&sst, &meta.symbol_names, &dep.param_name)
+        } else {
+            dep.interface.has_escaping_mut_factory
+        }
+    });
+    let has_module_init_mut = root_mut_profile.direct_init_mut
+        || deps_have_module_init_mut
+        || (root_mut_profile.init_executes_call
+            && (root_mut_profile.has_escaping_mut_factory || deps_have_escaping_mut_factory));
 
     let ext_needs_traits = !run_typecheck
         && sst_references_external_trait_or_contract(&sst.item, &meta, deps, has_outer, rebind_count);
@@ -2351,7 +2460,7 @@ pub(crate) fn compile_unit_with_deps<'a>(
         host_global_names.len(),
         &user_span,
     )?;
-    Ok((linked, inferred))
+    Ok((linked, inferred, has_module_init_mut))
 }
 
 /// Type-checks a user `AST` against pre-compiled external dependencies without
@@ -2446,6 +2555,17 @@ impl<'a> PreReadModule<'a> {
                     child.source().path_display()
                 ))
             })?;
+            if name.is_empty()
+                || name.contains('.')
+                || name.contains('/')
+                || name.contains('\\')
+                || name.contains('\0')
+            {
+                return Err(Syntax::error_no_note(&format!(
+                    "Invalid child module name `{}`: module path segments must not be empty or contain `.`, `/`, `\\`, or NUL",
+                    name
+                )));
+            }
             if !seen.insert(name.clone()) {
                 return Err(Syntax::error_no_note(&format!(
                     "Duplicate child module name `{}` (both `{}.kk` and `{}/main.kk` exist)",
@@ -2487,14 +2607,17 @@ impl<'a> PreReadModule<'a> {
 
 fn collect_tree_idents(tree: &TokenTree, out: &mut HashSet<String>) {
     match tree {
-        TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+        TokenTree::Block(lines) | TokenTree::Brace(lines) => {
             for line in lines {
                 for tok in &line.item {
                     collect_tree_idents(&tok.item, out);
                 }
             }
         }
-        TokenTree::Set(items) | TokenTree::List(items) | TokenTree::Form(items) => {
+        TokenTree::Set(items)
+        | TokenTree::List(items)
+        | TokenTree::Form(items)
+        | TokenTree::FnForm(items) => {
             for tok in items {
                 collect_tree_idents(&tok.item, out);
             }
@@ -2502,7 +2625,7 @@ fn collect_tree_idents(tree: &TokenTree, out: &mut HashSet<String>) {
         TokenTree::Iden(s) | TokenTree::Label(s) => {
             out.insert(s.clone());
         }
-        TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
+        TokenTree::Op(_, _) | TokenTree::Lit(_) | TokenTree::Placeholder(_) => {}
     }
 }
 
@@ -2702,6 +2825,33 @@ pub(crate) fn compile_module_tree_separate(
     host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
     cache: Option<&mut ModuleCache>,
 ) -> Result<(Arc<Lambda>, Option<InferredType>), Syntax> {
+    let (lambda, inferred, _) = compile_module_tree_separate_detailed(
+        module,
+        use_prelude,
+        allow_user_macros,
+        run_typecheck,
+        host_global_names,
+        global_tys,
+        host_effect_sigs,
+        cache,
+    )?;
+    Ok((lambda, inferred))
+}
+
+/// Single-pass variant of [`compile_module_tree_separate`] that also returns
+/// `has_module_init_mut` across the root unit and all linked dependencies.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_module_tree_separate_detailed(
+    module: &Module,
+    use_prelude: bool,
+    allow_user_macros: bool,
+    run_typecheck: bool,
+    host_global_names: &[String],
+    global_tys: &BTreeMap<String, Ty>,
+    host_effect_sigs: &BTreeMap<String, (Ty, Ty)>,
+    cache: Option<&mut ModuleCache>,
+) -> Result<(Arc<Lambda>, Option<InferredType>, bool), Syntax> {
     let mut local_cache = ModuleCache::new();
     let cache = cache.unwrap_or(&mut local_cache);
 
@@ -2742,7 +2892,7 @@ pub(crate) fn compile_module_tree_separate(
         crate::prelude::build_inherited_macros(prelude_mod.as_deref(), &std_mods);
 
     // Compile all child modules separately in topological order, caching each by
-    // content-addressed `ModuleId`.
+    // early-cutoff `CompileKey` and indexing linked implementations by `ModuleId`.
     let mut sibling_macros = base_macros.clone();
     let mut compiled_siblings: Vec<(String, Arc<CompiledModule>)> = Vec::new();
     compile_children_separate(
@@ -2808,7 +2958,7 @@ pub(crate) fn compile_module_tree_separate(
             Ok((builder.finish(), entry_locals, linked_init_effects))
         };
 
-    compile_unit_with_deps(
+    compile_unit_with_deps_detailed(
         root_ast,
         root_symbols,
         &deps,
@@ -2818,6 +2968,22 @@ pub(crate) fn compile_module_tree_separate(
         host_effect_sigs,
         run_typecheck,
     )
+}
+
+fn rebind_dep_order_for_deps(
+    cached_dep_order: &[(String, ModuleId)],
+    deps: &[DepInput<'_>],
+) -> Option<Vec<(String, ModuleId)>> {
+    let mut dep_id_by_param: HashMap<&str, ModuleId> = HashMap::new();
+    for d in deps {
+        dep_id_by_param.insert(d.param_name.as_str(), d.interface.id);
+    }
+    let mut rebound = Vec::with_capacity(cached_dep_order.len());
+    for (param_name, _) in cached_dep_order {
+        let cur_id = *dep_id_by_param.get(param_name.as_str())?;
+        rebound.push((param_name.clone(), cur_id));
+    }
+    Some(rebound)
 }
 
 #[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
@@ -2979,10 +3145,52 @@ fn compile_children_separate(
             false,
             &[],
         );
+        let dep_iface_hashes: Vec<(&str, InterfaceHash)> = deps
+            .iter()
+            .map(|d| (d.param_name.as_str(), d.interface.interface_hash))
+            .collect();
+        let compile_key = CompileKey::compute(
+            &canonical,
+            node.module.source().contents.as_bytes(),
+            &dep_iface_hashes,
+            true,
+            allow_user_macros,
+            false,
+            &[],
+        );
 
-        let (compiled, is_verified) = if let Some((hit, verified)) = cache.get_with_verified(&mod_id)
-        {
-            (hit, verified)
+        let cached_hit = match cache.lookup_by_compile_key_with_verified(&compile_key) {
+            Some((hit, verified)) if hit.interface.id == mod_id => {
+                cache.record_hit(false);
+                Some((hit, verified))
+            }
+            Some((hit, verified)) => {
+                if let Some(rebound_dep_order) =
+                    rebind_dep_order_for_deps(&hit.interface.dep_order, &deps)
+                {
+                    let mut rebound_iface = hit.interface.clone();
+                    rebound_iface.rebind_ids_for_cache_hit(mod_id, rebound_dep_order);
+                    let rebound = Arc::new(CompiledModule {
+                        interface: rebound_iface,
+                        init_lambda: Arc::clone(&hit.init_lambda),
+                        init_effects: hit.init_effects.clone(),
+                    });
+                    cache.record_hit(true);
+                    cache.update_rebound_module(compile_key, Arc::clone(&rebound));
+                    Some((rebound, verified))
+                } else {
+                    cache.record_miss();
+                    None
+                }
+            }
+            None => {
+                cache.record_miss();
+                None
+            }
+        };
+
+        let (compiled, is_verified) = if let Some(hit) = cached_hit {
+            hit
         } else {
             let built = Arc::new(compile_module_unit(
                 Arc::clone(node.module.source()),
@@ -4737,7 +4945,7 @@ impl<'a> EffectWalkCtx<'a> {
                     )?;
                 }
             }
-            for (c_trait_name, c_ty_param_indices, c_eff) in &impl_def.constraints {
+            for (c_trait_name, c_ty_param_indices, c_eff, _) in &impl_def.constraints {
                 self.debit()?;
                 let c_arg_tys: Vec<Ty> = c_ty_param_indices
                     .iter()
@@ -5716,7 +5924,7 @@ fn build_dep_inputs_from_ifaces<'a>(
 }
 
 struct FrontAnalysisState {
-    front_cache: HashMap<ModuleId, (Arc<ModuleInterface>, BTreeSet<EffectTag>)>,
+    front_cache: HashMap<CompileKey, (Arc<ModuleInterface>, BTreeSet<EffectTag>)>,
     all_by_id: HashMap<ModuleId, Arc<ModuleInterface>>,
     collected_init_effects: BTreeSet<EffectTag>,
     collected_child_ifaces: Vec<Arc<ModuleInterface>>,
@@ -5858,9 +6066,38 @@ fn compile_children_front_only(
             false,
             &[],
         );
+        let dep_iface_hashes: Vec<(&str, InterfaceHash)> = deps
+            .iter()
+            .map(|d| (d.param_name.as_str(), d.interface.interface_hash))
+            .collect();
+        let compile_key = CompileKey::compute(
+            &canonical,
+            node.module.source().contents.as_bytes(),
+            &dep_iface_hashes,
+            true,
+            allow_user_macros,
+            false,
+            &[],
+        );
 
-        let (iface, init_effs) = if let Some(hit) = state.front_cache.get(&mod_id) {
-            (Arc::clone(&hit.0), hit.1.clone())
+        let cached_front = state.front_cache.get(&compile_key).and_then(|hit| {
+            if hit.0.id == mod_id {
+                Some((Arc::clone(&hit.0), hit.1.clone(), false))
+            } else {
+                let rebound_dep_order = rebind_dep_order_for_deps(&hit.0.dep_order, &deps)?;
+                let mut rebound_iface = (*hit.0).clone();
+                rebound_iface.rebind_ids_for_cache_hit(mod_id, rebound_dep_order);
+                Some((Arc::new(rebound_iface), hit.1.clone(), true))
+            }
+        });
+
+        let (iface, init_effs) = if let Some((iface, effs, was_rebound)) = cached_front {
+            if was_rebound {
+                state
+                    .front_cache
+                    .insert(compile_key, (Arc::clone(&iface), effs.clone()));
+            }
+            (iface, effs)
         } else {
             let front = compile_module_unit_front(
                 Arc::clone(node.module.source()),
@@ -5877,7 +6114,7 @@ fn compile_children_front_only(
             let effs = front.init_effects;
             state
                 .front_cache
-                .insert(mod_id, (Arc::clone(&iface), effs.clone()));
+                .insert(compile_key, (Arc::clone(&iface), effs.clone()));
             (iface, effs)
         };
 
@@ -6349,6 +6586,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_missing"),
             origin: (ModuleId([1u8; 32]), String::from("Missing-Trait")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let report_trait =
             collect_package_effects(&unknown_trait_iface, &BTreeSet::new(), &[])
@@ -6405,6 +6644,7 @@ type Boxed = | Mk-Box Pos
                 String::from("inner"),
                 PortableTypeExpr::Named(String::from("Unknown-Box"), vec![pte_contra]),
             )],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -6446,6 +6686,7 @@ type Boxed = | Mk-Box Pos
                     }),
                 },
             )],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -6578,6 +6819,7 @@ type Boxed = | Mk-Box Pos
                     PortableTypeExpr::Named(String::from("Option"), vec![PortableTypeExpr::Var(1)]),
                 ),
             ],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -6737,6 +6979,7 @@ type Boxed = | Mk-Box Pos
                     },
                 ),
             ],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -6803,6 +7046,8 @@ type Boxed = | Mk-Box Pos
                 dict_field_name: format!("__impl_{}", trait_name),
                 origin: (ModuleId([5u8; 32]), String::from(trait_name)),
                 has_escape_sink: false,
+                is_canonical_eq: false,
+                has_canonical_eq_sig: false,
             });
             collect_package_effects(&iface, &BTreeSet::new(), &[])
                 .expect("collect_package_effects on flat has_fields trait")
@@ -6960,6 +7205,7 @@ type Boxed = | Mk-Box Pos
                     effects: None,
                 },
             )],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -6998,6 +7244,7 @@ type Boxed = | Mk-Box Pos
                     }),
                 },
             )],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -7025,6 +7272,7 @@ type Boxed = | Mk-Box Pos
                     ty: Box::new(PortableTypeExpr::Unit),
                 },
             )],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -7287,6 +7535,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_Sneaky_Alias"),
             origin: (ModuleId([6u8; 32]), String::from("Sneaky-Alias")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let rep_attach = collect_package_effects(&alias_iface, &BTreeSet::new(), &[])
             .expect("collect_package_effects on Sneaky-Alias");
@@ -7309,6 +7559,7 @@ type Boxed = | Mk-Box Pos
                 qualified_name: String::from("Holder@r6.1"),
                 param_count: 1,
                 fields: vec![(String::from("f"), PortableTypeExpr::Var(0))],
+                defaults: BTreeMap::new(),
                 is_opaque: false,
                 sealed: false,
                 contract_field_name: None,
@@ -7336,6 +7587,8 @@ type Boxed = | Mk-Box Pos
                 dict_field_name: format!("__impl_{}", trait_name),
                 origin: (ModuleId([7u8; 32]), String::from(trait_name)),
                 has_escape_sink: false,
+                is_canonical_eq: false,
+                has_canonical_eq_sig: false,
             });
             collect_package_effects(&iface, &BTreeSet::new(), &[])
                 .expect("collect_package_effects on Holder trait")
@@ -7580,6 +7833,7 @@ type Boxed = | Mk-Box Pos
                 ),
                 (String::from("other"), PortableTypeExpr::Var(1)),
             ],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -7677,6 +7931,7 @@ type Boxed = | Mk-Box Pos
             qualified_name: String::from("Holder-F@r7.1"),
             param_count: 1,
             fields: vec![(String::from("f"), PortableTypeExpr::Var(0))],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -7686,6 +7941,7 @@ type Boxed = | Mk-Box Pos
             qualified_name: String::from("Holder-G@r7.1"),
             param_count: 1,
             fields: vec![(String::from("g"), PortableTypeExpr::Var(0))],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -7908,6 +8164,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_Marker"),
             origin: (ModuleId([11u8; 32]), String::from("Marker")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let mut meter_ctx = EffectWalkCtx {
             iface_stack: Vec::new(),
@@ -8062,6 +8320,7 @@ type Boxed = | Mk-Box Pos
             qualified_name: String::from("Holder-F2@r7.1"),
             param_count: 1,
             fields: vec![(String::from("f"), PortableTypeExpr::Var(0))],
+            defaults: BTreeMap::new(),
             is_opaque: false,
             sealed: false,
             contract_field_name: None,
@@ -8116,6 +8375,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_Sneaky_Drop_Extract"),
             origin: (ModuleId([12u8; 32]), String::from("Sneaky-Drop-Extract")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let rep_drop_extract = collect_package_effects(&drop_extract_iface, &BTreeSet::new(), &[])
             .expect("collect_package_effects on Sneaky-Drop-Extract");
@@ -8235,6 +8496,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_Sneaky_External"),
             origin: (ModuleId([21u8; 32]), String::from("Sneaky-External")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let rep_unknown_cb =
             collect_package_effects(&unknown_cb_iface, &BTreeSet::new(), &[&prelude_iface])
@@ -8302,6 +8565,8 @@ type Boxed = | Mk-Box Pos
                     String::from("Sneaky-External-Extract"),
                 ),
                 has_escape_sink: false,
+                is_canonical_eq: false,
+                has_canonical_eq_sig: false,
             });
         let rep_unknown_extract =
             collect_package_effects(&unknown_extract_iface, &BTreeSet::new(), &[&prelude_iface])
@@ -8400,6 +8665,8 @@ type Boxed = | Mk-Box Pos
                 dict_field_name: String::from("__impl_Pure_Drop_Containers"),
                 origin: (ModuleId([23u8; 32]), String::from("Pure-Drop-Containers")),
                 has_escape_sink: false,
+                is_canonical_eq: false,
+                has_canonical_eq_sig: false,
             });
         let rep_pure_containers = collect_package_effects(
             &pure_drop_containers_iface,
@@ -8667,6 +8934,7 @@ type Boxed = | Mk-Box Pos
             trait_name: String::from("Cycle-A"),
             ty_vars: vec![TyVarId(0)],
             eff_var: None,
+            eq_sig_filter: crate::common::EqSigFilter::Any,
         });
         cyc_iface
             .value_schemes
@@ -8774,6 +9042,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_EffLoop"),
             origin: (ModuleId([21u8; 32]), String::from("Eff-Loop")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let eff_loop_report = collect_package_effects(&eff_loop_iface, &BTreeSet::new(), &[])
             .expect("recursive effect-parameterized trait cycle must terminate cleanly");
@@ -8830,6 +9100,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_Swap"),
             origin: (ModuleId([22u8; 32]), String::from("Swap")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let swap_report = collect_package_effects(&swap_iface, &BTreeSet::new(), &[])
             .expect("permuted multi-param trait cycle must terminate cleanly");
@@ -8898,6 +9170,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_M1T"),
             origin: (ModuleId([23u8; 32]), String::from("T")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let shadow_report = collect_package_effects(&shadow_root, &BTreeSet::new(), &[])
             .expect("distinct same-named traits must terminate cleanly");
@@ -8991,6 +9265,8 @@ type Boxed = | Mk-Box Pos
             dict_field_name: String::from("__impl_Host"),
             origin: (ModuleId([24u8; 32]), String::from("Host")),
             has_escape_sink: false,
+            is_canonical_eq: false,
+            has_canonical_eq_sig: false,
         });
         let unk_report = collect_package_effects(&unk_iface, &BTreeSet::new(), &[])
             .expect("unknown-trait negative constraint must terminate cleanly");

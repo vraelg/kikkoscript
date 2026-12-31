@@ -298,7 +298,7 @@ type Vault-Error =
     | Not-Found Vault-Fail
     | Rate-Limited Rate-Limit-Info
 
-vault = mod do
+vault = module do
     @pub { try-fetch, fetch }
 
     ;;; Layer 1: explicit Result API for callers who want Rust-style `match` handling.

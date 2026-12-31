@@ -188,7 +188,7 @@ pub(super) enum NegContainerRelation {
 }
 
 impl Unifier {
-    pub(super) fn peel_double_neg<'a>(&'a self, mut ty: &'a Ty) -> &'a Ty {
+    pub(in crate::compiler::unify) fn peel_double_neg<'a>(&'a self, mut ty: &'a Ty) -> &'a Ty {
         loop {
             let cur = self.prune_ty_ref(ty);
             if let Ty::Neg(inner) = cur {
@@ -337,7 +337,7 @@ impl Unifier {
                     let base_name = crate::common::nominal_display_name(n);
                     if matches!(
                         base_name,
-                        "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                        "UserData" | "Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read"
                     ) {
                         NegContainerRelation::Disjoint
                     } else {
@@ -542,7 +542,7 @@ impl Unifier {
         match &cond.item {
             SST::Base(Base::BinOp(op @ (BinOp::Equal | BinOp::NotEqual), left, right)) => {
                 let negated = matches!(op, BinOp::NotEqual);
-                if let (SST::Base(Base::Symbol(sym)), Some(lit_ty)) =
+                let candidate = if let (SST::Base(Base::Symbol(sym)), Some(lit_ty)) =
                     (&left.item, sst_singleton_ty(&right.item))
                 {
                     Some((*sym, lit_ty, negated))
@@ -552,7 +552,20 @@ impl Unifier {
                     Some((*sym, lit_ty, negated))
                 } else {
                     None
+                };
+                let (sym, lit_ty, negated) = candidate?;
+                if !self.is_canonical_eq_literal_ty(&lit_ty) {
+                    return None;
                 }
+                if let Some(dict) = self.traits.trait_plan.eq_sites.get(&cond.span.key()) {
+                    if !matches!(
+                        self.traits.trait_plan.resolve_dict(dict),
+                        super::super::DictExpr::CanonicalEq
+                    ) {
+                        return None;
+                    }
+                }
+                Some((sym, lit_ty, negated))
             }
             SST::Base(Base::Call(fun, arg))
                 if matches!(&fun.item, SST::Base(Base::Symbol(fn_sym)) if self.scopes.prelude_not_sym == Some(*fn_sym)) =>
@@ -2121,7 +2134,7 @@ impl Unifier {
                             let base_name = crate::common::nominal_display_name(name);
                             !matches!(
                                 base_name,
-                                "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                                "UserData" | "Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read"
                             )
                         }
                     };
@@ -2152,52 +2165,62 @@ impl Unifier {
                     }
                     Some(TypeDef::Record(_)) => false,
                     Some(TypeDef::Adt(adt)) => match pat {
-                        Pattern::Label(tag, inner_pat) => match adt.constructors.get(tag) {
-                            Some(Some(payload_te)) => {
-                                let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                                    return true;
-                                };
-                                self.portable_pat_can_match(
-                                    &inner_pat.item,
-                                    payload_te,
-                                    &rep_args,
-                                    depth + 1,
-                                    ctx,
-                                )
+                        Pattern::Label(tag, inner_pat) => {
+                            if (adt.is_opaque && adt.sealed) || adt.constructors.is_empty() {
+                                return true;
                             }
-                            Some(None) => true,
-                            None => false,
-                        },
+                            match adt.constructors.get(tag) {
+                                Some(Some(payload_te)) => {
+                                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
+                                        return true;
+                                    };
+                                    self.portable_pat_can_match(
+                                        &inner_pat.item,
+                                        payload_te,
+                                        &rep_args,
+                                        depth + 1,
+                                        ctx,
+                                    )
+                                }
+                                Some(None) => true,
+                                None => false,
+                            }
+                        }
                         Pattern::Record {
                             name: Some(cname),
                             fields: pat_fields,
                             ..
-                        } => match adt.constructors.get(cname) {
-                            Some(Some(crate::compiler::interface::PortableTypeExpr::Record {
-                                fields: ctor_fields,
-                                ..
-                            })) => {
-                                let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
-                                    return true;
-                                };
-                                pat_fields.iter().all(|(k, sub_p)| {
-                                    ctor_fields
-                                        .iter()
-                                        .find(|(ck, _)| ck == k)
-                                        .is_some_and(|(_, fte)| {
-                                            self.portable_pat_can_match(
-                                                &sub_p.item,
-                                                fte,
-                                                &rep_args,
-                                                depth + 1,
-                                                ctx,
-                                            )
-                                        })
-                                })
+                        } => {
+                            if (adt.is_opaque && adt.sealed) || adt.constructors.is_empty() {
+                                return true;
                             }
-                            Some(_) => true,
-                            None => false,
-                        },
+                            match adt.constructors.get(cname) {
+                                Some(Some(crate::compiler::interface::PortableTypeExpr::Record {
+                                    fields: ctor_fields,
+                                    ..
+                                })) => {
+                                    let Some(rep_args) = Self::rep_args_from_tys(args, ctx) else {
+                                        return true;
+                                    };
+                                    pat_fields.iter().all(|(k, sub_p)| {
+                                        ctor_fields
+                                            .iter()
+                                            .find(|(ck, _)| ck == k)
+                                            .is_some_and(|(_, fte)| {
+                                                self.portable_pat_can_match(
+                                                    &sub_p.item,
+                                                    fte,
+                                                    &rep_args,
+                                                    depth + 1,
+                                                    ctx,
+                                                )
+                                            })
+                                    })
+                                }
+                                Some(_) => true,
+                                None => false,
+                            }
+                        }
                         _ => false,
                     },
                     None => match pat {
@@ -2209,7 +2232,9 @@ impl Unifier {
                             let base_name = crate::common::nominal_display_name(name);
                             matches!(
                                 (base_name, tag.as_str()),
-                                ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
+                                ("Option", "Some" | "None")
+                                | ("Result", "Ok" | "Err")
+                                | ("Ordering", "LT" | "EQ" | "GT")
                             )
                         }
                         _ => false,
@@ -2333,7 +2358,7 @@ impl Unifier {
                 if matches!(pat, Pattern::Tuple(_) | Pattern::List { .. })
                     && matches!(
                         name.as_str(),
-                        "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                        "Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read"
                     )
                 {
                     return false;
@@ -2364,50 +2389,60 @@ impl Unifier {
                     }
                     Some(TypeDef::Record(_)) => false,
                     Some(TypeDef::Adt(adt)) => match pat {
-                        Pattern::Label(tag, inner_pat) => match adt.constructors.get(tag) {
-                            Some(Some(payload_te)) => {
-                                let resolved =
-                                    self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                                self.portable_pat_can_match(
-                                    &inner_pat.item,
-                                    payload_te,
-                                    &resolved,
-                                    depth + 1,
-                                    ctx,
-                                )
+                        Pattern::Label(tag, inner_pat) => {
+                            if (adt.is_opaque && adt.sealed) || adt.constructors.is_empty() {
+                                return true;
                             }
-                            Some(None) => true,
-                            None => false,
-                        },
+                            match adt.constructors.get(tag) {
+                                Some(Some(payload_te)) => {
+                                    let resolved =
+                                        self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
+                                    self.portable_pat_can_match(
+                                        &inner_pat.item,
+                                        payload_te,
+                                        &resolved,
+                                        depth + 1,
+                                        ctx,
+                                    )
+                                }
+                                Some(None) => true,
+                                None => false,
+                            }
+                        }
                         Pattern::Record {
                             name: Some(cname),
                             fields: pat_fields,
                             ..
-                        } => match adt.constructors.get(cname) {
-                            Some(Some(PortableTypeExpr::Record {
-                                fields: ctor_fields,
-                                ..
-                            })) => {
-                                let resolved =
-                                    self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
-                                pat_fields.iter().all(|(k, sub_p)| {
-                                    ctor_fields
-                                        .iter()
-                                        .find(|(ck, _)| ck == k)
-                                        .is_some_and(|(_, fte)| {
-                                            self.portable_pat_can_match(
-                                                &sub_p.item,
-                                                fte,
-                                                &resolved,
-                                                depth + 1,
-                                                ctx,
-                                            )
-                                        })
-                                })
+                        } => {
+                            if (adt.is_opaque && adt.sealed) || adt.constructors.is_empty() {
+                                return true;
                             }
-                            Some(_) => true,
-                            None => false,
-                        },
+                            match adt.constructors.get(cname) {
+                                Some(Some(PortableTypeExpr::Record {
+                                    fields: ctor_fields,
+                                    ..
+                                })) => {
+                                    let resolved =
+                                        self.resolve_portable_rep_args(nargs, args, depth + 1, ctx);
+                                    pat_fields.iter().all(|(k, sub_p)| {
+                                        ctor_fields
+                                            .iter()
+                                            .find(|(ck, _)| ck == k)
+                                            .is_some_and(|(_, fte)| {
+                                                self.portable_pat_can_match(
+                                                    &sub_p.item,
+                                                    fte,
+                                                    &resolved,
+                                                    depth + 1,
+                                                    ctx,
+                                                )
+                                            })
+                                    })
+                                }
+                                Some(_) => true,
+                                None => false,
+                            }
+                        }
                         _ => false,
                     },
                     None => match pat {
@@ -2416,7 +2451,9 @@ impl Unifier {
                             let base_name = crate::common::nominal_display_name(name);
                             matches!(
                                 (base_name, tag.as_str()),
-                                ("Option", "Some" | "None") | ("Result", "Ok" | "Err")
+                                ("Option", "Some" | "None")
+                                | ("Result", "Ok" | "Err")
+                                | ("Ordering", "LT" | "EQ" | "GT")
                             )
                         }
                         _ => false,
@@ -3209,7 +3246,7 @@ impl Unifier {
                     let base_name = crate::common::nominal_display_name(on);
                     !matches!(
                         base_name,
-                        "UserData" | "Option" | "Result" | "Json" | "II" | "Tcp-Read"
+                        "UserData" | "Option" | "Result" | "Ordering" | "Json" | "II" | "Tcp-Read"
                     )
                 }
             },
@@ -3294,6 +3331,7 @@ impl Unifier {
                         | "UserData"
                         | "Option"
                         | "Result"
+                        | "Ordering"
                         | "Json"
                         | "II"
                         | "Tcp-Read"
@@ -3392,7 +3430,11 @@ impl Unifier {
         }
     }
 
-    fn pat_record_matches_named(&self, pat_rec_name: Option<&str>, ty_name: &str) -> bool {
+    pub(super) fn pat_record_matches_named(
+        &self,
+        pat_rec_name: Option<&str>,
+        ty_name: &str,
+    ) -> bool {
         let Some(pn) = pat_rec_name else {
             return false;
         };
@@ -5259,7 +5301,7 @@ impl Unifier {
     /// Records outer type, constructor, and effect references appearing inside
     /// a match arm's pattern during REPL session dependency capture before any
     /// intersection-arm early skip can bypass `bind_pattern`.
-    fn record_session_pattern_deps(&mut self, root_pat: &Pattern<UniqueSymbol>) {
+    pub(super) fn record_session_pattern_deps(&mut self, root_pat: &Pattern<UniqueSymbol>) {
         if self.scopes.session_dep_capture_stack.is_empty() {
             return;
         }
@@ -5445,7 +5487,8 @@ impl Unifier {
                     | TypeExpr::LitBool(_)
                     | TypeExpr::LitInt(_)
                     | TypeExpr::LitString(_)
-                    | TypeExpr::LitKeyword(_) => {}
+                    | TypeExpr::LitKeyword(_)
+                    | TypeExpr::InferIntersection => {}
                 }
             }
         }

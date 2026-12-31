@@ -17,7 +17,7 @@ record Not-Found-Item = {
     item-id :: Int,
 }
 
-my-math = mod do
+my-math = module do
     @pub { base-10, sub-one, diff-pair }
     base-10 = 10
     sub-one = n->n - 1
@@ -186,7 +186,7 @@ record Open-Other = { x :: String, other :: Int }
 
 get-x = r -> r.x
 
-m = mod do
+m = module do
     @pub { id, pair }
     id = x -> x
     pair = x -> (x, x)
@@ -306,12 +306,12 @@ fn effect_row_inference_discharge_conditions_and_full_prelude() {
     // 1. Generative nominal effect isolation: handling `m1.Read` discharges
     //    ONLY `m1.Read`, leaving `m2.Read` in the residual effect row.
     let src_partial_discharge = r#"
-m1 = mod do
+m1 = module do
     @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
-m2 = mod do
+m2 = module do
     @pub { Read, get }
     effect Read
     get = () -> Read ()
@@ -326,12 +326,12 @@ end
 
     // Handling BOTH discharges everything -> pure `Int`
     let src_full_discharge = r#"
-m1 = mod do
+m1 = module do
     @pub { Read, get }
     effect Read
     get = () -> Read ()
 end
-m2 = mod do
+m2 = module do
     @pub { Read, get }
     effect Read
     get = () -> Read ()
@@ -731,7 +731,7 @@ s := s ~ "script"
     let scale_src = r#"
 record Counter = { count :: Int, tag :: String }
 xs = range 0 10000
-evens = filter (n -> n % 2 == 0) xs
+evens = filter (n -> n mod 2 == 0) xs
 
 bump = (n, rec) -> if n == 0 do
     rec
@@ -1221,7 +1221,7 @@ type Tree[a] =
     | Leaf a
     | Branch List[Tree[a]]
 
-fmt-mod = mod do
+fmt-mod = module do
     @pub { Describe, describe, shout-mod }
     trait Describe[a] = do
         describe :: a -> String
@@ -1711,7 +1711,7 @@ build = (n, acc) -> if n == 0 do acc else build (n - 1, [..acc, n]) end
 xs = build (2000, [])
 len = count xs
 rev = list-reverse xs
-evens = filter (x -> x % 2 == 0) rev
+evens = filter (x -> x mod 2 == 0) rev
 mapped = map (x -> x + 1) evens
 (len, count rev, count mapped, first mapped)
 "#;
@@ -1729,12 +1729,13 @@ mapped = map (x -> x + 1) evens
         ])
     );
 
-    // 2. Exact `Rat` `%` (truncating remainder, matching `Int`/`Float` `%`) and `**` (integer exponentiation + :std/zero-div)
+    // 2. Exact `Rat` `rem` / `mod` and `**` (integer exponentiation + :std/zero-div)
     let rat_ops = r#"
 a = rat 7 4
 b = 0.5
-r1 = a % b
-r2 = rat (-1) 4 % rat 1 2
+r1 = a rem b
+r2 = rat (-1) 4 rem rat 1 2
+r3 = rat (-1) 4 mod rat 1 2
 p1 = rat 2 3 ** rat 3 1
 p2 = rat 2 3 ** rat (-2) 1
 p0 = rat 5 7 ** rat 0 1
@@ -1744,6 +1745,7 @@ end
 (
     r1 == 0.25,
     r2 == rat (-1) 4,
+    r3 == rat 1 4,
     p1 == rat 8 27,
     p2 == rat 9 4,
     p0 == rat 1 1,
@@ -1751,10 +1753,11 @@ end
 )
 "#;
     let (closure, _) =
-        compile_with_prelude_checked(Source::source(rat_ops)).expect("Rat % and ** HM check");
+        compile_with_prelude_checked(Source::source(rat_ops)).expect("Rat rem/mod and ** HM check");
     assert_eq!(
         run(closure).unwrap(),
         Data::tuple(vec![
+            Data::Boolean(true),
             Data::Boolean(true),
             Data::Boolean(true),
             Data::Boolean(true),
@@ -2080,9 +2083,11 @@ f-ok = is-f64-array (f64-zeros 2) and not (is-f64-array [1.0])
 
 #[test]
 fn castagna_function_intersections_raku_reduce_singletons_negation_and_stress_suite() {
-    // 1. Two-arm exact singleton + negation dispatch (`A & B`, `not "a"`).
+    // 1. Two-arm exact singleton + negation dispatch (stacked overloads, `not "a"`).
     let two_arm = r#"
-is-a :: (("a" -> true) & ((String & not "a") -> false)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a = s ->
     match s do
         | "a" -> true
         | _   -> false
@@ -2107,7 +2112,9 @@ dyn-res :: Bool = apply-str is-a
 
     // Passing `is-a` where `String -> true` is required must fail.
     let bad_ho = r#"
-is-a :: (("a" -> true) & ((String & not "a") -> false)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a = s ->
     match s do
         | "a" -> true
         | _   -> false
@@ -2120,10 +2127,14 @@ needs-true is-a
         "passing String -> Bool intersection where String -> true is required must fail"
     );
 
-    // 2. Andrew's exact 4-arm Raku `[&]` snippet — BUGGY body missing Int handling:
+    // 2. Andrew's exact 4-arm snippet — BUGGY body missing Int handling:
     //    must fail specifically on arm 4 of 4 `(Int & not 0) -> true` and point
     //    its span directly at `false` on `| _ -> false`.
-    let buggy_four_arm = r#"is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+    let buggy_four_arm = r#"is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | _   -> false
@@ -2158,11 +2169,15 @@ needs-true is-a
         rendered
     );
 
-    // 3. Fixed 4-arm Raku `[&]` snippet — Idiom A (`| n if is-int n -> n != 0`),
+    // 3. Fixed 4-arm snippet — Idiom A (`| n if is-int n -> n != 0`),
     //    Idiom B (explicit `| 0 -> false | n if is-int n -> true`), and
     //    Idiom C (pure `if` chain with `is-string` and `s == "a"` / `s != 0`).
     let fixed_idiom_a = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | n if is-int n -> n != 0
@@ -2178,7 +2193,7 @@ check-union :: ((Int | String) -> Bool) = u -> is-a u
 (r1, r2, r3, r4, r5, check-union "a", check-union 0, check-union 9)
 "#;
     let (cl_a, _) = compile_with_prelude_checked(Source::source(fixed_idiom_a))
-        .expect("fixed 4-arm `[&]` with `n != 0` must typecheck");
+        .expect("fixed 4-arm stacked signature with `n != 0` must typecheck");
     assert_eq!(
         run(cl_a).unwrap(),
         Data::tuple(vec![
@@ -2194,7 +2209,11 @@ check-union :: ((Int | String) -> Bool) = u -> is-a u
     );
 
     let fixed_idiom_b = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | 0   -> false
@@ -2204,7 +2223,7 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
 (is-a "a", is-a "z", is-a 0, is-a 99)
 "#;
     let (cl_b, _) = compile_with_prelude_checked(Source::source(fixed_idiom_b))
-        .expect("fixed 4-arm `[&]` with explicit `0` arm must typecheck");
+        .expect("fixed 4-arm stacked signature with explicit `0` arm must typecheck");
     assert_eq!(
         run(cl_b).unwrap(),
         Data::tuple(vec![
@@ -2216,7 +2235,11 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
     );
 
     let fixed_idiom_c = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     if is-string s do
         s == "a"
     else
@@ -2225,7 +2248,7 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
 (is-a "a", is-a "z", is-a 0, is-a 99)
 "#;
     let (cl_c, _) = compile_with_prelude_checked(Source::source(fixed_idiom_c))
-        .expect("fixed 4-arm `[&]` with `if is-string` must typecheck");
+        .expect("fixed 4-arm stacked signature with `if is-string` must typecheck");
     assert_eq!(
         run(cl_c).unwrap(),
         Data::tuple(vec![
@@ -2238,7 +2261,11 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
 
     // Calling outside intersection domain (`Bool`) must fail with clean domain error.
     let bad_call_domain = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | n if is-int n -> n != 0
@@ -2259,7 +2286,11 @@ is-a true
     // 4. Stress Test 1 — Wrong constant `n != 1` instead of `n != 0`:
     //    must reject BOTH arm 3 (`0 != 1` is true) and arm 4 (`Int & not 0` includes 1 -> Bool).
     let wrong_const = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | n if is-int n -> n != 1
@@ -2280,7 +2311,11 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
     // 5. Stress Test 2 — Swapped polarity `n == 0` instead of `n != 0`:
     //    must fail on both arm 3 and arm 4.
     let swapped_op = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | n if is-int n -> n == 0
@@ -2299,7 +2334,11 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
     // 6. Stress Test 3 — Off-by-one singleton leak (`| 1 -> false` under `(Int & not 0) -> true`):
     //    diagnostic must narrow all the way down to `s : 1`.
     let off_by_one = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | 0   -> false
@@ -2322,7 +2361,11 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
     // 7. Stress Test 4 — Non-exhaustive match inside an intersection arm:
     //    forgetting `| _ -> false` leaves `String & not "a"` unhandled.
     let non_exhaustive = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | n if is-int n -> n != 0
@@ -2339,16 +2382,21 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
         ne_err
     );
 
-    // 8. Stress Test 5 — Overloaded multi-dispatch (`[&] (Int -> String) (String -> Int)`)
-    //    plus negative singletons, `[|]` union reduction, and De Morgan negation.
+    // 8. Stress Test 5 — Overloaded multi-dispatch (stacked `Int -> String` / `String -> Int`)
+    //    plus negative singletons, union types, and De Morgan negation.
     let multi_and_neg = r#"
-flip :: ([&] (Int -> String) (String -> Int)) = x ->
+flip :: Int -> String
+flip :: String -> Int
+flip = x ->
     match x do
         | n if is-int n -> to-string n
         | s if is-string s -> str-len s
     end
 
-sign-tag :: ([&] (0 -> "zero") (-1 -> "neg-one") (Int & not 0 & not -1 -> "other")) = n ->
+sign-tag :: 0 -> "zero"
+sign-tag :: -1 -> "neg-one"
+sign-tag :: (Int & not 0 & not -1) -> "other"
+sign-tag = n ->
     match n do
         | 0  -> "zero"
         | -1 -> "neg-one"
@@ -2358,7 +2406,7 @@ sign-tag :: ([&] (0 -> "zero") (-1 -> "neg-one") (Int & not 0 & not -1 -> "other
 a :: String = flip 42
 b :: Int = flip "hello"
 ok-bool :: Bool & not true = false
-ok-union :: ([|] "x" "y" "z") = "y"
+ok-union :: ("x" | "y" | "z") = "y"
 ok-demorgan :: String & not ("a" | "b") = "c"
 t0 :: "zero" = sign-tag 0
 tm1 :: "neg-one" = sign-tag (-1)
@@ -2366,7 +2414,7 @@ to :: "other" = sign-tag 7
 (a ~ "?", b + 1, ok-bool, ok-union, ok-demorgan, t0, tm1, to)
 "#;
     let (cl_m, _) = compile_with_prelude_checked(Source::source(multi_and_neg))
-        .expect("multi-dispatch, negative singletons, `[|]`, and De Morgan negation must pass");
+        .expect("multi-dispatch, negative singletons, unions, and De Morgan negation must pass");
     assert_eq!(
         run(cl_m).unwrap(),
         Data::tuple(vec![
@@ -2396,7 +2444,9 @@ to :: "other" = sign-tag 7
     //    calling `f "b"` in `can ()` fails with unhandled `Log`.
     let eff_inter_ok = r#"
 effect Log
-f :: ([&] ("a" -> true can ()) ((String & not "a") -> false can Log)) = s ->
+f :: "a" -> true can ()
+f :: (String & not "a") -> false can Log
+f = s ->
     match s do
         | "a" -> true
         | other -> do
@@ -2412,7 +2462,9 @@ pure-caller ()
 
     let eff_inter_bad_call = r#"
 effect Log
-f :: ([&] ("a" -> true can ()) ((String & not "a") -> false can Log)) = s ->
+f :: "a" -> true can ()
+f :: (String & not "a") -> false can Log
+f = s ->
     match s do
         | "a" -> true
         | other -> do
@@ -2434,7 +2486,9 @@ pure-caller ()
 
     let eff_inter_bad_arm = r#"
 effect Log
-f :: ([&] ("a" -> true can ()) ((String & not "a") -> false can Log)) = s -> do
+f :: "a" -> true can ()
+f :: (String & not "a") -> false can Log
+f = s -> do
     _ = Log s
     match s do
         | "a" -> true
@@ -2454,7 +2508,11 @@ end
     // 10. Adversarial Stress Test 7 — Intermediate `let` binding, `mut` escape,
     //     non-exhaustive partial guard (`n > 0`), and tuple-of-singletons dispatch.
     let bad_via_let = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s -> do
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s -> do
     res = match s do
         | "a" -> true
         | _   -> false
@@ -2473,7 +2531,11 @@ end
     );
 
     let ok_via_let = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s -> do
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s -> do
     res = match s do
         | "a" -> true
         | n if is-int n -> n != 0
@@ -2487,7 +2549,9 @@ end
         .expect("valid body routed through local `res` must preserve singleton precision");
 
     let bad_mut_escape = r#"
-bad :: (("a" -> true) & ((String & not "a") -> false)) = _ -> do
+bad :: "a" -> true
+bad :: (String & not "a") -> false
+bad = _ -> do
     mut x = true
     x := false
     x
@@ -2499,7 +2563,11 @@ end
     );
 
     let bad_partial_guard = r#"
-is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not 0 -> true)) = s ->
+is-a :: "a" -> true
+is-a :: (String & not "a") -> false
+is-a :: 0 -> false
+is-a :: (Int & not 0) -> true
+is-a = s ->
     match s do
         | "a" -> true
         | n if is-int n and n > 0 -> true
@@ -2516,7 +2584,9 @@ is-a :: ([&] ("a" -> true) ((String & not "a") -> false) (0 -> false) (Int & not
     );
 
     let tuple_singletons = r#"
-pair-check :: ([&] (("a", 0) -> true) (("a", Int & not 0) -> false)) = pair ->
+pair-check :: ("a", 0) -> true
+pair-check :: ("a", Int & not 0) -> false
+pair-check = pair ->
     match pair do
         | ("a", 0) -> true
         | _        -> false
@@ -2533,7 +2603,9 @@ f :: false = pair-check ("a", 7)
     );
 
     let bad_tuple_singletons = r#"
-pair-check :: ([&] (("a", 0) -> true) (("a", Int & not 0) -> false)) = pair ->
+pair-check :: ("a", 0) -> true
+pair-check :: ("a", Int & not 0) -> false
+pair-check = pair ->
     match pair do
         | ("a", 1) -> true
         | _        -> false
@@ -2565,7 +2637,9 @@ f "a"
     //     (a) Conflicting diamond: `("a", 0)` belongs to BOTH `("a", Int) -> true` and
     //         `(String, 0) -> false`. No body can satisfy both simultaneously.
     let diamond_conflict_1 = r#"
-collide :: ([&] (("a", Int) -> true) ((String, 0) -> false)) = p ->
+collide :: ("a", Int) -> true
+collide :: (String, 0) -> false
+collide = p ->
     match p do
         | ("a", _) -> true
         | (_, 0)   -> false
@@ -2583,7 +2657,9 @@ collide :: ([&] (("a", Int) -> true) ((String, 0) -> false)) = p ->
     );
 
     let diamond_conflict_2 = r#"
-collide :: ([&] (("a", Int) -> true) ((String, 0) -> false)) = p ->
+collide :: ("a", Int) -> true
+collide :: (String, 0) -> false
+collide = p ->
     match p do
         | (_, 0)   -> false
         | ("a", _) -> true
@@ -2602,11 +2678,10 @@ collide :: ([&] (("a", Int) -> true) ((String, 0) -> false)) = p ->
 
     //     (b) Consistent diamond: both overlapping arms agree on `"hit"` for `("a", 0)`.
     let diamond_agree = r#"
-collide :: ([&]
-    (("a", Int) -> "hit")
-    ((String, 0) -> "hit")
-    ((String & not "a", Int & not 0) -> "miss")
-) = p ->
+collide :: ("a", Int) -> "hit"
+collide :: (String, 0) -> "hit"
+collide :: (String & not "a", Int & not 0) -> "miss"
+collide = p ->
     match p do
         | ("a", _) -> "hit"
         | (_, 0)   -> "hit"
@@ -2632,7 +2707,9 @@ m1 :: "miss" = collide ("z", 9)
 
     //     (c) Subsumed arm conflict (`"a" -> true` & `String -> false`) must reject loudly.
     let subsumed_conflict = r#"
-bad :: (("a" -> true) & (String -> false)) = s ->
+bad :: "a" -> true
+bad :: String -> false
+bad = s ->
     match s do
         | "a" -> true
         | _   -> false
@@ -2650,7 +2727,9 @@ bad :: (("a" -> true) & (String -> false)) = s ->
     //     (d) Subsumed arm agreement (`"a" -> true` & `String -> Bool`): `true <: Bool`,
     //         so calling with `"a"` refines to `true` (`true & Bool = true`) while `"b"` is `Bool`.
     let subsumed_agree = r#"
-ok :: (("a" -> true) & (String -> Bool)) = s ->
+ok :: "a" -> true
+ok :: String -> Bool
+ok = s ->
     match s do
         | "a" -> true
         | _   -> false
@@ -2723,11 +2802,13 @@ macro pipe-inc = [expr] -> quote do ($expr) |> inc end
 mac-res = pipe-inc 41
 
 ; Castagna literal singleton precision preserved across pure `|>`
-eq-a :: ([&] (("a", "a") -> true) (("a", String & not "a") -> false)) = (x, y) -> x == y
+eq-a :: ("a", "a") -> true
+eq-a :: ("a", String & not "a") -> false
+eq-a = (x, y) -> x == y
 lit-pipe :: true = "a" |> (s -> eq-a (s, "a"))
 
 ; Module top-level pipes must not leak synthetic temps as exports
-m = mod do
+m = module do
     @pub { exported }
     exported = [1, 2, 3] |> map inc
 end
@@ -3451,7 +3532,7 @@ standalone = .port
 standalone-res = standalone (Port-Host { port = 8080, host = 'x' })
 
 ; 3. Clean `trait Name[a] do ... end` + `impl Trait for Type [where Constraint] do ... end` syntax
-fmt = mod do
+fmt = module do
     @pub { Show, show }
     trait Show[a] do
         show :: a -> String
@@ -3668,7 +3749,7 @@ effect Net-IO = (Tcp-Open, Tcp-Close)
 type Remote-User = | Remote-User String
 type Peer = | Peer String
 
-m = mod do
+m = module do
     @pub { Render, render }
     trait Render[a] can e do
         render :: a -> String can e
@@ -4061,7 +4142,7 @@ assert-eq (describe-node-or-int n1, describe-node-or-int 7) ("node:num", "int:7"
         ),
         (
             "opaque struct-variant ADT sealed outside defining module",
-            "m = mod do\n    @pub { Secret, make }\n    opaque type Secret = | Secret { code :: Int }\n    make = n -> Secret { code = n }\nend\nuse m.{ Secret, make }\ns = make 1\nmatch s do | Secret { code } -> code end",
+            "m = module do\n    @pub { Secret, make }\n    opaque type Secret = | Secret { code :: Int }\n    make = n -> Secret { code = n }\nend\nuse m.{ Secret, make }\ns = make 1\nmatch s do | Secret { code } -> code end",
             "opaque",
         ),
     ];
@@ -4251,7 +4332,7 @@ record Entry[k, v] = {
     val :: v,
 }
 
-sealed = mod do
+sealed = module do
     @pub { Vault, Secret-Pair, make-vault, open-vault, make-pair, pair-first }
 
     opaque type Vault[a] =
@@ -4320,12 +4401,14 @@ sp :: Secret-Pair[String, Bool] = make-pair ("hi", true)
 flag :: Unit-Flag = Flag-On
 pt :: Plain-Tag = Plain-Tag { name = "t" }
 
-; [&] and [|] type reductions remain supported alongside List[a]
-overloaded :: ([&] (Int -> Int) (String -> Int)) = x -> match x do
+; Stacked overload signatures and union types work seamlessly alongside List[a]
+overloaded :: Int -> Int
+overloaded :: String -> Int
+overloaded = x -> match x do
     | n if is-int n -> n + 1
     | s if is-string s -> str-len s
 end
-union-id :: ([|] Int String) -> Int = x -> overloaded x
+union-id :: (Int | String) -> Int = x -> overloaded x
 
 checked-eff = do
     on-effect k do | Audit-Check _ -> k.resume () end
@@ -4577,7 +4660,7 @@ nested-bare :: List[List[Token-Tree]] = [[Lit 1, Iden "x"]]
 
 b-tree :: Token-Tree = Block [[bare, sp]]
 br-tree :: Token-Tree = Brace [[sp]]
-ns-tree :: Token-Tree = Ns-Brace ("user", [[bare]])
+fn-tree :: Token-Tree = Fn-Form [Placeholder 0, Op "+", Lit 1]
 l-tree :: Token-Tree = List mixed
 s-tree :: Token-Tree = Set [Lit 1, Lit 2]
 f-tree :: Token-Tree = Form [Iden "f", sp]
@@ -4591,10 +4674,10 @@ end
 count-form :: Token-Tree -> Int
 count-form = t -> match t do
     | Form elems -> count (map unwrap-node elems)
+    | Fn-Form elems -> count elems
     | Set elems -> count elems
     | Block lines -> count lines
     | Brace lines -> count lines
-    | Ns-Brace (_, lines) -> count lines
     | List elems -> count elems
     | _ -> 0
 end
@@ -4602,13 +4685,13 @@ end
 (
     sp.span,
     count nested-bare,
-    count-form b-tree + count-form br-tree + count-form ns-tree + count-form l-tree + count-form s-tree + count-form f-tree,
+    count-form b-tree + count-form br-tree + count-form fn-tree + count-form l-tree + count-form s-tree + count-form f-tree,
 )
 "#;
     let tt_out: (i64, i64, i64) = Host::sandbox(100_000)
         .eval_str_as(token_tree_src)
         .expect("Spanned-Token, Token-Node, and Token-Tree containers must typecheck and run");
-    assert_eq!(tt_out, (3, 1, 9));
+    assert_eq!(tt_out, (3, 1, 11));
 
     // 4. `when-pipe` and `some-pipe` with all 4 `Op*` variants (`Op`, `Op-Tight`, `Op-Prefix`,
     //    `Op-Postfix`), plus `if-let` / `when-match` edge cases (`rec.else` field, guards, errors).
@@ -4984,7 +5067,7 @@ ys :: List[String] = f ()
     // (a) Value restriction prevents polymorphic generalization of `None` across the block.
     let r6_a_h1_exploit_a_poly = r#"
 type Strict = Int where n -> n > 0
-m-plain = mod do
+m-plain = module do
     @pub { Inner }
     type Inner = Int
 end
@@ -5016,7 +5099,7 @@ b :: Option[String] = res
 trait Tag[a] do tag :: a -> String end
 impl Tag for Int do tag = _ -> "int" end
 type Strict = Int where n -> n > 0
-m-plain = mod do
+m-plain = module do
     @pub { Inner }
     type Inner = Int
 end
@@ -5197,7 +5280,7 @@ b :: Option[String] = res
     // --- R6-B-H2 (1): inline `mod` exposing contracted `record Ok` shadowed over `Result.Ok`. ---
     let r6_b_h2_inline_poly = r#"
 res = do
-    m = mod do
+    m = module do
         @pub { Ok }
         record Ok = { a :: Int } where r -> r.a > 0
     end
@@ -5222,7 +5305,7 @@ trait Tag[a] do tag :: a -> String end
 impl Tag for Int do tag = _ -> "int" end
 f = handle (do
     g = do
-        m = mod do
+        m = module do
             @pub { Ok }
             record Ok = { a :: Int } where r -> r.a > 0
         end
@@ -5246,9 +5329,9 @@ f ()
     // --- R6-B-H2 (2): nested `@pub { sub }` wrapping `sub` exposing contracted `record Ok`. ---
     let r6_b_h2_nested_poly = r#"
 res = do
-    m = mod do
+    m = module do
         @pub { sub }
-        sub = mod do
+        sub = module do
             @pub { Ok }
             record Ok = { a :: Int } where r -> r.a > 0
         end
@@ -5274,9 +5357,9 @@ trait Tag[a] do tag :: a -> String end
 impl Tag for Int do tag = _ -> "int" end
 f = handle (do
     g = do
-        m = mod do
+        m = module do
             @pub { sub }
-            sub = mod do
+            sub = module do
                 @pub { Ok }
                 record Ok = { a :: Int } where r -> r.a > 0
             end
@@ -5302,7 +5385,7 @@ f ()
     let r6_b_h2_json_poly = r#"
 _ = std.json
 res = do
-    m = mod do
+    m = module do
         @pub { Json }
         type Json = Int where x -> x > 0
     end
@@ -5328,7 +5411,7 @@ impl Tag for Int do tag = _ -> "int" end
 _ = std.json
 f = handle (do
     g = do
-        m = mod do
+        m = module do
             @pub { Json }
             type Json = Int where x -> x > 0
         end

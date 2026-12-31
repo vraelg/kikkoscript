@@ -37,14 +37,14 @@ grammar KK-Highlight do
     multi token tok:sym<raw-str> { '\'' [ '\\' <['\\]> | <-['\n]> ]* '\''? }
 
     ;; Ad-hoc Raku S05 regex literals.
-    multi token tok:sym<rx-adhoc> { '/' [ '\\' \N | <-[\x20\t\r\n;/\\]> ] <!after [ <alnum> | ')' | ']' | '}' ] '/' [ '\\' \N | \N ]> [ '\\' \N | '\'' [ '\\' \N | <-['\\\n]> ]* '\'' | <-[/\\\n]> ]* '/'? }
+    multi token tok:sym<rx-adhoc> { '/' [ '\\' \N | <-[\x20\t\r\n;/\\]> ] <!after [ <alnum> | ')' | ']' | '}' | '%' ] '/' [ '\\' \N | \N ]> [ '\\' \N | '\'' [ '\\' \N | <-['\\\n]> ]* '\'' | <-[/\\\n]> ]* '/'? }
 
     ;; Boolean literals and language keywords (respecting kebab-case boundaries).
     multi token tok:sym<bool> { [ 'true' | 'false' ] >> <!before '-' <alnum>> }
-    multi token tok:sym<keyword> { [ 'if-let' | 'if-not' | 'if' | 'else' | 'when-match' | 'when-pipe' | 'when' | 'some-pipe' | 'unless' | 'do' | 'end' | 'match' | 'with' | 'for' | 'in' | 'while' | 'where' | 'mod' | 'use' | 'type' | 'record' | 'opaque' | 'trait' | 'impl' | 'effect' | 'can' | 'handle' | 'handler' | 'on-effect' | 'on-raise' | 'on-warn' | 'on-restart' | 'raise' | 'warn' | 'restart' | 'resume' | 'defer' | 'mut' | 'macro' | 'quote' | 'grammar' | 'actions' | 'proto' | 'multi' | 'token' | 'rule' | 'regex' | 'and' | 'or' | 'not' | 'as' | 'is' | '@pub' ] >> <!before '-' <alnum>> }
+    multi token tok:sym<keyword> { [ 'if-let' | 'if-not' | 'if' | 'else' | 'when-match' | 'when-pipe' | 'when' | 'some-pipe' | 'unless' | 'do' | 'end' | 'match' | 'with' | 'for' | 'in' | 'while' | 'where' | 'module' | 'use' | 'type' | 'record' | 'opaque' | 'trait' | 'impl' | 'effect' | 'can' | 'handle' | 'handler' | 'on-effect' | 'on-raise' | 'on-warn' | 'on-restart' | 'raise' | 'warn' | 'restart' | 'resume' | 'defer' | 'mut' | 'macro' | 'quote' | 'grammar' | 'actions' | 'proto' | 'multi' | 'token' | 'rule' | 'regex' | 'and' | 'or' | 'mod' | 'rem' | 'not' | 'as' | 'is' | '@pub' ] >> <!before '-' <alnum>> }
 
-    ;; Namespaced map prefixes (`#:ns`, `#:net.tls`) and keyword symbols (`:net.tls/verify`, `:net.tls`, `:name`).
-    multi token tok:sym<ns-map> { '#:' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '.' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]* }
+    ;; Placeholder lambda arguments (`%`, `%1`..`%16`) and keyword symbols (`:net.tls/verify`, `:net.tls`, `:name`).
+    multi token tok:sym<placeholder> { '%' <digit>* }
     multi token tok:sym<kw-sym> { ':' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* [ '.' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]* [ '/' <[a..z A..Z _]> [ '-' <alnum> | <alnum> | '_' ]* ]? }
 
     ;; Capitalized type, trait, effect, and constructor labels (`Title-Kebab`).
@@ -58,7 +58,7 @@ grammar KK-Highlight do
     multi token tok:sym<num> { <digit> [ '_' | <digit> ]* [ '.' <digit> [ '_' | <digit> ]* ]? [ <[eE]> <[+-]>? <digit> [ '_' | <digit> ]* ]? }
 
     ;; Multi-character and single-character operators.
-    multi token tok:sym<op> { '|?>' | '..=' | '|>' | '->' | '=>' | '::' | ':=' | '~~' | '++' | '..' | '==' | '!=' | '<=' | '>=' | '**' | <[=<>~+*/%|&.-]> }
+    multi token tok:sym<op> { '|?>' | '<&>' | '..=' | '|>' | '->' | '=>' | '::' | ':=' | '~~' | '++' | '..' | '==' | '!=' | '<=' | '>=' | '**' | <[=<>~+*/|&.-]> }
 
     ;; Lowercase kebab-case identifiers.
     multi token tok:sym<ident> { <[a..z _]> [ '-' <alnum> | <alnum> | '_' ]* }

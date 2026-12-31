@@ -1628,6 +1628,33 @@ pub fn builtin_type_from_name(name: &str, args: Vec<Ty>) -> Option<Ty> {
     }
 }
 
+/// Discriminates canonical `trait Eq` (`eq :: a -> a -> Bool`, pure) constraints
+/// from shadowed or aliased non-canonical `trait Eq` constraints across type
+/// schemes, `impl` sub-constraints, and the constraint solver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EqSigFilter {
+    /// Non-`Eq` constraints (filter does not apply).
+    #[default]
+    Any,
+    /// Canonical `Eq` (`eq :: a -> a -> Bool`, pure) — `==`/`!=`/`~~`,
+    /// canonical `TraitBound`, canonical `where Eq[a]`.
+    CanonicalOnly,
+    /// Shadowed/aliased non-canonical `trait Eq` — method calls, non-canonical
+    /// `TraitBound`, non-canonical `where Bad-Eq[a]`.
+    NonCanonicalOnly,
+}
+
+impl EqSigFilter {
+    #[inline]
+    pub const fn matches_candidate(self, candidate_has_canonical_eq_sig: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::CanonicalOnly => candidate_has_canonical_eq_sig,
+            Self::NonCanonicalOnly => !candidate_has_canonical_eq_sig,
+        }
+    }
+}
+
 /// A static single- or multi-parameter trait bound in a polymorphic [`Scheme`],
 /// optionally parameterized by an effect row variable (`Render a can e => ...`
 /// or `Accepts pat val can e => ...`).
@@ -1636,6 +1663,7 @@ pub struct TraitBound {
     pub trait_name: String,
     pub ty_vars: Vec<TyVarId>,
     pub eff_var: Option<RowVarId>,
+    pub eq_sig_filter: EqSigFilter,
 }
 
 impl TraitBound {

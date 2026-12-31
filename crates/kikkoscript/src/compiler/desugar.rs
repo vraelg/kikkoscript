@@ -28,8 +28,16 @@ enum SeqKind {
 enum FieldsKind {
     Record,
     NominalRecord(String),
+    NominalRecordDefaults(String),
     RecordUpdate(Box<Spanned<CST>>),
     NominalRecordUpdate(String, Box<Spanned<CST>>),
+    RecordDeclDefaults {
+        name: String,
+        params: Vec<SharedSymbol>,
+        is_opaque: bool,
+        fields: Vec<(String, Spanned<TypeExpr>)>,
+        contract: Option<Box<RecordContract<Spanned<AST>, SharedSymbol>>>,
+    },
 }
 
 enum UnaryKind {
@@ -58,6 +66,7 @@ enum UnaryKind {
         params: Vec<SharedSymbol>,
         is_opaque: bool,
         fields: Vec<(String, Spanned<TypeExpr>)>,
+        defaults: Vec<(String, Spanned<CST>)>,
         check_sym: SharedSymbol,
         check_field_name: String,
     },
@@ -348,6 +357,26 @@ impl Desugarer {
                                 cur = Some(v);
                             }
                         }
+                        Base::NominalRecordDefaults(name, mut fields) => {
+                            if fields.is_empty() {
+                                ready = Some(Spanned::new(
+                                    CST::Base(Base::NominalRecordDefaults(name, Vec::new())),
+                                    span,
+                                ));
+                            } else {
+                                let cap = fields.len();
+                                fields.reverse();
+                                let (k, v) = fields.pop().unwrap();
+                                stack.push(Frame::Fields {
+                                    span,
+                                    kind: FieldsKind::NominalRecordDefaults(name),
+                                    cur_key: k,
+                                    rem_rev: fields,
+                                    done: Vec::with_capacity(cap),
+                                });
+                                cur = Some(v);
+                            }
+                        }
                         Base::RecordUpdate(base, mut fields) => {
                             fields.reverse();
                             stack.push(Frame::RecordUpdateBase {
@@ -495,36 +524,64 @@ impl Desugarer {
                                     });
                                     cur = Some(*predicate);
                                 }
-                                TypeDeclBody::Record { fields, contract } => match contract {
-                                    Some(c) => {
-                                        stack.push(Frame::Unary {
+                                TypeDeclBody::Record {
+                                    fields,
+                                    mut defaults,
+                                    contract,
+                                } => {
+                                    if !defaults.is_empty() {
+                                        let cap = defaults.len();
+                                        defaults.reverse();
+                                        let (k, v) = defaults.pop().unwrap();
+                                        stack.push(Frame::Fields {
                                             span,
-                                            kind: UnaryKind::RecordContractPred {
+                                            kind: FieldsKind::RecordDeclDefaults {
                                                 name: td.name,
                                                 params: td.params,
                                                 is_opaque: td.is_opaque,
                                                 fields,
-                                                check_sym: c.check_sym,
-                                                check_field_name: c.check_field_name,
+                                                contract,
                                             },
+                                            cur_key: k,
+                                            rem_rev: defaults,
+                                            done: Vec::with_capacity(cap),
                                         });
-                                        cur = Some(*c.predicate);
+                                        cur = Some(v);
+                                    } else {
+                                        match contract {
+                                            Some(c) => {
+                                                stack.push(Frame::Unary {
+                                                    span,
+                                                    kind: UnaryKind::RecordContractPred {
+                                                        name: td.name,
+                                                        params: td.params,
+                                                        is_opaque: td.is_opaque,
+                                                        fields,
+                                                        defaults: Vec::new(),
+                                                        check_sym: c.check_sym,
+                                                        check_field_name: c.check_field_name,
+                                                    },
+                                                });
+                                                cur = Some(*c.predicate);
+                                            }
+                                            None => {
+                                                ready = Some(Spanned::new(
+                                                    CST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                                                        name: td.name,
+                                                        params: td.params,
+                                                        is_opaque: td.is_opaque,
+                                                        body: TypeDeclBody::Record {
+                                                            fields,
+                                                            defaults: Vec::new(),
+                                                            contract: None,
+                                                        },
+                                                    }))),
+                                                    span,
+                                                ));
+                                            }
+                                        }
                                     }
-                                    None => {
-                                        ready = Some(Spanned::new(
-                                            CST::Base(Base::TypeDecl(Box::new(TypeDecl {
-                                                name: td.name,
-                                                params: td.params,
-                                                is_opaque: td.is_opaque,
-                                                body: TypeDeclBody::Record {
-                                                    fields,
-                                                    contract: None,
-                                                },
-                                            }))),
-                                            span,
-                                        ));
-                                    }
-                                },
+                                }
                             }
                         }
                         Base::Impl(mut impl_decl) => {
@@ -675,9 +732,29 @@ impl Desugarer {
                             });
                             cur = Some(*fun);
                         }
-                        Sugar::OpenRecord(_) | Sugar::NominalOpenRecord(_, _) => {
+                        Sugar::NominalOpenRecord(name, mut fields) => {
+                            if fields.is_empty() {
+                                ready = Some(Spanned::new(
+                                    CST::Base(Base::NominalRecordDefaults(name, Vec::new())),
+                                    span,
+                                ));
+                            } else {
+                                let cap = fields.len();
+                                fields.reverse();
+                                let (k, v) = fields.pop().unwrap();
+                                stack.push(Frame::Fields {
+                                    span,
+                                    kind: FieldsKind::NominalRecordDefaults(name),
+                                    cur_key: k,
+                                    rem_rev: fields,
+                                    done: Vec::with_capacity(cap),
+                                });
+                                cur = Some(v);
+                            }
+                        }
+                        Sugar::OpenRecord(_) => {
                             return Err(Syntax::error(
-                                "Open record row `..` is only valid in type annotations or patterns (e.g. `Name { host, .. }` or `{ host :: String, .. }`)",
+                                "Open record row `..` is only valid in type annotations or patterns (e.g. `{ host :: String, .. }`)",
                                 &span,
                             ));
                         }
@@ -717,19 +794,6 @@ impl Desugarer {
                                     "Type application `{}[...]` is only valid inside type annotations",
                                     name
                                 ),
-                                &span,
-                            ));
-                        }
-                        Sugar::TypeReduce(op) => {
-                            return Err(Syntax::error(
-                                match op {
-                                    crate::construct::tree::TypeReduceOp::Intersection => {
-                                        "Type reduction `[&]` is only valid inside type annotations"
-                                    }
-                                    crate::construct::tree::TypeReduceOp::Union => {
-                                        "Type reduction `[|]` is only valid inside type annotations"
-                                    }
-                                },
                                 &span,
                             ));
                         }
@@ -821,6 +885,7 @@ impl Desugarer {
                             params,
                             is_opaque,
                             fields,
+                            defaults,
                             check_sym,
                             check_field_name,
                         } => CST::Base(Base::TypeDecl(Box::new(TypeDecl {
@@ -829,6 +894,7 @@ impl Desugarer {
                             is_opaque,
                             body: TypeDeclBody::Record {
                                 fields,
+                                defaults,
                                 contract: Some(Box::new(RecordContract {
                                     predicate: Box::new(val),
                                     check_sym,
@@ -1038,19 +1104,73 @@ impl Desugarer {
                         });
                         cur = Some(next_v);
                     } else {
-                        let cst = match kind {
-                            FieldsKind::Record => CST::Base(Base::Record(done)),
+                        match kind {
+                            FieldsKind::Record => {
+                                ready = Some(Spanned::new(CST::Base(Base::Record(done)), span));
+                            }
                             FieldsKind::NominalRecord(name) => {
-                                CST::Base(Base::NominalRecord(name, done))
+                                ready = Some(Spanned::new(
+                                    CST::Base(Base::NominalRecord(name, done)),
+                                    span,
+                                ));
+                            }
+                            FieldsKind::NominalRecordDefaults(name) => {
+                                ready = Some(Spanned::new(
+                                    CST::Base(Base::NominalRecordDefaults(name, done)),
+                                    span,
+                                ));
                             }
                             FieldsKind::RecordUpdate(base) => {
-                                CST::Base(Base::RecordUpdate(base, done))
+                                ready = Some(Spanned::new(
+                                    CST::Base(Base::RecordUpdate(base, done)),
+                                    span,
+                                ));
                             }
                             FieldsKind::NominalRecordUpdate(name, base) => {
-                                CST::Base(Base::NominalRecordUpdate(name, base, done))
+                                ready = Some(Spanned::new(
+                                    CST::Base(Base::NominalRecordUpdate(name, base, done)),
+                                    span,
+                                ));
                             }
-                        };
-                        ready = Some(Spanned::new(cst, span));
+                            FieldsKind::RecordDeclDefaults {
+                                name,
+                                params,
+                                is_opaque,
+                                fields,
+                                contract,
+                            } => match contract {
+                                Some(c) => {
+                                    stack.push(Frame::Unary {
+                                        span,
+                                        kind: UnaryKind::RecordContractPred {
+                                            name,
+                                            params,
+                                            is_opaque,
+                                            fields,
+                                            defaults: done,
+                                            check_sym: c.check_sym,
+                                            check_field_name: c.check_field_name,
+                                        },
+                                    });
+                                    cur = Some(*c.predicate);
+                                }
+                                None => {
+                                    ready = Some(Spanned::new(
+                                        CST::Base(Base::TypeDecl(Box::new(TypeDecl {
+                                            name,
+                                            params,
+                                            is_opaque,
+                                            body: TypeDeclBody::Record {
+                                                fields,
+                                                defaults: done,
+                                                contract: None,
+                                            },
+                                        }))),
+                                        span,
+                                    ));
+                                }
+                            },
+                        }
                     }
                 }
                 Frame::Match {

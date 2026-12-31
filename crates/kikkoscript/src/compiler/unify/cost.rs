@@ -233,6 +233,61 @@ pub(super) fn portable_type_expr_cost_capped(root: &PortableTypeExpr, cap: usize
     cost.min(cap)
 }
 
+/// Computes string-weighted AST cost of a record's `(field_name, PortableTypeExpr)` list
+/// capped at `cap`, so record-default helpers can pre-charge before cloning `rdef.fields`.
+pub(super) fn record_fields_cost_capped(
+    fields: &[(String, PortableTypeExpr)],
+    cap: usize,
+) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let mut cost = 1usize;
+    for (fname, fte) in fields {
+        cost = cost.saturating_add(str_cost(fname));
+        if cost >= cap {
+            return cap;
+        }
+        cost = cost.saturating_add(portable_type_expr_cost_capped(
+            fte,
+            cap.saturating_sub(cost),
+        ));
+        if cost >= cap {
+            return cap;
+        }
+    }
+    cost.min(cap)
+}
+
+/// Computes string-weighted AST cost of an ADT's `(ctor_name, Option<PortableTypeExpr>)` map
+/// capped at `cap`, so structural-equality and pattern checks can pre-charge before cloning
+/// `adt.constructors`.
+pub(super) fn adt_constructors_cost_capped(
+    constructors: &BTreeMap<String, Option<PortableTypeExpr>>,
+    cap: usize,
+) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let mut cost = 1usize;
+    for (cname, payload) in constructors {
+        cost = cost.saturating_add(str_cost(cname));
+        if cost >= cap {
+            return cap;
+        }
+        if let Some(p) = payload {
+            cost = cost.saturating_add(portable_type_expr_cost_capped(
+                p,
+                cap.saturating_sub(cost),
+            ));
+            if cost >= cap {
+                return cap;
+            }
+        }
+    }
+    cost.min(cap)
+}
+
 /// Computes string-weighted cost of a [`TypeDef`] (plus optional exported
 /// constructor index entries `extra_ctors`) capped at `cap`.
 pub(super) fn type_def_cost_capped(
@@ -301,6 +356,16 @@ pub(super) fn type_def_cost_capped(
                     fte,
                     cap.saturating_sub(cost),
                 ));
+                if cost >= cap {
+                    return cap;
+                }
+            }
+            for (dname, dval) in rec.defaults.iter() {
+                cost = cost.saturating_add(str_cost(dname));
+                if cost >= cap {
+                    return cap;
+                }
+                cost = cost.saturating_add(dval.cost_capped(cap.saturating_sub(cost)));
                 if cost >= cap {
                     return cap;
                 }
@@ -389,7 +454,7 @@ pub(super) fn impl_def_cost_capped(imp: &ImplDef, cap: usize) -> usize {
             return cap;
         }
     }
-    for (c_trait, c_vars, c_eff) in &imp.constraints {
+    for (c_trait, c_vars, c_eff, _) in &imp.constraints {
         cost = cost
             .saturating_add(1)
             .saturating_add(str_cost(c_trait))

@@ -86,7 +86,7 @@ chunked = into-list (chunking 2) [1, 2, 3, 4, 5]
 
 ; 6. Sinks: `to-set`, `to-map`, `to-map-by`, `to-string`, `to-last`, `to-all`,
 ;    custom user `Sink`, `transduce`, and `run`.
-s-set = into-set (mapping (n -> n % 3)) [1, 2, 3, 4, 5, 6]
+s-set = into-set (mapping (n -> n mod 3)) [1, 2, 3, 4, 5, 6]
 s-map = into-map (mapping (n -> (n, n * n))) [2, 3]
 eps = [Endpoint { id = "api", port = 443 }, Endpoint { id = "db", port = 5432 }]
 by-id = collect-raw (to-map-by .id) eps
@@ -288,7 +288,7 @@ desc-ports = sort-by .port (reverse compare-int) servers |> map .port
 ; 3. Value-level functor over a plain user `mod` with an algebraic effect:
 ;    proves `make-ops` propagates `can e` automatically with zero trait ceremony.
 effect Cmp-Tick
-counted-ord = mod do
+counted-ord = module do
     @pub { compare }
     compare = a b -> do
         Cmp-Tick ()
@@ -351,7 +351,11 @@ preds = (
                 Data::label("Some", Data::string("zeta")),
             ]),
             Data::tuple(vec![Data::Boolean(true), Data::Boolean(false)]),
-            Data::tuple(vec![Data::Integer(-1), Data::Integer(-1), Data::Integer(-1)]),
+            Data::tuple(vec![
+                Data::label("LT", Data::Unit),
+                Data::label("LT", Data::Unit),
+                Data::label("LT", Data::Unit),
+            ]),
         ])
     );
 
@@ -440,5 +444,5 @@ fn std_stream_and_ord_session_incremental_loading_and_formatter_idempotency() {
     let ty = sess
         .type_of("std.ord.compare-keyword :a :b")
         .expect("type_of with std.ord loaded");
-    assert_eq!(ty.to_string(), "Int");
+    assert_eq!(ty.to_string(), "Ordering");
 }

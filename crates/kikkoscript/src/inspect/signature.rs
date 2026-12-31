@@ -133,7 +133,7 @@ fn is_non_callee_keyword(s: &str) -> bool {
             | "defer"
             | "do"
             | "end"
-            | "mod"
+            | "module"
             | "use"
             | "as"
             | "mut"
@@ -143,6 +143,8 @@ fn is_non_callee_keyword(s: &str) -> bool {
             | "actions"
             | "and"
             | "or"
+            | "mod"
+            | "rem"
     )
 }
 

@@ -11,9 +11,9 @@ use crate::{
 #[cfg_attr(all(test, feature = "std"), derive(proptest_derive::Arbitrary))]
 pub enum Delim {
     Paren,
+    /// Clojure-style placeholder anonymous function (`#(...)`).
+    FnParen,
     Curly,
-    /// Clojure-style auto-namespaced map literal (`#:ns{ :k v, :_/opt-out v }`).
-    NsCurly(String),
     Set,
     Square,
     DoEnd,
@@ -23,8 +23,8 @@ impl Display for Delim {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Delim::Paren => f.write_str("parenthesis"),
+            Delim::FnParen => f.write_str("anonymous function (`#(...)`)"),
             Delim::Curly => f.write_str("curly brackets"),
-            Delim::NsCurly(ns) => write!(f, "namespaced map literal (`#:{} {{ ... }}`)", ns),
             Delim::Set => f.write_str("set literal (`#{ ... }`)"),
             Delim::Square => f.write_str("square brackets"),
             Delim::DoEnd => f.write_str("`do ... end` block"),
@@ -106,6 +106,8 @@ pub enum Token {
     Label(String),
     Op(String, OpSpacing),
     Lit(Lit),
+    /// Placeholder argument inside `#(...)` (`None` = `%`, `Some(n)` = `%n` for `n >= 1`).
+    Placeholder(Option<u16>),
 }
 
 pub type TokenTrees = Vec<Spanned<TokenTree>>;
@@ -119,17 +121,19 @@ pub enum TokenTree {
     // Grouping
     Block(Vec<Spanned<TokenTrees>>),
     Brace(Vec<Spanned<TokenTrees>>),
-    /// Clojure-style auto-namespaced map literal (`#:ns{ :k v, :_/opt-out v }`).
-    NsBrace(String, Vec<Spanned<TokenTrees>>),
     Set(TokenTrees),
     List(TokenTrees),
     Form(TokenTrees),
+    /// Clojure-style placeholder anonymous function (`#(...)`).
+    FnForm(TokenTrees),
 
     // Leafs
     Iden(String),
     Label(String),
     Op(String, OpSpacing),
     Lit(Lit),
+    /// Placeholder argument inside `#(...)` (`None` = `%`, `Some(n)` = `%n` for `n >= 1`).
+    Placeholder(Option<u16>),
 }
 
 /// Owned decomposition of [`TokenTree`] so callers can move variants out by
@@ -138,14 +142,15 @@ pub enum TokenTree {
 pub enum TokenTreeParts {
     Block(Vec<Spanned<TokenTrees>>),
     Brace(Vec<Spanned<TokenTrees>>),
-    NsBrace(String, Vec<Spanned<TokenTrees>>),
     Set(TokenTrees),
     List(TokenTrees),
     Form(TokenTrees),
+    FnForm(TokenTrees),
     Iden(String),
     Label(String),
     Op(String, OpSpacing),
     Lit(Lit),
+    Placeholder(Option<u16>),
 }
 
 impl TokenTree {
@@ -156,16 +161,15 @@ impl TokenTree {
         match &mut self {
             TokenTree::Block(lines) => TokenTreeParts::Block(core::mem::take(lines)),
             TokenTree::Brace(lines) => TokenTreeParts::Brace(core::mem::take(lines)),
-            TokenTree::NsBrace(ns, lines) => {
-                TokenTreeParts::NsBrace(core::mem::take(ns), core::mem::take(lines))
-            }
             TokenTree::Set(toks) => TokenTreeParts::Set(core::mem::take(toks)),
             TokenTree::List(toks) => TokenTreeParts::List(core::mem::take(toks)),
             TokenTree::Form(toks) => TokenTreeParts::Form(core::mem::take(toks)),
+            TokenTree::FnForm(toks) => TokenTreeParts::FnForm(core::mem::take(toks)),
             TokenTree::Iden(s) => TokenTreeParts::Iden(core::mem::take(s)),
             TokenTree::Label(s) => TokenTreeParts::Label(core::mem::take(s)),
             TokenTree::Op(s, sp) => TokenTreeParts::Op(core::mem::take(s), *sp),
             TokenTree::Lit(l) => TokenTreeParts::Lit(core::mem::replace(l, Lit::Unit)),
+            TokenTree::Placeholder(p) => TokenTreeParts::Placeholder(*p),
         }
     }
 
@@ -173,13 +177,17 @@ impl TokenTree {
     fn is_drop_leaf(&self) -> bool {
         matches!(
             self,
-            TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_)
+            TokenTree::Iden(_)
+                | TokenTree::Label(_)
+                | TokenTree::Op(_, _)
+                | TokenTree::Lit(_)
+                | TokenTree::Placeholder(_)
         )
     }
 
     fn drain_children(&mut self, stack: &mut Vec<TokenTree>) {
         match self {
-            TokenTree::Block(lines) | TokenTree::Brace(lines) | TokenTree::NsBrace(_, lines) => {
+            TokenTree::Block(lines) | TokenTree::Brace(lines) => {
                 for line in core::mem::take(lines) {
                     for tok in line.item {
                         if !tok.item.is_drop_leaf() {
@@ -188,14 +196,21 @@ impl TokenTree {
                     }
                 }
             }
-            TokenTree::Set(toks) | TokenTree::List(toks) | TokenTree::Form(toks) => {
+            TokenTree::Set(toks)
+            | TokenTree::List(toks)
+            | TokenTree::Form(toks)
+            | TokenTree::FnForm(toks) => {
                 for tok in core::mem::take(toks) {
                     if !tok.item.is_drop_leaf() {
                         stack.push(tok.item);
                     }
                 }
             }
-            TokenTree::Iden(_) | TokenTree::Label(_) | TokenTree::Op(_, _) | TokenTree::Lit(_) => {}
+            TokenTree::Iden(_)
+            | TokenTree::Label(_)
+            | TokenTree::Op(_, _)
+            | TokenTree::Lit(_)
+            | TokenTree::Placeholder(_) => {}
         }
     }
 }
@@ -224,18 +239,19 @@ impl Clone for TokenTree {
             TokenTree::Label(s) => return TokenTree::Label(s.clone()),
             TokenTree::Op(s, sp) => return TokenTree::Op(s.clone(), *sp),
             TokenTree::Lit(l) => return TokenTree::Lit(l.clone()),
+            TokenTree::Placeholder(p) => return TokenTree::Placeholder(*p),
             _ => {}
         }
 
         enum LinesKind {
             Block,
             Brace,
-            NsBrace(String),
         }
         enum FlatKind {
             Set,
             List,
             Form,
+            FnForm,
         }
         enum CloneFrame<'a> {
             Lines {
@@ -265,6 +281,7 @@ impl Clone for TokenTree {
                     TokenTree::Label(s) => ready = Some(TokenTree::Label(s.clone())),
                     TokenTree::Op(s, sp) => ready = Some(TokenTree::Op(s.clone(), *sp)),
                     TokenTree::Lit(l) => ready = Some(TokenTree::Lit(l.clone())),
+                    TokenTree::Placeholder(p) => ready = Some(TokenTree::Placeholder(*p)),
                     TokenTree::Block(lines) => {
                         if lines.is_empty() {
                             ready = Some(TokenTree::Block(Vec::new()));
@@ -287,21 +304,6 @@ impl Clone for TokenTree {
                             let first_cap = lines[0].item.len();
                             stack.push(CloneFrame::Lines {
                                 kind: LinesKind::Brace,
-                                lines,
-                                line_idx: 0,
-                                tok_idx: 0,
-                                out_lines: Vec::with_capacity(lines.len()),
-                                cur_line_toks: Vec::with_capacity(first_cap),
-                            });
-                        }
-                    }
-                    TokenTree::NsBrace(ns, lines) => {
-                        if lines.is_empty() {
-                            ready = Some(TokenTree::NsBrace(ns.clone(), Vec::new()));
-                        } else {
-                            let first_cap = lines[0].item.len();
-                            stack.push(CloneFrame::Lines {
-                                kind: LinesKind::NsBrace(ns.clone()),
                                 lines,
                                 line_idx: 0,
                                 tok_idx: 0,
@@ -340,6 +342,18 @@ impl Clone for TokenTree {
                         } else {
                             stack.push(CloneFrame::Flat {
                                 kind: FlatKind::Form,
+                                toks,
+                                idx: 0,
+                                out: Vec::with_capacity(toks.len()),
+                            });
+                        }
+                    }
+                    TokenTree::FnForm(toks) => {
+                        if toks.is_empty() {
+                            ready = Some(TokenTree::FnForm(Vec::new()));
+                        } else {
+                            stack.push(CloneFrame::Flat {
+                                kind: FlatKind::FnForm,
                                 toks,
                                 idx: 0,
                                 out: Vec::with_capacity(toks.len()),
@@ -389,7 +403,6 @@ impl Clone for TokenTree {
                         ready = Some(match kind {
                             LinesKind::Block => TokenTree::Block(out_lines),
                             LinesKind::Brace => TokenTree::Brace(out_lines),
-                            LinesKind::NsBrace(ns) => TokenTree::NsBrace(ns, out_lines),
                         });
                     }
                 }
@@ -411,6 +424,7 @@ impl Clone for TokenTree {
                             FlatKind::Set => TokenTree::Set(out),
                             FlatKind::List => TokenTree::List(out),
                             FlatKind::Form => TokenTree::Form(out),
+                            FlatKind::FnForm => TokenTree::FnForm(out),
                         });
                     }
                 }
@@ -426,14 +440,16 @@ impl Display for TokenTree {
         match self {
             Block(_) => f.write_str("code block (`do ... end`)"),
             Brace(_) => f.write_str("tokens grouped by curly brackets"),
-            NsBrace(ns, _) => write!(f, "namespaced map literal (`#:{} {{ ... }}`)", ns),
             Set(_) => f.write_str("set literal (`#{ ... }`)"),
             List(_) => f.write_str("tokens grouped by square brackets"),
             Form(_) => f.write_str("a group of tokens"),
+            FnForm(_) => f.write_str("anonymous function (`#(...)`)"),
             Iden(i) => write!(f, "identifier `{}`", i),
             Label(i) => write!(f, "type identifier `{}`", i),
             Op(o, _) => write!(f, "operator `{}`", o),
             Lit(l) => write!(f, "literal `{}`", l),
+            Placeholder(None) => f.write_str("placeholder `%`"),
+            Placeholder(Some(n)) => write!(f, "placeholder `%{}`", n),
         }
     }
 }
@@ -476,7 +492,7 @@ impl ResIden {
             "mut" => Mut,
             "if" => If,
             "match" => Match,
-            "mod" => Mod,
+            "module" => Mod,
             "use" => Use,
             _ => {
                 return None;
@@ -508,7 +524,6 @@ pub enum ResOp {
     SeqConcat,
     Mul,
     Div,
-    Rem,
     SmartMatch,
 }
 
@@ -537,7 +552,6 @@ impl ResOp {
             "++" => SeqConcat,
             "*" => Mul,
             "/" => Div,
-            "%" => Rem,
             "~~" => SmartMatch,
             _ => {
                 return None;
@@ -818,7 +832,7 @@ impl DoEndElseTracker {
                 });
                 sets_prev_op = true;
             }
-            "handler" | "mod" => {
+            "handler" | "module" => {
                 self.inner.push(InnerDoOwner::ExpectDo {
                     needs_expr: false,
                     has_expr: false,
@@ -826,7 +840,8 @@ impl DoEndElseTracker {
                 });
                 sets_prev_op = true;
             }
-            "and" | "or" | "quote" | "comment" | "defer" | "raise" | "warn" | "where" => {
+            "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise" | "warn"
+            | "where" => {
                 if let Some(
                     InnerDoOwner::Match {
                         ref mut prev_is_op, ..
@@ -957,7 +972,7 @@ impl DoEndElseTracker {
             Token::Sep => self.on_sep(),
             Token::Iden(s) => self.on_word(s, prev_is_dot, next_is_field_op),
             Token::Op(op, _) => self.on_op(op),
-            Token::Label(_) | Token::Lit(_) => self.on_atom(),
+            Token::Label(_) | Token::Lit(_) | Token::Placeholder(_) => self.on_atom(),
             Token::Open(_) | Token::Close(_) | Token::Discard => {}
         }
     }

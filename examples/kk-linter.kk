@@ -242,16 +242,16 @@ lint-source = cfg src -> do
 end
 
 default-config-ii = '''
-    #:lint{
-        :max-line-len 88
-        :forbid-mut true
-        :forbid-shell true
-        :forbid-comment-bang true
-        :check-naming true
+    {
+        :lint/max-line-len 88
+        :lint/forbid-mut true
+        :lint/forbid-shell true
+        :lint/forbid-comment-bang true
+        :lint/check-naming true
     }
     '''
 
-mod do
+module do
     @pub { parse-config, lint, default-config }
     parse-config = raw -> parse-lint-config raw
     lint = (cfg, src) -> lint-source cfg src

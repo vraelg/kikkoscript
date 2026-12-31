@@ -179,9 +179,39 @@ impl Parser {
         Ok(params)
     }
 
+    fn is_union_alias_branch(s: &[Spanned<TokenTree>]) -> bool {
+        let Some(first) = s.first() else {
+            return false;
+        };
+        // 1. Branch does not start with a capitalized `Label` (e.g. `:ok`, `"a"`, `0`, `-1`,
+        //    `()`, `true`, `(Int, String)`, `{ x :: Int }`, `not Int`, `a`, `mod.Type`).
+        let TokenTree::Label(lbl) = &first.item else {
+            return true;
+        };
+        // 2. Generic type application (`Option[Int]`, `List[String]`).
+        if s.len() >= 2 && matches!(s[1].item, TokenTree::List(_)) {
+            return true;
+        }
+        // 3. Compound type operator after leading label (`String & not ""`, `Int -> String`, etc.).
+        if s.len() >= 2
+            && (matches!(
+                &s[1].item,
+                TokenTree::Op(op, _) if matches!(op.as_str(), "->" | "&" | "=>")
+            ) || matches!(
+                &s[1].item,
+                TokenTree::Iden(kw) if matches!(kw.as_str(), "has" | "can")
+            ))
+        {
+            return true;
+        }
+        // 4. Bare reserved built-in type name (`Int`, `Float`, `Rat`, `Bool`, `String`,
+        //    `Keyword`, `Bytes`, `Secret-Bytes`, `F64Array`, `Regex`, `UserData`, `Never`).
+        s.len() == 1 && crate::common::is_reserved_builtin_type_name(lbl)
+    }
+
     /// Parses `[opaque] type Name[a, b] = | Ctor1 Payload | Ctor2` (closed ADT),
-    /// `type Name[a, ...] = TypeExpr` (alias), or
-    /// `type Name[a, ...] = BaseType where predicate-or-regex` (boundary contract).
+    /// `type Name[a, ...] = [|] TypeExpr` (alias / optional leading-`|` union), or
+    /// `type Name[a, ...] = [|] BaseType where predicate-or-regex` (boundary contract).
     pub(super) fn parse_type_decl(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -264,6 +294,34 @@ impl Parser {
                 .and_then(|l| l.item.first())
                 .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|")));
 
+        let leading_bar = matches!(&rhs[0].item, TokenTree::Op(op, _) if op == "|");
+        let is_leading_bar_union = if !is_braced_adt && !is_opaque && leading_bar {
+            let where_pos = rhs
+                .iter()
+                .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"));
+            let type_part = where_pos.map_or(rhs, |w| &rhs[..w]);
+            let mut branches: Vec<&[Spanned<TokenTree>]> = Vec::new();
+            let mut bar_spans: Vec<&Span> = vec![&type_part[0].span];
+            let mut b_start = 1usize;
+            for (i, tok) in type_part.iter().enumerate().skip(1) {
+                if matches!(&tok.item, TokenTree::Op(op, _) if op == "|") {
+                    branches.push(&type_part[b_start..i]);
+                    bar_spans.push(&tok.span);
+                    b_start = i + 1;
+                }
+            }
+            branches.push(&type_part[b_start..]);
+            if let Some(empty_idx) = branches.iter().position(|b| b.is_empty()) {
+                return Err(Syntax::error(
+                    &format!("Expected a type or constructor after `|` in `type {}`", name),
+                    bar_spans[empty_idx],
+                ));
+            }
+            branches.iter().any(|s| Self::is_union_alias_branch(s))
+        } else {
+            false
+        };
+
         let body = if is_braced_adt {
             let lines = match &rhs[0].item {
                 TokenTree::Block(lines) => lines,
@@ -281,7 +339,7 @@ impl Parser {
                 ));
             }
             TypeDeclBody::Adt(variants)
-        } else if matches!(&rhs[0].item, TokenTree::Op(op, _) if op == "|") {
+        } else if leading_bar && !is_leading_bar_union {
             let mut variants = Vec::new();
             let mut seen_ctors = HashSet::new();
             self.parse_variant_line(rhs, &name, &mut seen_ctors, &mut variants)?;
@@ -300,77 +358,85 @@ impl Parser {
                 ),
                 &rhs[0].span,
             ));
-        } else if let Some(where_pos) = rhs
-            .iter()
-            .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"))
-        {
-            let base_slice = &rhs[..where_pos];
-            let pred_slice = &rhs[where_pos + 1..];
-            if base_slice.is_empty() {
-                return Err(Syntax::error(
-                    &format!("Expected a base type before `where` in `type {}`", name),
-                    &rhs[where_pos].span,
-                ));
-            }
-            if pred_slice.is_empty() {
-                return Err(Syntax::error(
-                    &format!(
-                        "Expected a predicate function or regex after `where` in `type {}`",
-                        name
-                    ),
-                    &rhs[where_pos].span,
-                ));
-            }
-            let mut base_cur = Cursor::new(base_slice);
-            let base_ast = self.expr_in_type_mode(&mut base_cur, Prec::None)?;
-            if base_cur.idx < base_slice.len() {
-                return Err(Syntax::error(
-                    "Unexpected trailing tokens before `where` in contract type definition",
-                    &base_slice[base_cur.idx].span,
-                ));
-            }
-            let base = TypeExpr::try_from_ast(base_ast)
-                .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
-
-            let pred_ast = self.with_lexical_schema_scope(|p| {
-                let mut pred_cur = cur.subslice(rhs_start + where_pos + 1, cur.trees.len());
-                let pred = p.expr(&mut pred_cur, Prec::None)?;
-                if !pred_cur.is_eof() {
+        } else {
+            let (alias_rhs, alias_rhs_start) = if is_leading_bar_union {
+                (&rhs[1..], rhs_start + 1)
+            } else {
+                (rhs, rhs_start)
+            };
+            if let Some(where_pos) = alias_rhs
+                .iter()
+                .position(|t| matches!(&t.item, TokenTree::Iden(s) if s == "where"))
+            {
+                let base_slice = &alias_rhs[..where_pos];
+                let pred_slice = &alias_rhs[where_pos + 1..];
+                if base_slice.is_empty() {
                     return Err(Syntax::error(
-                        "Unexpected trailing tokens in `where` contract predicate",
-                        &cur.trees[pred_cur.idx].span,
+                        &format!("Expected a base type before `where` in `type {}`", name),
+                        &alias_rhs[where_pos].span,
                     ));
                 }
-                Ok(pred)
-            })?;
-
-            let mut suffix = 0usize;
-            let check_field_name = loop {
-                let candidate = format!("__contract_{}_{}", name, suffix);
-                if !self.symbols.contains_key(&candidate) {
-                    break candidate;
+                if pred_slice.is_empty() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a predicate function or regex after `where` in `type {}`",
+                            name
+                        ),
+                        &alias_rhs[where_pos].span,
+                    ));
                 }
-                suffix += 1;
-            };
-            let check_sym = self.intern_symbol(&check_field_name);
-            TypeDeclBody::Contract {
-                base,
-                predicate: Box::new(pred_ast),
-                check_sym,
-                check_field_name,
+                let mut base_cur = Cursor::new(base_slice);
+                let base_ast = self.expr_in_type_mode(&mut base_cur, Prec::None)?;
+                if base_cur.idx < base_slice.len() {
+                    return Err(Syntax::error(
+                        "Unexpected trailing tokens before `where` in contract type definition",
+                        &base_slice[base_cur.idx].span,
+                    ));
+                }
+                let base = TypeExpr::try_from_ast(base_ast)
+                    .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+
+                let pred_ast = self.with_lexical_schema_scope(|p| {
+                    let mut pred_cur =
+                        cur.subslice(alias_rhs_start + where_pos + 1, cur.trees.len());
+                    let pred = p.expr(&mut pred_cur, Prec::None)?;
+                    if !pred_cur.is_eof() {
+                        return Err(Syntax::error(
+                            "Unexpected trailing tokens in `where` contract predicate",
+                            &cur.trees[pred_cur.idx].span,
+                        ));
+                    }
+                    Ok(pred)
+                })?;
+
+                let mut suffix = 0usize;
+                let check_field_name = loop {
+                    let candidate = format!("__contract_{}_{}", name, suffix);
+                    if !self.symbols.contains_key(&candidate) {
+                        break candidate;
+                    }
+                    suffix += 1;
+                };
+                let check_sym = self.intern_symbol(&check_field_name);
+                TypeDeclBody::Contract {
+                    base,
+                    predicate: Box::new(pred_ast),
+                    check_sym,
+                    check_field_name,
+                }
+            } else {
+                let mut rhs_cur = Cursor::new(alias_rhs);
+                let rhs_ast = self.expr_in_type_mode(&mut rhs_cur, Prec::None)?;
+                if rhs_cur.idx < alias_rhs.len() {
+                    return Err(Syntax::error(
+                        "Unexpected trailing tokens in `type` alias definition",
+                        &alias_rhs[rhs_cur.idx].span,
+                    ));
+                }
+                let ty_expr = TypeExpr::try_from_ast(rhs_ast)
+                    .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                TypeDeclBody::Alias(ty_expr)
             }
-        } else {
-            let mut rhs_cur = Cursor::new(rhs);
-            let rhs_ast = self.expr_in_type_mode(&mut rhs_cur, Prec::None)?;
-            if rhs_cur.idx < rhs.len() {
-                return Err(Syntax::error(
-                    "Unexpected trailing tokens in `type` alias definition",
-                    &rhs[rhs_cur.idx].span,
-                ));
-            }
-            let ty_expr = TypeExpr::try_from_ast(rhs_ast)
-                .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
-            TypeDeclBody::Alias(ty_expr)
         };
 
         Ok(Spanned::new(
@@ -384,7 +450,7 @@ impl Parser {
         ))
     }
 
-    /// Parses `[opaque] record Name[a, b] = { field :: Type, ... } [where pred]`.
+    /// Parses `[opaque] record Name[a, b] = { field :: Type [= default], ... } [where pred]`.
     pub(super) fn parse_record_decl(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -480,6 +546,7 @@ impl Parser {
         cur.idx += 1;
 
         let mut fields = Vec::new();
+        let mut defaults = Vec::new();
         let mut seen_fields = HashSet::new();
         for line in lines {
             for entry in Parser::split_top_level_commas(&line.item, true) {
@@ -513,7 +580,35 @@ impl Parser {
                         &entry[0].span,
                     ));
                 }
-                let ty_slice = &entry[2..];
+                let after_colon = &entry[2..];
+                let eq_pos = after_colon
+                    .iter()
+                    .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="));
+                let (ty_slice, default_slice_opt) = match eq_pos {
+                    Some(eq_idx) => {
+                        if eq_idx == 0 {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected a field type before `=` for field `{}` in `record {}`",
+                                    field_name, name
+                                ),
+                                &after_colon[0].span,
+                            ));
+                        }
+                        let def_slice = &after_colon[eq_idx + 1..];
+                        if def_slice.is_empty() {
+                            return Err(Syntax::error(
+                                &format!(
+                                    "Expected a default value expression after `=` for field `{}` in `record {}`",
+                                    field_name, name
+                                ),
+                                &after_colon[eq_idx].span,
+                            ));
+                        }
+                        (&after_colon[..eq_idx], Some(def_slice))
+                    }
+                    None => (after_colon, None),
+                };
                 let mut ty_cur = Cursor::new(ty_slice);
                 let ty_ast = self.expr_in_type_mode(&mut ty_cur, Prec::None)?;
                 if ty_cur.idx < ty_slice.len() {
@@ -527,6 +622,31 @@ impl Parser {
                 }
                 let ty_expr = TypeExpr::try_from_ast(ty_ast)
                     .map_err(|(msg, sp)| Syntax::error(&msg, &sp))?;
+                if let Some(def_slice) = default_slice_opt {
+                    let default_ast = self.with_lexical_schema_scope(|p| {
+                        let prev_type = p.in_type_expr;
+                        let prev_pat = p.in_pattern;
+                        p.in_type_expr = false;
+                        p.in_pattern = false;
+                        let mut def_cur = Cursor::new(def_slice);
+                        let res = p.expr(&mut def_cur, Prec::None).and_then(|expr| {
+                            if !def_cur.is_eof() {
+                                return Err(Syntax::error(
+                                    &format!(
+                                        "Unexpected trailing tokens in default value of field `{}` in `record {}`",
+                                        field_name, name
+                                    ),
+                                    &def_slice[def_cur.idx].span,
+                                ));
+                            }
+                            Ok(expr)
+                        });
+                        p.in_type_expr = prev_type;
+                        p.in_pattern = prev_pat;
+                        res
+                    })?;
+                    defaults.push((field_name.clone(), default_ast));
+                }
                 fields.push((field_name, ty_expr));
             }
         }
@@ -592,7 +712,11 @@ impl Parser {
                 name,
                 params,
                 is_opaque,
-                body: TypeDeclBody::Record { fields, contract },
+                body: TypeDeclBody::Record {
+                    fields,
+                    defaults,
+                    contract,
+                },
             }))),
             Span::combine(&kw_span, &end_span),
         ))
@@ -2340,7 +2464,7 @@ impl Parser {
             ));
         }
 
-        let mut suffix = self.symbols.len();
+        let mut suffix = 0usize;
         let dict_field_name = loop {
             let candidate = format!("__impl_{}_{}", trait_name, suffix);
             if !self.symbols.contains_key(&candidate) {
@@ -2502,7 +2626,7 @@ impl Parser {
         }
     }
 
-    /// Parses `mod do ... end` module definitions.
+    /// Parses `module do ... end` module definitions.
     pub(super) fn parse_mod(
         &mut self,
         cur: &mut Cursor<'_>,
@@ -2510,14 +2634,20 @@ impl Parser {
         let kw_span = cur.trees[cur.idx].span.clone();
         cur.idx += 1;
         if cur.idx >= cur.trees.len() {
-            return Err(Syntax::error("Expected `do ... end` block after `mod`", &kw_span));
+            return Err(Syntax::error(
+                "Expected `do ... end` block after `module`",
+                &kw_span,
+            ));
         }
         let block_tok = &cur.trees[cur.idx];
         let lines = match &block_tok.item {
             TokenTree::Block(lines) => lines,
             other => {
                 return Err(Syntax::error(
-                    &format!("Expected `do ... end` block after `mod`, found {}", other),
+                    &format!(
+                        "Expected `do ... end` block after `module`, found {}",
+                        other
+                    ),
                     &block_tok.span,
                 ))
             }
@@ -3155,7 +3285,9 @@ fn ast_sym_escapes_or_reads_children(root: &Spanned<AST>, ctx_sym: SharedSymbol)
                         stack.push(e);
                     }
                 }
-                Base::Record(fields) | Base::NominalRecord(_, fields) => {
+                Base::Record(fields)
+                | Base::NominalRecord(_, fields)
+                | Base::NominalRecordDefaults(_, fields) => {
                     for (_, v) in fields {
                         stack.push(v);
                     }

@@ -16,7 +16,7 @@ impl Combine for Val-Box = do
     tag-of (Full _) = "nonpos"
 end
 
-helper-mod = mod do
+helper-mod = module do
     @pub { bump-twice, pub-val }
     secret-add = x -> x + 2
     pub-val = 1_000

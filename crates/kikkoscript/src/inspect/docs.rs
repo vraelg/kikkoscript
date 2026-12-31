@@ -55,14 +55,14 @@ const BUILTIN_CONDITION_DOCS: &[(&str, CompletionKind, &str, &str)] = &[
     (
         ":std/zero-div",
         CompletionKind::Condition,
-        ":std/zero-div { op :: String, message :: String }",
-        "Raised on division or remainder by zero, or `rat n 0`.",
+        ":std/zero-div { dividend :: a, divisor :: a, op :: String, message :: String }",
+        "Raised on division or remainder by zero (`/`, `mod`, `rem`, `div-euclid`, `rem-euclid`, `u64-div`, `u64-rem`), `rat n 0`, or `0.0 ** -n`.",
     ),
     (
         ":std/arithmetic-overflow",
         CompletionKind::Condition,
         ":std/arithmetic-overflow { op :: String, message :: String }",
-        "Raised when exact `Rat` numerator or denominator exceeds signed 64-bit `Int` range.",
+        "Raised when signed 64-bit `Int` or exact `Rat` arithmetic overflows (`+`, `-`, `*`, `/`, `mod`, `rem`, `**`, unary `-`, `abs`, `div-euclid`, `rem-euclid`, `rat-num`, `rat-den`).",
     ),
     (
         ":std/invalid-float",
@@ -224,8 +224,8 @@ pub fn static_completion_entries() -> Vec<CompletionEntry> {
     for kw in [
         "true", "false", "if", "else", "match", "type", "record", "opaque", "trait",
         "impl", "for", "where", "effect", "can", "on-restart", "on-raise", "on-warn", "on-effect",
-        "handle", "handler", "restart", "raise", "warn", "defer", "do", "end", "mod", "use", "as",
-        "@pub", "mut", "macro", "quote", "grammar", "actions",
+        "handle", "handler", "restart", "raise", "warn", "defer", "do", "end", "module", "use", "as",
+        "@pub", "mut", "macro", "quote", "grammar", "actions", "and", "or", "mod", "rem",
     ] {
         out.push(CompletionEntry {
             label: kw.to_string(),

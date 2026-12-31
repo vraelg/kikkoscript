@@ -113,7 +113,9 @@ fn sst_contains_decimal(sst: &SST) -> bool {
             },
             Base::Label(_, _) | Base::Use(_) | Base::Pub(_) | Base::TypeUse(_) => false,
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| sst_contains_decimal(&x.item)),
-            Base::Record(fs) | Base::NominalRecord(_, fs) => fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
+            Base::Record(fs) | Base::NominalRecord(_, fs) | Base::NominalRecordDefaults(_, fs) => {
+                fs.iter().any(|(_, v)| sst_contains_decimal(&v.item))
+            }
             Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => sst_contains_decimal(&b.item) || fs.iter().any(|(_, v)| sst_contains_decimal(&v.item)),
             Base::Field(r, _) | Base::UnaryOp(_, r) | Base::Module(r, _) | Base::Raise(r) | Base::Warn(r) | Base::Defer(r) | Base::TypeAscribe(r, _) => sst_contains_decimal(&r.item),
             Base::Assign(p, rhs) | Base::DeclareMut(p, rhs) | Base::MutAssign(p, rhs) => pat_contains_decimal(&p.item) || sst_contains_decimal(&rhs.item),
@@ -152,17 +154,16 @@ fn sst_contains_decimal(sst: &SST) -> bool {
 pub(crate) fn sst_contains_trait_or_impl(sst: &SST) -> bool {
     match sst {
         SST::Base(base) => match base {
-            Base::Trait(_) | Base::Impl(_) => true,
+            Base::Trait(_) | Base::Impl(_) | Base::NominalRecordDefaults(_, _) => true,
             Base::TypeDecl(td) => {
                 td.is_opaque
-                    || matches!(
-                        td.body,
-                        crate::construct::tree::TypeDeclBody::Contract { .. }
-                            | crate::construct::tree::TypeDeclBody::Record {
-                                contract: Some(_),
-                                ..
-                            }
-                    )
+                    || match &td.body {
+                        crate::construct::tree::TypeDeclBody::Contract { .. } => true,
+                        crate::construct::tree::TypeDeclBody::Record {
+                            defaults, contract, ..
+                        } => contract.is_some() || !defaults.is_empty(),
+                        _ => false,
+                    }
             }
             Base::Lit(_)
             | Base::Wildcard
@@ -327,6 +328,20 @@ pub(crate) fn compile_session_wrapper(
         )
     };
 
+    let session_external_shapes: HashMap<String, (Arc<interface::PortableModuleShape>, bool)> =
+        if let Some(bundle) = env_std_bundle {
+            let mut m = HashMap::new();
+            let repl_env_shape = Arc::new(interface::PortableModuleShape {
+                exports: vec![("std".to_string(), Some((*bundle.shape).clone()))],
+                type_exports: BTreeSet::new(),
+                internal_origins: BTreeMap::new(),
+            });
+            m.insert("__repl_env".to_string(), (repl_env_shape, true));
+            m
+        } else {
+            HashMap::new()
+        };
+
     let has_traits = force_typecheck
         || wrapper_stmts
             .iter()
@@ -334,7 +349,8 @@ pub(crate) fn compile_session_wrapper(
     if !has_traits {
         let wrapper_lambda = build_lambda(wrapper_stmts, &export_names, &mut symbols);
         let cst = Desugarer::desugar(wrapper_lambda)?;
-        let (sst, scope, meta) = Hoister::hoist_with_meta(cst, symbols)?;
+        let (sst, scope, meta, _) =
+            Hoister::hoist_with_external_shapes(cst, symbols, session_external_shapes, true)?;
         if let Some(spans) = float_spans {
             return Ok((
                 Compiler::compile_with_float_spans(sst, scope, spans)?,
@@ -375,8 +391,12 @@ pub(crate) fn compile_session_wrapper(
         user_span.clone(),
     );
     let check_cst = Desugarer::desugar(check_lambda)?;
-    let (check_sst, _check_scope, check_meta) =
-        Hoister::hoist_with_meta(check_cst, symbols.clone())?;
+    let (check_sst, _check_scope, check_meta, _) = Hoister::hoist_with_external_shapes(
+        check_cst,
+        symbols.clone(),
+        session_external_shapes.clone(),
+        true,
+    )?;
     let (_inferred, _floats, check_plan, _next, extracted_schemes) =
         Unifier::check_session_with_env_schemes(
             &check_sst,
@@ -421,7 +441,8 @@ pub(crate) fn compile_session_wrapper(
         &mut symbols,
     );
     let final_cst = Desugarer::desugar(final_lambda)?;
-    let (final_sst, final_scope, final_meta) = Hoister::hoist_with_meta(final_cst, symbols)?;
+    let (final_sst, final_scope, final_meta, _) =
+        Hoister::hoist_with_external_shapes(final_cst, symbols, session_external_shapes, true)?;
     let (_inferred, resolved_floats, mut trait_plan, mut next_sym, _) =
         Unifier::check_session_with_env_schemes(
             &final_sst,
@@ -464,7 +485,9 @@ pub(crate) fn ast_any(ast: &AST, mut pred: impl FnMut(&AST) -> bool) -> bool {
                         stack.push(&x.item);
                     }
                 }
-                Base::Record(fs) | Base::NominalRecord(_, fs) => {
+                Base::Record(fs)
+                | Base::NominalRecord(_, fs)
+                | Base::NominalRecordDefaults(_, fs) => {
                     for (_, v) in fs {
                         stack.push(&v.item);
                     }
@@ -573,8 +596,7 @@ pub(crate) fn ast_any(ast: &AST, mut pred: impl FnMut(&AST) -> bool) -> bool {
                     stack.push(&b.item);
                 }
                 crate::construct::tree::Sugar::Keyword(_)
-                | crate::construct::tree::Sugar::EffectRow(_)
-                | crate::construct::tree::Sugar::TypeReduce(_) => {}
+                | crate::construct::tree::Sugar::EffectRow(_) => {}
             },
         }
     }
@@ -585,17 +607,17 @@ pub(crate) fn ast_any(ast: &AST, mut pred: impl FnMut(&AST) -> bool) -> bool {
 /// contract declaration without consuming native call stack frames.
 pub(crate) fn ast_contains_trait_or_impl(ast: &AST) -> bool {
     ast_any(ast, |cur| match cur {
-        AST::Base(Base::Trait(_) | Base::Impl(_)) => true,
+        AST::Base(Base::Trait(_) | Base::Impl(_) | Base::NominalRecordDefaults(_, _))
+        | AST::Sugar(crate::construct::tree::Sugar::NominalOpenRecord(_, _)) => true,
         AST::Base(Base::TypeDecl(td)) => {
             td.is_opaque
-                || matches!(
-                    td.body,
-                    crate::construct::tree::TypeDeclBody::Contract { .. }
-                        | crate::construct::tree::TypeDeclBody::Record {
-                            contract: Some(_),
-                            ..
-                        }
-                )
+                || match &td.body {
+                    crate::construct::tree::TypeDeclBody::Contract { .. } => true,
+                    crate::construct::tree::TypeDeclBody::Record {
+                        defaults, contract, ..
+                    } => contract.is_some() || !defaults.is_empty(),
+                    _ => false,
+                }
         }
         _ => false,
     })

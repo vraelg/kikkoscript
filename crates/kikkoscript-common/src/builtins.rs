@@ -177,6 +177,7 @@ define_builtins! {
     StrSlice => ("str-slice", 3, Public),
     Inspect => ("inspect", 1, Public),
     PrimToString => ("__prim-to-string", 1, CompilerInternal),
+    PrimEq => ("__prim-eq", 2, CompilerInternal),
     // Core math, numeric conversion & bitwise primitives
     Abs => ("abs", 1, Public),
     Min => ("min", 2, Public),
@@ -322,6 +323,8 @@ define_builtins! {
     StrConcat => ("str-concat", 1, Public),
     /// Internal target for typed smartmatch (`lhs ~~ rhs`).
     SmartMatch => ("__smart-match", 1, BytecodeInternal),
+    /// Internal target for Euclidean remainder operator (`lhs mod rhs`).
+    ModEuclid => ("__mod-euclid", 1, BytecodeInternal),
     // Static Leijen Scoped Labels multi-mixin record merge (`{ ..a, ..b, k: v }`)
     RecordMerge => ("record-merge", 2, Public),
     // Runtime type predicates (enabling flow-sensitive occurrence typing)
@@ -463,6 +466,10 @@ define_builtins! {
     BytesLastIndexOf => ("bytes-last-index-of", 2, Public),
     /// Last byte offset of `needle` inside `hay` starting at or before `from` (`Bytes -> Int -> Bytes -> Option[Int]`).
     BytesLastIndexOfFrom => ("bytes-last-index-of-from", 3, Public),
+    /// First byte offset of single byte `b` (`0..=255`) inside `hay` (`Int -> Bytes -> Option[Int]`); returns `None` outside `0..=255`.
+    BytesIndexOfByte => ("bytes-index-of-byte", 2, Public),
+    /// Last byte offset of single byte `b` (`0..=255`) inside `hay` (`Int -> Bytes -> Option[Int]`); returns `None` outside `0..=255`.
+    BytesLastIndexOfByte => ("bytes-last-index-of-byte", 2, Public),
     // Remaining symmetric `str-*index-of*` primitives (completing the 8-function matrix)
     /// First UAX #29 grapheme-aligned index of `needle` inside `hay` at or after `from` (`String -> Int -> String -> Option[Int]`).
     StrIndexOfFrom => ("str-index-of-from", 3, Public),

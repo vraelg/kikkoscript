@@ -32,7 +32,7 @@ fn bare_dotted_keywords_and_namespaced_map_guards() {
         .eval_str_as(
             r##"
 cfg = { :net.tls 443, :net.http 80 }
-ns-cfg = #:net.tls{ :verify "strict", :_/raw "ok" }
+ns-cfg = { :net.tls/verify "strict", :raw "ok" }
 
 classify :: (:net.tls | :net.http) -> Int
 classify = match do
@@ -53,18 +53,18 @@ assert-eq (:raw ns-cfg) (Some "ok")
 assert-eq (classify :net.tls, classify :net.http) (443, 80)
 
 ;; `.ii` parser, serializer, and formatter round-trip for bare dotted keywords
-;; and dotted namespaced map shorthands.
+;; and namespaced keyword map entries.
 parsed-kw = ok-unwrap (std.ii.parse ":net.tls")
 assert-eq (std.ii.as-keyword parsed-kw) (Some :net.tls)
 assert-eq (std.ii.stringify parsed-kw) ":net.tls"
 assert-eq (ok-unwrap (std.ii.format ":net.tls")) ":net.tls\n"
 
-parsed-map = ok-unwrap (std.ii.parse "#:net.tls{ :verify true, :_/raw 1 }")
+parsed-map = ok-unwrap (std.ii.parse "{ :net.tls/verify true, :raw 1 }")
 assert-eq (std.ii.get-keyword :net.tls/verify parsed-map |?> std.ii.as-bool) (Some true)
 assert-eq (std.ii.get-keyword :raw parsed-map |?> std.ii.as-int) (Some 1)
 assert-eq (ok-unwrap (std.ii.format "{ :net.tls 1 }")) "{ :net.tls 1 }\n"
 
-;; Unqualified dotted keys remain rejected inside `#:ns{ ... }` in `.ii`.
+;; `#:ns{ ... }` is cleanly rejected in `.ii`.
 assert-eq (is-err (std.ii.parse "#:db{ :a.b 1 }")) true
 true
 "##,
@@ -72,20 +72,14 @@ true
         .expect("bare dotted keywords and .ii interop must succeed");
     assert!(ok);
 
-    // Unqualified dotted keys inside `#:ns{ ... }` must fail at parse time in `.kk`.
-    let kk_err = compile_with_prelude_checked(Source::source("x = #:db{ :a.b 1 }\nx"))
-        .expect_err("unqualified dotted key inside #:db{ :a.b 1 } must be rejected in .kk");
+    // `#:ns{ ... }` is cleanly rejected at lex time in `.kk`.
     assert!(
-        kk_err.to_string().contains("dotted")
-            || kk_err.to_string().contains("keyword")
-            || kk_err.to_string().contains("namespace"),
-        "expected namespaced-map dotted-key diagnostic, got: {}",
-        kk_err
+        compile_with_prelude_checked(Source::source("x = #:db{ :a.b 1 }\nx")).is_err(),
+        "#:db{{ ... }} must be rejected in .kk"
     );
 
-    // Highlighter parity: `:net.tls`, `:net.tls/verify`, and `#:net.tls{ :verify true }`
-    // render as complete keyword/ns-map spans without splitting at `.`.
-    let html = highlight_kk_html("m = #:net.tls{ :verify :net.tls }\nk = :net.tls/verify\n");
+    // Highlighter parity: `:net.tls` and `:net.tls/verify` render as complete keyword spans without splitting at `.`.
+    let html = highlight_kk_html("m = { :net.tls/verify :net.tls }\nk = :net.tls/verify\n");
     assert!(
         html.contains(">:net.tls</span>"),
         "expected intact :net.tls span in highlighted HTML, got: {}",
@@ -94,11 +88,6 @@ true
     assert!(
         html.contains(">:net.tls/verify</span>"),
         "expected intact :net.tls/verify span in highlighted HTML, got: {}",
-        html
-    );
-    assert!(
-        html.contains(">#:net.tls</span>"),
-        "expected intact #:net.tls span in highlighted HTML, got: {}",
         html
     );
 }
@@ -148,11 +137,9 @@ assert-eq (is-err (keyword-qualify :a.b :c.d)) true
 
 ;; 4. `std.map.qualify-keys` validates prefix even on empty maps, supports partial application,
 ;;    and fails closed if any key is a bare dotted keyword.
-assert-eq (std.map.qualify-keys :net.tls {}) (Ok {})
+assert-eq (std.map.qualify-keys :net.tls ({} :: Map[Keyword, String])) (Ok {})
 assert-eq (is-err (std.map.qualify-keys :net/tls {})) true
-assert-eq
-    (std.map.qualify-keys :net.tls { :verify "strict", :cipher/suite "aes" })
-    (Ok { :net.tls/verify "strict", :net.tls.cipher/suite "aes" })
+assert-eq (std.map.qualify-keys :net.tls { :verify "strict", :cipher/suite "aes" }) (Ok { :net.tls/verify "strict", :net.tls.cipher/suite "aes" })
 assert-eq (is-err (std.map.qualify-keys :net.tls { :a.b 1 })) true
 
 batch = [{ :host "a" }, { :sub/port "443" }] |> map (std.map.qualify-keys :db)
@@ -682,7 +669,7 @@ use std.par.{ map as par-map, filter as par-filter, flat-map as par-flat-map, Pa
 
 xs = [1, 2, 3, 4, 5, 6]
 assert-eq (std.par.map (x -> x * 10) xs) [10, 20, 30, 40, 50, 60]
-assert-eq (std.par.filter (x -> x % 2 == 0) xs) [2, 4, 6]
+assert-eq (std.par.filter (x -> x mod 2 == 0) xs) [2, 4, 6]
 assert-eq (std.par.flat-map (x -> [x, x * x]) [2, 3]) [2, 4, 3, 9]
 assert-eq (par-map inc [1, 2, 3]) [2, 3, 4]
 assert-eq (par-filter (x -> x > 2) [1, 2, 3, 4]) [3, 4]
@@ -973,7 +960,7 @@ fn panel_a_m02_replay_enforces_generative_opaque_scope_bijection() {
     //    (extra preceding opaque modules shift `A`'s scope_id from recorded run).
     let rec_record_src = r#"
 effect Sink-Opaque
-a = mod do
+a = module do
     @pub { Token, mk }
     opaque record Token = { v :: Int }
     mk = n -> Token { v = n }
@@ -982,15 +969,15 @@ Sink-Opaque (a.mk 1, a.mk 1)
 "#;
     let replay_shifted_same_scope_src = r#"
 effect Sink-Opaque
-pad1 = mod do
+pad1 = module do
     @pub { Pad1 }
     opaque record Pad1 = { x :: Int }
 end
-pad2 = mod do
+pad2 = module do
     @pub { Pad2 }
     opaque record Pad2 = { x :: Int }
 end
-a = mod do
+a = module do
     @pub { Token, mk }
     opaque record Token = { v :: Int }
     mk = n -> Token { v = n }
@@ -999,12 +986,12 @@ Sink-Opaque (a.mk 1, a.mk 1)
 "#;
     let replay_spoof_two_scopes_src = r#"
 effect Sink-Opaque
-a = mod do
+a = module do
     @pub { Token, mk }
     opaque record Token = { v :: Int }
     mk = n -> Token { v = n }
 end
-b = mod do
+b = module do
     @pub { Token, mk }
     opaque record Token = { v :: Int }
     mk = n -> Token { v = n }
@@ -1065,7 +1052,7 @@ Sink-Opaque (a.mk 1, b.mk 1)
     let rec_two_events_lbl = r#"
 effect Sink-First
 effect Sink-Second
-a = mod do
+a = module do
     @pub { Boxed, mk }
     opaque type Boxed = | Wrap Int
     mk = n -> Wrap n
@@ -1076,11 +1063,11 @@ Sink-Second (a.mk 2)
     let replay_shifted_lbl = r#"
 effect Sink-First
 effect Sink-Second
-pad = mod do
+pad = module do
     @pub { Ignored }
     opaque type Ignored = | Ignore Int
 end
-a = mod do
+a = module do
     @pub { Boxed, mk }
     opaque type Boxed = | Wrap Int
     mk = n -> Wrap n
@@ -1091,12 +1078,12 @@ Sink-Second (a.mk 2)
     let replay_cross_event_spoof_lbl = r#"
 effect Sink-First
 effect Sink-Second
-a = mod do
+a = module do
     @pub { Boxed, mk }
     opaque type Boxed = | Wrap Int
     mk = n -> Wrap n
 end
-b = mod do
+b = module do
     @pub { Boxed, mk }
     opaque type Boxed = | Wrap Int
     mk = n -> Wrap n

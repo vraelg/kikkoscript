@@ -54,6 +54,13 @@ use crate::{
     },
 };
 
+/// Sentinel symbol attached to `Base::Label` nodes synthesized from
+/// cross-module `PortableConst` record defaults. Opaque constructors are
+/// statically rejected inside record defaults, so `rewrite_opaque_expr` must
+/// never seal a `PORTABLE_CONST_LABEL_SYM` label against an unrelated local
+/// consumer `opaque` ADT sharing the same constructor name.
+pub(crate) const PORTABLE_CONST_LABEL_SYM: UniqueSymbol = UniqueSymbol(usize::MAX);
+
 #[inline]
 fn checked_u16(val: usize, what: &str, span: Option<&Span>) -> Result<u16, Syntax> {
     u16::try_from(val).map_err(|_| {
@@ -305,7 +312,7 @@ impl Compiler {
         checked_u16(self.scope.locals.len(), "Local variable count", None)
     }
 
-    /// Interns `data` into `self.lambda.constants` in O(1) amortized time for
+        /// Interns `data` into `self.lambda.constants` in O(1) amortized time for
     /// hashable scalars/strings/labels/builtins and appends unique child
     /// `Data::Lambda` values directly without O(K) deep bytecode comparisons.
     fn intern_const(&mut self, data: Data) -> Result<u16, Syntax> {
@@ -318,7 +325,7 @@ impl Compiler {
                 self.const_index.insert(key, idx);
                 idx
             }
-        } else if matches!(data, Data::Lambda(_)) {
+        } else if matches!(data, Data::Lambda(_) | Data::Record(_)) {
             let idx = self.lambda.constants.len();
             self.lambda.constants.push(data);
             idx
@@ -414,6 +421,13 @@ impl Compiler {
             SST::Base(Base::Record(fields) | Base::NominalRecord(_, fields)) => {
                 self.record(fields, &sst.span)
             }
+            SST::Base(Base::NominalRecordDefaults(name, _)) => Err(Syntax::error(
+                &format!(
+                    "Internal compiler error: unelaborated default-fill construction for record `{}` reached bytecode compilation",
+                    name
+                ),
+                &sst.span,
+            )),
             SST::Base(
                 Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields),
             ) => self.record_update(base, fields, &sst.span),
@@ -641,6 +655,12 @@ impl Compiler {
     }
 
     fn record(&mut self, fields: &[(String, Spanned<SST>)], span: &Span) -> Result<(), Syntax> {
+        if Self::can_fold_const_record(fields, 0) {
+            let data = self.eval_const_record(fields)?;
+            let idx = self.intern_const(data)?;
+            self.code_buf.push(IrOp::Con(idx));
+            return Ok(());
+        }
         let count = checked_u16(fields.len(), "Record field count", Some(span))?;
         for (name, value) in fields {
             let key_index = self.intern_const(Data::string(name.clone()))?;
@@ -649,6 +669,79 @@ impl Compiler {
         }
         self.code_buf.push(IrOp::Record(count));
         Ok(())
+    }
+
+    fn can_fold_const_record(fields: &[(String, Spanned<SST>)], depth: usize) -> bool {
+        if depth > 8 || fields.len() > 64 {
+            return false;
+        }
+        fields
+            .iter()
+            .all(|(_, v)| Self::can_fold_const_record_val(v, depth + 1))
+    }
+
+    fn can_fold_const_record_val(mut expr: &Spanned<SST>, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        while let SST::Base(Base::TypeAscribe(inner, _)) = &expr.item {
+            expr = inner.as_ref();
+        }
+        match &expr.item {
+            SST::Base(Base::Lit(lit)) => !matches!(lit, Lit::Regex(_)),
+            SST::Base(Base::Builtin(_) | Base::Label(_, _)) => true,
+            SST::Base(Base::Record(fs) | Base::NominalRecord(_, fs)) => {
+                Self::can_fold_const_record(fs, depth + 1)
+            }
+            SST::ScopedLambda(sl) => sl.scope.nonlocals.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn eval_const_record(&mut self, fields: &[(String, Spanned<SST>)]) -> Result<Data, Syntax> {
+        if fields.is_empty() {
+            return Ok(Data::empty_record_shared());
+        }
+        let mut map = BTreeMap::new();
+        for (name, val) in fields {
+            let data = self.eval_const_record_val(val)?;
+            map.insert(name.clone(), data);
+        }
+        Ok(Data::record(map))
+    }
+
+    fn eval_const_record_val(&mut self, mut expr: &Spanned<SST>) -> Result<Data, Syntax> {
+        while let SST::Base(Base::TypeAscribe(inner, _)) = &expr.item {
+            expr = inner.as_ref();
+        }
+        match &expr.item {
+            SST::Base(Base::Lit(lit)) => Ok(match lit {
+                Lit::Decimal(pair) => {
+                    if self.decimal_float_spans.contains(&expr.span.key()) {
+                        Data::Float(pair.1)
+                    } else {
+                        Data::rat(pair.0)
+                    }
+                }
+                other => other.clone().into_data(),
+            }),
+            SST::Base(Base::Builtin(b)) => Ok(Data::Builtin(*b)),
+            SST::Base(Base::Label(_, name)) => Ok(Data::label(name.clone(), Data::Unit)),
+            SST::Base(Base::Record(fs) | Base::NominalRecord(_, fs)) => {
+                self.eval_const_record(fs)
+            }
+            SST::ScopedLambda(sl) => {
+                let lam = self.compile_lambda_body(
+                    &sl.arg,
+                    &sl.extra_args,
+                    &sl.body,
+                    sl.scope.clone(),
+                    None,
+                )?;
+                Ok(Data::Lambda(Arc::new(lam)))
+            }
+            _ => unreachable!("guarded by can_fold_const_record_val"),
+        }
     }
 
     /// Compiles `{ ..base, k1: v1, ... }`. Evaluates field values first and
@@ -1522,14 +1615,14 @@ impl Compiler {
         self.lit(Lit::Unit)
     }
 
-    fn lambda_with_self(
+    fn compile_lambda_body(
         &mut self,
         pattern: &Spanned<Pattern<UniqueSymbol>>,
         extra_args: &[Spanned<Pattern<UniqueSymbol>>],
         expression: &Spanned<SST>,
         scope: Scope,
         self_symbol: Option<UniqueSymbol>,
-    ) -> Result<(), Syntax> {
+    ) -> Result<Lambda, Syntax> {
         let arity = u16::try_from(1 + extra_args.len()).map_err(|_| {
             Syntax::error("Function arity exceeds maximum (255)", &pattern.span)
         })?;
@@ -1576,7 +1669,19 @@ impl Compiler {
             self.code_buf.push(IrOp::Return(locals));
             self.finish_lambda()?;
         }
-        let lambda = self.exit_scope().lambda;
+        Ok(self.exit_scope().lambda)
+    }
+
+    fn lambda_with_self(
+        &mut self,
+        pattern: &Spanned<Pattern<UniqueSymbol>>,
+        extra_args: &[Spanned<Pattern<UniqueSymbol>>],
+        expression: &Spanned<SST>,
+        scope: Scope,
+        self_symbol: Option<UniqueSymbol>,
+    ) -> Result<(), Syntax> {
+        let lambda =
+            self.compile_lambda_body(pattern, extra_args, expression, scope, self_symbol)?;
 
         let is_zero_cap = lambda.captures.is_empty();
         let lambda_index = self.intern_const(Data::Lambda(Arc::new(lambda)))?;
@@ -1801,8 +1906,13 @@ impl Compiler {
         in_tail: bool,
     ) -> Result<(), Syntax> {
         let span = Span::combine(&left.span, &right.span);
-        if op == BinOp::SmartMatch {
-            let idx = self.intern_const(Data::Builtin(Builtin::SmartMatch))?;
+        if op == BinOp::SmartMatch || op == BinOp::Mod {
+            let builtin = if op == BinOp::Mod {
+                Builtin::ModEuclid
+            } else {
+                Builtin::SmartMatch
+            };
+            let idx = self.intern_const(Data::Builtin(builtin))?;
             self.code_buf.push(IrOp::Con(idx));
             self.walk(left)?;
             self.walk(right)?;
@@ -1834,7 +1944,7 @@ impl Compiler {
             BinOp::Greater => IrOp::Greater,
             BinOp::LessEqual => IrOp::LessEqual,
             BinOp::GreaterEqual => IrOp::GreaterEqual,
-            BinOp::SmartMatch => unreachable!(),
+            BinOp::Mod | BinOp::SmartMatch => unreachable!(),
         };
         self.code_buf.push(ir);
         Ok(())
@@ -2144,7 +2254,9 @@ fn collect_writes_and_defs<'a>(
                     collect_writes_and_defs(item, scope, in_this_scope, write_counts, lambda_defs);
                 }
             }
-            Base::Record(fields) | Base::NominalRecord(_, fields) => {
+            Base::Record(fields)
+            | Base::NominalRecord(_, fields)
+            | Base::NominalRecordDefaults(_, fields) => {
                 for (_, val) in fields {
                     collect_writes_and_defs(val, scope, in_this_scope, write_counts, lambda_defs);
                 }
@@ -2339,7 +2451,9 @@ fn all_self_refs_are_tuple_calls(
             Base::Tuple(items) | Base::List(items) | Base::Block(items) => items
                 .iter()
                 .all(|i| all_self_refs_are_tuple_calls(i, target, k, false, found_self_call)),
-            Base::Record(fields) | Base::NominalRecord(_, fields) => fields
+            Base::Record(fields)
+            | Base::NominalRecord(_, fields)
+            | Base::NominalRecordDefaults(_, fields) => fields
                 .iter()
                 .all(|(_, v)| all_self_refs_are_tuple_calls(v, target, k, false, found_self_call)),
             Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields) => {
@@ -2476,7 +2590,9 @@ fn captures_in_nested_scopes(sst: &Spanned<SST>, target: UniqueSymbol) -> bool {
             Base::Tuple(items) | Base::List(items) | Base::Block(items) => {
                 items.iter().any(|i| captures_in_nested_scopes(i, target))
             }
-            Base::Record(fields) | Base::NominalRecord(_, fields) => fields
+            Base::Record(fields)
+            | Base::NominalRecord(_, fields)
+            | Base::NominalRecordDefaults(_, fields) => fields
                 .iter()
                 .any(|(_, v)| captures_in_nested_scopes(v, target)),
             Base::RecordUpdate(base, fields) | Base::NominalRecordUpdate(_, base, fields) => {
@@ -2671,7 +2787,9 @@ fn sst_has_direct_defer(sst: &SST) -> bool {
             Base::Defer(_) => true,
             Base::Block(_) => false,
             Base::Tuple(xs) | Base::List(xs) => xs.iter().any(|x| sst_has_direct_defer(&x.item)),
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 fs.iter().any(|(_, v)| sst_has_direct_defer(&v.item))
             }
             Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
@@ -2981,7 +3099,9 @@ fn collect_local_mod_adt_ctors(sst: &SST, out: &mut ExternalAdtCtorMap) {
                     collect_local_mod_adt_ctors(&x.item, out);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     collect_local_mod_adt_ctors(&v.item, out);
                 }
@@ -3119,7 +3239,9 @@ pub(crate) fn sst_has_opaque_type_decl(sst: &SST) -> bool {
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 xs.iter().any(|x| sst_has_opaque_type_decl(&x.item))
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 fs.iter().any(|(_, v)| sst_has_opaque_type_decl(&v.item))
             }
             Base::RecordUpdate(b, fs) | Base::NominalRecordUpdate(_, b, fs) => {
@@ -3275,15 +3397,22 @@ fn max_sym_in_sst_rec(sst: &SST, max_id: &mut usize) {
             }
         }
         SST::Base(base) => match base {
-            Base::Symbol(s) | Base::Label(s, _) | Base::Effect(s, _) => {
+            Base::Symbol(s) | Base::Effect(s, _) => {
                 *max_id = (*max_id).max(s.0);
+            }
+            Base::Label(s, _) => {
+                if *s != PORTABLE_CONST_LABEL_SYM {
+                    *max_id = (*max_id).max(s.0);
+                }
             }
             Base::Block(xs) | Base::Tuple(xs) | Base::List(xs) => {
                 for x in xs {
                     max_sym_in_sst_rec(&x.item, max_id);
                 }
             }
-            Base::Record(fs) | Base::NominalRecord(_, fs) => {
+            Base::Record(fs)
+            | Base::NominalRecord(_, fs)
+            | Base::NominalRecordDefaults(_, fs) => {
                 for (_, v) in fs {
                     max_sym_in_sst_rec(&v.item, max_id);
                 }
@@ -3795,17 +3924,20 @@ fn rewrite_opaque_expr(
                     );
                 }
             }
-            Base::Label(_, ctor) => {
-                if let Some((type_name, scope_sym)) = lookup_opaque_ctor(stack, ctor) {
-                    used_syms.insert(scope_sym);
-                    let orig = mem::replace(
-                        sst,
-                        Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
-                    );
-                    *sst = wrap_seal_call(Builtin::SealOpaqueLabel, type_name, scope_sym, orig);
+            Base::Label(sym, ctor) => {
+                if *sym != PORTABLE_CONST_LABEL_SYM {
+                    if let Some((type_name, scope_sym)) = lookup_opaque_ctor(stack, ctor) {
+                        used_syms.insert(scope_sym);
+                        let orig = mem::replace(
+                            sst,
+                            Spanned::new(SST::Base(Base::Lit(Lit::Unit)), span.clone()),
+                        );
+                        *sst =
+                            wrap_seal_call(Builtin::SealOpaqueLabel, type_name, scope_sym, orig);
+                    }
                 }
             }
-            Base::NominalRecord(name, fields) => {
+            Base::NominalRecord(name, fields) | Base::NominalRecordDefaults(name, fields) => {
                 for (_, v) in fields.iter_mut() {
                     rewrite_opaque_expr(v, current_scope, adt_ctors, stack, next_sym, used_syms);
                 }

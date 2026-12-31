@@ -9,6 +9,10 @@
 //! - `<cache_root>/kkb/<module_tree_id>.kkb` — cached verified `.kkb` v2
 //!   bytecode artifacts (`HostBytecode::to_bytes` / `from_bytes` with SHA-256
 //!   integrity and `Lambda::verify_detailed`).
+//! - `<cache_root>/test/<verdict_key>.ii` — HMAC-authenticated pure-test PASS
+//!   verdicts and static purity metadata keyed on full transitive
+//!   implementation content hashes, execution limits, and stdlib/runtime
+//!   versions.
 //!
 //! Security and fail-closed guarantees:
 //! - Refuses any symlink component under the validated cache root (including
@@ -21,7 +25,7 @@
 //!   silently falls back to a fresh compilation without aborting user builds.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::{Read, Write},
@@ -49,12 +53,17 @@ const XDG_APP_DIR: &str = "kikkoscript";
 const XDG_CACHE_SUBDIR: &str = "umibudo-cache";
 const CHECK_DIR: &str = "check";
 const KKB_DIR: &str = "kkb";
+const TEST_DIR: &str = "test";
 
 const CACHE_SCHEMA_VERSION: i64 = 3;
+const TEST_VERDICT_SCHEMA_VERSION: i64 = 2;
 const MAX_CHECK_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TEST_CACHE_BYTES: usize = 512 * 1024;
 const KKB_CACHE_MAGIC: &[u8; 9] = b"KKBCACHE\x01";
 const KKB_CACHE_HEADER_LEN: usize = 9 + 32;
 const CHECK_MAC_PREFIX: &str = "; kk-cache-mac-v1:";
+const TEST_MAC_PREFIX: &str = "; kk-test-mac-v1:";
+const TEST_PURITY_MAC_PREFIX: &str = "; kk-test-purity-mac-v1:";
 
 static EPHEMERAL_CACHE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 
@@ -1080,6 +1089,25 @@ pub struct CheckCacheEntry {
     pub warnings: Vec<(String, DiagnosticInfo)>,
 }
 
+/// Cached passing pure-test verdicts together with the exact set of callable
+/// `test-*` functions observed during pure module initialization so warm
+/// filtered runs skip non-callable `test-*` bindings identically to cold runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestVerdictCacheEntry {
+    pub passed: BTreeSet<String>,
+    pub callable: BTreeSet<String>,
+}
+
+/// Cached static purity classification for a compiled test module tree,
+/// indicating whether module initialization is pure and mutation-free
+/// (`init_pure`) and which discovered `test-*` functions have pure signatures
+/// (at most `Condition` / `Warning`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestPurityCacheEntry {
+    pub init_pure: bool,
+    pub pure_fns: BTreeSet<String>,
+}
+
 /// Persistent on-disk cache rooted at `<lock_root>/.umibudo/cache/` or an
 /// explicit external cache directory, cryptographically authenticated with a
 /// user-private local HMAC-SHA256 key stored outside the workspace so
@@ -1163,6 +1191,7 @@ impl PersistentCache {
         env_hasher.update(&BYTECODE_VERSION.to_le_bytes());
         env_hasher.update(edition.as_str().as_bytes());
         env_hasher.update(&[0u8]);
+        env_hasher.update(&kikkoscript::builtin_stdlib_fingerprint());
         env_hasher.update(extra_fingerprint);
         let env_fp = env_hasher.finalize_bytes();
 
@@ -1298,6 +1327,184 @@ impl PersistentCache {
         out.extend_from_slice(&mac);
         out.extend_from_slice(&bytes);
         write_atomic_no_symlink(&file_path, &out)
+    }
+
+    /// Computes a deterministic content-addressed key for pure-test verdict
+    /// caching strictly over the full transitive implementation content hash
+    /// (never `InterfaceHash`), execution limits, edition, runtime/bytecode
+    /// versions, built-in stdlib fingerprint, and test harness metadata.
+    pub fn compute_test_verdict_key(
+        module: &Module,
+        edition: Edition,
+        harness_fp: &str,
+        step_budget: usize,
+        max_frames: usize,
+        memory_budget: usize,
+    ) -> ModuleId {
+        let mut h = Sha256::new();
+        h.update(b"umibudo-test-v1\0");
+        h.update(&kikkoscript::builtin_stdlib_fingerprint());
+        h.update(&(step_budget as u64).to_le_bytes());
+        h.update(&(max_frames as u64).to_le_bytes());
+        h.update(&(memory_budget as u64).to_le_bytes());
+        h.update(&(harness_fp.len() as u64).to_le_bytes());
+        h.update(harness_fp.as_bytes());
+        let extra = h.finalize_bytes();
+        Self::compute_module_tree_key(module, edition, true, &extra)
+    }
+
+    /// Computes a deterministic key for static test-purity metadata over the
+    /// full transitive implementation content hash, edition, built-in stdlib
+    /// fingerprint, and test harness metadata.
+    pub fn compute_test_purity_key(
+        module: &Module,
+        edition: Edition,
+        harness_fp: &str,
+    ) -> ModuleId {
+        let mut h = Sha256::new();
+        h.update(b"umibudo-test-purity-v1\0");
+        h.update(&kikkoscript::builtin_stdlib_fingerprint());
+        h.update(&(harness_fp.len() as u64).to_le_bytes());
+        h.update(harness_fp.as_bytes());
+        let extra = h.finalize_bytes();
+        Self::compute_module_tree_key(module, edition, true, &extra)
+    }
+
+    /// Loads HMAC-authenticated passing pure-test verdicts under
+    /// `<cache_root>/test/<key>.ii`. Returns `None` on cache miss, symlink,
+    /// HMAC mismatch, or malformed payload.
+    pub fn load_test_verdicts(&self, key: ModuleId) -> Option<TestVerdictCacheEntry> {
+        self.verify_cache_dir_not_symlink().ok()?;
+        let sub = self.subdir_path(TEST_DIR);
+        let sub_meta = fs::symlink_metadata(&sub).ok()?;
+        if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_dir() {
+            return None;
+        }
+        let key_hex = Self::id_hex(key);
+        let file_path = sub.join(format!("{}.ii", key_hex));
+        let raw = read_regular_nofollow_bounded(&file_path, MAX_TEST_CACHE_BYTES + 128).ok()?;
+        let text = String::from_utf8(raw).ok()?;
+        let (first_line, payload) = text.split_once('\n')?;
+        let mac_hex = first_line.strip_prefix(TEST_MAC_PREFIX)?;
+        let stored_mac = hex_decode_32(mac_hex)?;
+        let expected_mac = hmac_sha256(
+            &self.auth_key,
+            &[
+                b"umibudo-test-v1\0",
+                key_hex.as_bytes(),
+                b"\0",
+                payload.as_bytes(),
+            ],
+        );
+        if !ct_eq(&stored_mac, &expected_mac) {
+            return None;
+        }
+        let val = ii::parse(payload).ok()?;
+        decode_test_verdicts(&val)
+    }
+
+    /// Persists HMAC-authenticated passing pure-test verdicts atomically under
+    /// `<cache_root>/test/<key>.ii`.
+    pub fn store_test_verdicts(
+        &self,
+        key: ModuleId,
+        entry: &TestVerdictCacheEntry,
+    ) -> Result<(), String> {
+        let sub = self.ensure_safe_subdir(TEST_DIR)?;
+        let key_hex = Self::id_hex(key);
+        let file_path = sub.join(format!("{}.ii", key_hex));
+        let val = encode_test_verdicts(entry);
+        let rendered = ii::stringify_pretty(&val);
+        let mac = hmac_sha256(
+            &self.auth_key,
+            &[
+                b"umibudo-test-v1\0",
+                key_hex.as_bytes(),
+                b"\0",
+                rendered.as_bytes(),
+            ],
+        );
+        let mut out = String::with_capacity(TEST_MAC_PREFIX.len() + 65 + rendered.len());
+        out.push_str(TEST_MAC_PREFIX);
+        out.push_str(&hex_encode_32(&mac));
+        out.push('\n');
+        out.push_str(&rendered);
+        if out.len() > MAX_TEST_CACHE_BYTES + 128 {
+            return Err(format!(
+                "Test verdict cache entry ({} bytes) exceeds maximum size ({} bytes)",
+                out.len(),
+                MAX_TEST_CACHE_BYTES + 128
+            ));
+        }
+        write_atomic_no_symlink(&file_path, out.as_bytes())
+    }
+
+    /// Loads HMAC-authenticated static test-purity metadata under
+    /// `<cache_root>/test/purity-<key>.ii`.
+    pub fn load_test_purity(&self, key: ModuleId) -> Option<TestPurityCacheEntry> {
+        self.verify_cache_dir_not_symlink().ok()?;
+        let sub = self.subdir_path(TEST_DIR);
+        let sub_meta = fs::symlink_metadata(&sub).ok()?;
+        if sub_meta.file_type().is_symlink() || !sub_meta.file_type().is_dir() {
+            return None;
+        }
+        let key_hex = Self::id_hex(key);
+        let file_path = sub.join(format!("purity-{}.ii", key_hex));
+        let raw = read_regular_nofollow_bounded(&file_path, MAX_TEST_CACHE_BYTES + 128).ok()?;
+        let text = String::from_utf8(raw).ok()?;
+        let (first_line, payload) = text.split_once('\n')?;
+        let mac_hex = first_line.strip_prefix(TEST_PURITY_MAC_PREFIX)?;
+        let stored_mac = hex_decode_32(mac_hex)?;
+        let expected_mac = hmac_sha256(
+            &self.auth_key,
+            &[
+                b"umibudo-test-purity-v1\0",
+                key_hex.as_bytes(),
+                b"\0",
+                payload.as_bytes(),
+            ],
+        );
+        if !ct_eq(&stored_mac, &expected_mac) {
+            return None;
+        }
+        let val = ii::parse(payload).ok()?;
+        decode_test_purity(&val)
+    }
+
+    /// Persists HMAC-authenticated static test-purity metadata atomically under
+    /// `<cache_root>/test/purity-<key>.ii`.
+    pub fn store_test_purity(
+        &self,
+        key: ModuleId,
+        entry: &TestPurityCacheEntry,
+    ) -> Result<(), String> {
+        let sub = self.ensure_safe_subdir(TEST_DIR)?;
+        let key_hex = Self::id_hex(key);
+        let file_path = sub.join(format!("purity-{}.ii", key_hex));
+        let val = encode_test_purity(entry);
+        let rendered = ii::stringify_pretty(&val);
+        let mac = hmac_sha256(
+            &self.auth_key,
+            &[
+                b"umibudo-test-purity-v1\0",
+                key_hex.as_bytes(),
+                b"\0",
+                rendered.as_bytes(),
+            ],
+        );
+        let mut out = String::with_capacity(TEST_PURITY_MAC_PREFIX.len() + 65 + rendered.len());
+        out.push_str(TEST_PURITY_MAC_PREFIX);
+        out.push_str(&hex_encode_32(&mac));
+        out.push('\n');
+        out.push_str(&rendered);
+        if out.len() > MAX_TEST_CACHE_BYTES + 128 {
+            return Err(format!(
+                "Test purity cache entry ({} bytes) exceeds maximum size ({} bytes)",
+                out.len(),
+                MAX_TEST_CACHE_BYTES + 128
+            ));
+        }
+        write_atomic_no_symlink(&file_path, out.as_bytes())
     }
 }
 
@@ -1501,6 +1708,105 @@ fn decode_check_entry(val: &IIValue) -> Option<CheckCacheEntry> {
         rendered_type: rendered_type.clone(),
         unhandled_effects,
         warnings,
+    })
+}
+
+fn encode_test_verdicts(entry: &TestVerdictCacheEntry) -> IIValue {
+    let mut root = BTreeMap::new();
+    root.insert(kw("schema"), IIValue::Int(TEST_VERDICT_SCHEMA_VERSION));
+    root.insert(
+        kw("passed"),
+        IIValue::List(entry.passed.iter().map(|s| IIValue::Str(s.clone())).collect()),
+    );
+    root.insert(
+        kw("callable"),
+        IIValue::List(
+            entry
+                .callable
+                .iter()
+                .map(|s| IIValue::Str(s.clone()))
+                .collect(),
+        ),
+    );
+    IIValue::Map(root)
+}
+
+fn decode_test_verdicts(val: &IIValue) -> Option<TestVerdictCacheEntry> {
+    let IIValue::Map(root) = val else {
+        return None;
+    };
+    let IIValue::Int(schema) = root.get(&kw("schema"))? else {
+        return None;
+    };
+    if *schema != TEST_VERDICT_SCHEMA_VERSION {
+        return None;
+    }
+    let IIValue::List(items) = root.get(&kw("passed"))? else {
+        return None;
+    };
+    let mut passed = BTreeSet::new();
+    for item in items {
+        let IIValue::Str(name) = item else {
+            return None;
+        };
+        passed.insert(name.clone());
+    }
+    let IIValue::List(callable_items) = root.get(&kw("callable"))? else {
+        return None;
+    };
+    let mut callable = BTreeSet::new();
+    for item in callable_items {
+        let IIValue::Str(name) = item else {
+            return None;
+        };
+        callable.insert(name.clone());
+    }
+    Some(TestVerdictCacheEntry { passed, callable })
+}
+
+fn encode_test_purity(entry: &TestPurityCacheEntry) -> IIValue {
+    let mut root = BTreeMap::new();
+    root.insert(kw("schema"), IIValue::Int(TEST_VERDICT_SCHEMA_VERSION));
+    root.insert(kw("init-pure"), IIValue::Bool(entry.init_pure));
+    root.insert(
+        kw("pure-fns"),
+        IIValue::List(
+            entry
+                .pure_fns
+                .iter()
+                .map(|s| IIValue::Str(s.clone()))
+                .collect(),
+        ),
+    );
+    IIValue::Map(root)
+}
+
+fn decode_test_purity(val: &IIValue) -> Option<TestPurityCacheEntry> {
+    let IIValue::Map(root) = val else {
+        return None;
+    };
+    let IIValue::Int(schema) = root.get(&kw("schema"))? else {
+        return None;
+    };
+    if *schema != TEST_VERDICT_SCHEMA_VERSION {
+        return None;
+    }
+    let IIValue::Bool(init_pure) = root.get(&kw("init-pure"))? else {
+        return None;
+    };
+    let IIValue::List(items) = root.get(&kw("pure-fns"))? else {
+        return None;
+    };
+    let mut pure_fns = BTreeSet::new();
+    for item in items {
+        let IIValue::Str(name) = item else {
+            return None;
+        };
+        pure_fns.insert(name.clone());
+    }
+    Some(TestPurityCacheEntry {
+        init_pure: *init_pure,
+        pure_fns,
     })
 }
 
@@ -2148,6 +2454,56 @@ mod tests {
             Some(&real_dir),
         );
         assert_eq!(loaded_ro, Some(seeded_key));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cache_store_guards_oversized_entries() {
+        let base = temp_root("oversized_test_cache");
+        let cache = PersistentCache::new(base.clone());
+        let key = ModuleId([7u8; 32]);
+
+        let mut huge_passed = BTreeSet::new();
+        for i in 0..8_000 {
+            huge_passed.insert(format!(
+                "mod/sub::test-name-padding-for-size-limit-{:05}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                i
+            ));
+        }
+        let huge_verdicts = TestVerdictCacheEntry {
+            passed: huge_passed.clone(),
+            callable: BTreeSet::new(),
+        };
+        let err_v = cache
+            .store_test_verdicts(key, &huge_verdicts)
+            .expect_err("oversized verdict cache entry must fail before write");
+        assert!(
+            err_v.contains("exceeds maximum size"),
+            "unexpected verdict size error: {}",
+            err_v
+        );
+        assert!(
+            cache.load_test_verdicts(key).is_none(),
+            "rejected oversized verdict entry must not leave a file on disk"
+        );
+
+        let huge_purity = TestPurityCacheEntry {
+            init_pure: true,
+            pure_fns: huge_passed,
+        };
+        let err_p = cache
+            .store_test_purity(key, &huge_purity)
+            .expect_err("oversized purity cache entry must fail before write");
+        assert!(
+            err_p.contains("exceeds maximum size"),
+            "unexpected purity size error: {}",
+            err_p
+        );
+        assert!(
+            cache.load_test_purity(key).is_none(),
+            "rejected oversized purity entry must not leave a file on disk"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

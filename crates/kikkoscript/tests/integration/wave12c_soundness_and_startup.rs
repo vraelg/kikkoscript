@@ -1163,7 +1163,7 @@ fn repl_session_does_not_persist_unloaded_json_sentinel_across_turns() {
         .expect("bind unloaded json-parse result");
     sess.eval_str("s = json-stringify")
         .expect("bind unloaded json-stringify fn");
-    sess.eval_str("m = mod do\n  @pub { parse }\n  parse = json-parse\nend")
+    sess.eval_str("m = module do\n  @pub { parse }\n  parse = json-parse\nend")
         .expect("bind module exporting unloaded json-parse");
 
     // Because `scheme_is_session_closed_safe` rejects `__kikko_unloaded::*`,
