@@ -6117,11 +6117,16 @@ p1.a + p1.b + p2.a + p2.b + p3.a + p3.b + p4.a + p4.b
     let r12_b_h3_repro2 = "when-pipe p + when-pipe a + if-let x else y = grammar do 10 end\n";
     assert!(host.check_str(r12_b_h3_repro1).is_err());
     assert!(host.check_str(r12_b_h3_repro2).is_err());
-    let r12_b_m3_repro = "f = (if-let a, x) -> x\nf (1, 42)\n";
-    let _ = host.check_str(r12_b_m3_repro);
-    // Verify `if-let` immediately followed by `,` after an earlier `if-let a, x` scan.
+    let r12_b_m3_valid = "(if-let a, b = Some (10, 32) do a + b else 0 end, 1)\n";
+    let (v_m3_a, v_m3_b): (i64, i64) = host
+        .eval_str_as(r12_b_m3_valid)
+        .expect("R12-B-MED-3 valid tuple if-let");
+    assert_eq!((v_m3_a, v_m3_b), (42, 1));
     let r12_b_m3_pair = "p = (if-let a, x)\nq = (if-let , x)\n";
-    let _ = host.check_str(r12_b_m3_pair);
+    assert!(
+        host.check_str(r12_b_m3_pair).is_err(),
+        "R12-B-MED-3 malformed if-let comma must produce a clean syntax error"
+    );
 
     // 4. R12-B-HIGH-4: Inner tentative `Require` accepts adjacent unbarred arm block
     //    `k == top_t + 1 && can_be_arms` identically to `stack[0]`.
@@ -6146,17 +6151,19 @@ p1.a + p1.b + p2.a + p2.b + p3.a + p3.b + p4.a + p4.b
 
     // 5. R12-A-HIGH-5: `comma_sealed` respected in `unsat_accept` across `control.rs`,
     //    `expand.rs`, and `format.rs`, plus `arm_flags` marked on truncated `Require`.
+    //    Unparenthesized tuple inside outer `when-pipe` / `match` directly exercises
+    //    `comma_sealed` without parentheses isolating the comma.
     assert_all_frontends_i64(
         &mut host,
-        "R12-A-HIGH-5_comma_sealed_unsat_accept_control_and_format",
-        "grammar = true\ncond = 1\nf = x -> x\nmatch (if grammar do () end == match cond do | _ -> () end, when-pipe 1 do | true -> (v -> v) end + f do 41 end) do | (_, n) -> n end\n",
+        "R12-A-HIGH-5_unparenthesized_comma_sealed_unsat_accept",
+        "grammar = true\ncond = 1\nt = when-pipe if grammar do () end == match cond do | _ -> () end, if-let n = cond do | true -> Some 40 | else -> None end do n else 0 end do | true -> ((b, n) -> (b, if b do n + 2 else 0 end)) end\nt.1\n",
         42,
     );
     // Also exercise `unsat_accept` over sealed `Disallow` below unsealed tentative frame.
     assert_all_frontends_i64(
         &mut host,
         "R12-A-HIGH-5_comma_sealed_unsat_accept_nested_if",
-        "grammar = true\ncond = true\nf = x -> x\nmatch (if grammar do () end == match cond do | _ -> () end, if true and (grammar do rule r { 'a' } end |> (_ -> true)) do true else false end) do | (true, true) -> 42 | _ -> 0 end\n",
+        "grammar = true\ncond = true\nmatch (if grammar do () end == match cond do | _ -> () end, if true and (grammar do rule r { 'a' } end |> (_ -> true)) do true else false end) do | (true, true) -> 42 | _ -> 0 end\n",
         42,
     );
     assert_all_frontends_i64(
@@ -6239,11 +6246,11 @@ p1.a + p1.b + p2.a + p2.b + p3.a + p3.b + p4.a + p4.b
     );
 
     // 11. R12-B-LOW-1: `where` in `prev_allows_cond_bind_tt`, entry-start literal check,
-    //     and guarded `FmtDoOwner::BindBeforeEq`.
+    //     and guarded `FmtDoOwner::BindBeforeEq` (unparenthesized `where if-let ...`).
     assert_all_frontends_i64(
         &mut host,
         "R12-B-LOW-1_where_and_if_guard_with_if_let_tuple_pattern",
-        "match Some (10, 32) do\n    | p where (if-let a, b = p do a + b == 42 else false end) -> 42\n    | _ -> 0\nend\n",
+        "match Some (10, 32) do\n    | p where if-let a, b = p do a + b == 42 else false end -> 42\n    | _ -> 0\nend\n",
         42,
     );
     let r12_b_l1_curly = "{ :a f 1, :b if-let x, y = p do x + y else 0 end }\n";
@@ -6343,10 +6350,11 @@ fn wave13b15_audit_r12_linear_perf_regressions() {
 
     let r12_2b = format!(
         "{}{}{} do 1 end\n",
-        "if-let x = handle ".repeat(250),
+        "if if-let x = handle ".repeat(250),
         "with ".repeat(250),
-        ",".repeat(13_000)
+        ",".repeat(12_000)
     );
+    assert!(r12_2b.len() < 20_000, "R12-A-HIGH-2b must stay < 20 KB");
     let t2b = std::time::Instant::now();
     assert_not_infix_abort("R12-A-HIGH-2b", host.check_str(&r12_2b));
     assert!(
@@ -6382,10 +6390,11 @@ fn wave13b15_audit_r12_linear_perf_regressions() {
         t2d.elapsed()
     );
 
-    // 3. R12-A-HIGH-3: `find_owner_block` all 3 EOF DoS bypasses + `when-pipe` variant.
+    // 3. R12-A-HIGH-3: `find_owner_block` all 3 EOF DoS bypasses + `when-pipe` variant
+    //    using `match when` so every inner `match` genuinely invokes `find_owner_block`.
     let r12_3a = format!(
-        "match if-let a = do x -> x end + {}x\n",
-        "match ".repeat(350)
+        "match when if-let a = do x -> x end + {}x\n",
+        "match when ".repeat(350)
     );
     let t3a = std::time::Instant::now();
     assert_not_infix_abort("R12-A-HIGH-3a", host.check_str(&r12_3a));
@@ -6395,7 +6404,7 @@ fn wave13b15_audit_r12_linear_perf_regressions() {
         t3a.elapsed()
     );
 
-    let r12_3b = format!("match {}x\n", "handle match ".repeat(350));
+    let r12_3b = format!("match when {}x\n", "handle match when ".repeat(350));
     let t3b = std::time::Instant::now();
     assert_not_infix_abort("R12-A-HIGH-3b", host.check_str(&r12_3b));
     assert!(
@@ -6405,8 +6414,8 @@ fn wave13b15_audit_r12_linear_perf_regressions() {
     );
 
     let r12_3c = format!(
-        "match {}x\n",
-        "if match cond do | _ -> 1 end do 2 end + match ".repeat(350)
+        "match when {}x\n",
+        "if match when cond do | _ -> 1 end do 2 end + match when ".repeat(300)
     );
     let t3c = std::time::Instant::now();
     assert_not_infix_abort("R12-A-HIGH-3c", host.check_str(&r12_3c));
@@ -6417,9 +6426,9 @@ fn wave13b15_audit_r12_linear_perf_regressions() {
     );
 
     let r12_3d = format!(
-        "if {}match cond do | _ -> 1 end do 2 end + {}x\n",
-        "match ".repeat(350),
-        "match ".repeat(350)
+        "if {}match when cond do | _ -> 1 end do 2 end + {}x\n",
+        "match when ".repeat(350),
+        "match when ".repeat(350)
     );
     let t3d = std::time::Instant::now();
     assert_not_infix_abort("R12-A-HIGH-3d", host.check_str(&r12_3d));
@@ -6429,7 +6438,7 @@ fn wave13b15_audit_r12_linear_perf_regressions() {
         t3d.elapsed()
     );
 
-    let r12_3e = format!("when-pipe {}x\n", "match ".repeat(350));
+    let r12_3e = format!("if when-pipe {}x\n", "match when ".repeat(350));
     let t3e = std::time::Instant::now();
     assert_not_infix_abort("R12-A-HIGH-3e", host.check_str(&r12_3e));
     assert!(
@@ -6439,7 +6448,7 @@ fn wave13b15_audit_r12_linear_perf_regressions() {
     );
 
     // 4. R12-A-HIGH-4: `format.rs::multi_block_allows_recite` O(N) on 1,000 stacked
-    //    `multi` headers (same-name, alternating, and distinct-name + trailing recited).
+    //    `multi` headers (same-name, alternating, and distinct-name + multiple recited).
     let r12_4a = "a :: multi\n| x ->\n".repeat(1_000);
     let t4a = std::time::Instant::now();
     let _ = format_source(&r12_4a).expect("R12-A-HIGH-4a format");
@@ -6459,15 +6468,1058 @@ fn wave13b15_audit_r12_linear_perf_regressions() {
     );
 
     let mut r12_4c = String::new();
-    for i in 0..500 {
-        r12_4c.push_str(&format!("f{i} :: multi\n| x ->\n"));
+    for i in 0..900 {
+        r12_4c.push_str(&format!("f{i} :: multi\n| 0 +\n"));
     }
-    r12_4c.push_str("c | y -> 1\n");
+    r12_4c.push_str("a | 0 +\nb | 0\n");
     let t4c = std::time::Instant::now();
     let _ = format_source(&r12_4c).expect("R12-A-HIGH-4c format");
     assert!(
         t4c.elapsed() < std::time::Duration::from_secs(2),
         "R12-A-HIGH-4c took {:?}",
         t4c.elapsed()
+    );
+}
+
+#[test]
+fn wave13b15_audit_r13_correctness_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input};
+
+    let mut host = Host::new();
+
+    let assert_all_frontends_i64 = |host: &mut Host, label: &str, src: &str, expected: i64| {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input");
+        check_lex(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: formatter not idempotent");
+        let analysis = kikkoscript::inspect::analyze_document(Source::named(src, label));
+        let _ = analysis.encode_semantic_tokens();
+        let v1: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval raw failed: {e}"));
+        let v2: i64 = host
+            .eval_str_as(&fmt1)
+            .unwrap_or_else(|e| panic!("{label}: eval formatted failed: {e}"));
+        assert_eq!(v1, expected, "{label}: raw eval mismatch");
+        assert_eq!(v2, expected, "{label}: formatted eval mismatch");
+    };
+
+    // 1. R13-B-CRIT-1: mixed-kind tentative barriers (1A, 1A-short, 1A-lex, 1B, 1B-short)
+    //    and `top_accepts_unbarred` undercounting (1C) across all frontends.
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-CRIT-1_1A_disallow_barrier_under_require",
+        "k = x -> _ -> x\nmatch when-match (0, g) = 0, grammar do rule r { 'a' } end |> k match cond do | true -> 1 | else -> 0 end do | 1 -> 2 | _ -> 0 end do g + 38 else 0 end do | n -> n + 2 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-CRIT-1_1A_short_finalize_barrier_on_second_bar",
+        "grammar = true\nrule = _ -> _ -> ()\nr = 0\nf = _ -> x -> x\nmatch f if grammar do rule r { :a 1 } end match cond do | true -> 1 | else -> 0 end do | 1 -> 40 | _ -> 0 end do | n -> n + 2 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-CRIT-1_1A_lex_else_if_transfer_tentative_upward",
+        "k = x -> _ -> x\nif false do\n    0\nelse if match when-match (0, g) = 0, grammar do rule r { 'a' } end |> k match cond do | true -> 1 | else -> 0 end do | 1 -> 2 | _ -> 0 end do g + 38 else 0 end do | n -> n == 40 end do\n    42\nelse\n    1\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-CRIT-1_1B_require_barrier_under_disallow",
+        "if match cond do | true -> 1 | else -> 0 end, when-match f if true = _ -> grammar do rule r { 'a' } end |> (_ -> 2) do f 0 else 0 end do | (1, 2) -> true | _ -> false end do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-CRIT-1_1B_short_finalize_require_barrier",
+        "cond = 1\nwhen-match (1, 2) = match cond do | _ -> 1 end, when-match f if true = _ -> grammar do rule r { 'a' } end |> (_ -> 2) do f 0 else 0 end do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-CRIT-1_1C_top_accepts_unbarred_no_undercount",
+        "match match cond do | true -> 10 | else -> 0 end + match cond do | true -> 20 | else -> 0 end do x -> x + 1 end do | y -> y + 10 end do | z -> z + 1 end\n",
+        42,
+    );
+
+    // 2. R13-B-HIGH-1: brace hygiene must not split `|` in record fields, map literals,
+    //    spreads, `if-let`/`when-match` OR-patterns, or `::` type unions, and must handle
+    //    multi-line `{\n base\n | a = $v\n}` (including `r`, `r.sub`, `f x`).
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-HIGH-1_record_when_match_or_pattern_hygiene",
+        "record Box-Res = { res :: Int }\ntype Tri = | A Int | B Int | C\nmacro mk = [body] -> quote do\n    r = Box-Res { res = when-match A x | B x = A 1 do $body else 0 end }\n    r.res\nend\nx = 42\nmk x\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-HIGH-1_record_if_let_or_pattern_binding_eq",
+        "record Box-Res = { res :: Int }\nmacro mk = [v] -> quote do\n    r = Box-Res { res = if-let 0 as b | b = $v do b else 0 end }\n    r.res\nend\nb = 999\nmk (Some 42)\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-HIGH-1_map_quote_when_match_or_pattern_hygiene",
+        "type Tri = | A Int | B Int | C\nmacro wrap-map = [tree] -> match tree.item do\n    | Brace [[k, ..rest]] -> Brace [[k, Form rest]]\n    | _ -> tree\nend\nmacro mk = [body] -> do\n    b = quote { :res when-match A x | B x = A 1 do $body else 0 end }\n    quote do\n        m = wrap-map $b\n        match map-get :res m do | Some v -> v | None -> 0 end\n    end\nend\nx = 42\nmk x\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-HIGH-1_map_quote_if_let_or_pattern_binding_eq",
+        "macro wrap-map = [tree] -> match tree.item do\n    | Brace [[k, ..rest]] -> Brace [[k, Form rest]]\n    | _ -> tree\nend\nmacro mk = [v] -> do\n    b = quote { :res if-let 0 as b | b = $v do b else 0 end }\n    quote do\n        m = wrap-map $b\n        match map-get :res m do | Some n -> n | None -> 0 end\n    end\nend\nb = 999\nmk (Some 42)\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-HIGH-1_map_type_union_ascription_hygiene",
+        "macro mk = [v] -> quote do\n    y = 999\n    m = { :k $v :: Int | String }\n    match map-get :k m do | Some u -> if is-int u do u else 0 end | None -> 0 end\nend\nmk 42\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-HIGH-1_map_spread_quote_when_match_or_pattern_hygiene",
+        "type Tri = | A Int | B Int | C\nmacro wrap-map = [tree] -> match tree.item do\n    | Brace [[sp, ..rest]] -> Brace [[sp, Form rest]]\n    | _ -> tree\nend\nmacro mk = [body] -> do\n    b = quote { ..when-match A x | B x = A 1 do { :res $body } else { :res 0 } end }\n    quote do\n        m = wrap-map $b\n        match map-get :res m do | Some v -> v | None -> 0 end\n    end\nend\nx = 42\nmk x\n",
+        42,
+    );
+    let ml_pipe_brace_eval = "\
+record Pair = { a :: Int, b :: Int }
+record Wrap = { sub :: Pair }
+macro apply_ml_pipe = [tree] -> do
+    split_pipe = toks -> match toks do
+        | [] -> ([], [])
+        | [t, ..rest] -> match t.item do
+            | Op \"|\" -> ([], rest)
+            | Op-Prefix \"|\" -> ([], rest)
+            | Op-Postfix \"|\" -> ([], rest)
+            | Op-Tight \"|\" -> ([], rest)
+            | _ -> do
+                (lhs, rhs) = split_pipe rest
+                ([t] ++ lhs, rhs)
+            end
+        end
+    end
+    lines = match tree.item do
+        | Brace ls -> ls
+        | _ -> []
+    end
+    rewritten = match lines do
+        | [line0] -> do
+            (base, rest) = split_pipe line0
+            [Op-Prefix \"..\", Form base, Op-Postfix \",\"] ++ rest
+        end
+        | [line0, line1] -> match line1 do
+            | [_, ..rest] -> [Op-Prefix \"..\", Form line0, Op-Postfix \",\"] ++ rest
+            | _ -> []
+        end
+        | _ -> []
+    end
+    Form [Label \"Pair\", Brace [rewritten]]
+end
+macro m_local_base = [v] -> quote do
+    r = Pair { a = 1, b = 10 }
+    apply_ml_pipe {
+        r
+        | a = $v
+    }
+end
+macro m_field_base = [w] -> do
+    b = quote {
+        $w.sub
+        | a = 20
+    }
+    Form [Iden \"apply_ml_pipe\", b]
+end
+macro m_call_base = [f, x] -> do
+    b = quote {
+        $f $x
+        | a = 30
+    }
+    Form [Iden \"apply_ml_pipe\", b]
+end
+r = Pair { a = 999, b = 999 }
+w = Wrap { sub = Pair { a = 1, b = 2 } }
+id = p -> p
+p1 = m_local_base 5
+p2 = m_field_base w
+p3 = m_call_base id (Pair { a = 1, b = 3 })
+p1.a + p1.b + p2.a + p2.b + p3.a + p3.b
+";
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-HIGH-1_multiline_leading_pipe_base_exprs",
+        ml_pipe_brace_eval,
+        15 + 22 + 33,
+    );
+
+    // 3. R13-B-HIGH-2: `when-pipe grammar do ... end do | ... end` formats arms as
+    //    `BlockKind::Match` and preserves `Some [a]` value spacing.
+    let wp_gram_fmt = "\
+when-pipe grammar do
+    rule r { \"a\" }
+end do
+    | x :: Int -> if-let Some [a] = y do a end
+end
+";
+    let wpg1 = format_source(wp_gram_fmt).expect("R13-B-HIGH-2 fmt1");
+    let wpg2 = format_source(&wpg1).expect("R13-B-HIGH-2 fmt2");
+    assert_eq!(wpg1, wpg2, "R13-B-HIGH-2 formatter not idempotent");
+    assert!(
+        wpg1.contains("Some [a]"),
+        "R13-B-HIGH-2: match arms after `when-pipe grammar do ... end` must keep `Some [a]`, got:\n{wpg1}"
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-HIGH-2_when_pipe_grammar_eval",
+        "(do\n    when-pipe 0, grammar do\n        rule r { 'a' }\n    end do\n        | true -> ((_, g) -> (42, g))\n    end\nend).0\n",
+        42,
+    );
+
+    // 4. R13-A-MED-2 / R13-B-MED-1: `#_ @ pub { a }` horizontal whitespace parity
+    //    across `is_balanced_input`, `Lexer`, `Reader`, `format_source`, and eval.
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-A-MED-2_discard_at_space_pub_brace",
+        "#_ @ pub { :a 1 }\n42\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-MED-1_discard_at_tab_pub_brace_with_block",
+        "#_ @\tpub { :a do 1 end }\n42\n",
+        42,
+    );
+    assert!(
+        !is_balanced_input("#_ @ pub { a\n"),
+        "R13-A-MED-2: unclosed `#_ @ pub {{ a` must report unbalanced"
+    );
+    assert!(
+        is_balanced_input("#_ @ pub { a }\n"),
+        "R13-A-MED-2: balanced `#_ @ pub {{ a }}` must report balanced"
+    );
+    // Newline between `@` and `pub` still leaves `{ :a 1 }` surviving.
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-A-MED-2_discard_at_newline_pub_keeps_brace",
+        "m = #_ @\npub\n{ :a 42 }\nmatch map-get :a m do | Some n -> n | None -> 0 end\n",
+        42,
+    );
+
+    // 5. R13-A-MED-3: `raw_block_can_be_match_arms` skips `#_` discards (both
+    //    `#_ ignored` and `#_ else`) so unbarred match arms preserve `Some [1, 2]`.
+    let r13_m3_a = "match f do\n    #_ ignored\n    x :: Int -> Some [1, 2]\nend\n";
+    let m3a1 = format_source(r13_m3_a).expect("R13-A-MED-3a fmt1");
+    let m3a2 = format_source(&m3a1).expect("R13-A-MED-3a fmt2");
+    assert_eq!(m3a1, m3a2, "R13-A-MED-3a fmt idempotent");
+    assert!(
+        m3a1.contains("Some [1, 2]"),
+        "R13-A-MED-3a: `#_ ignored` before unbarred arm must keep `Some [1, 2]`, got:\n{m3a1}"
+    );
+    let r13_m3_b = "match f do\n    #_ else x :: Int -> Some [1, 2]\nend\n";
+    let m3b1 = format_source(r13_m3_b).expect("R13-A-MED-3b fmt1");
+    let m3b2 = format_source(&m3b1).expect("R13-A-MED-3b fmt2");
+    assert_eq!(m3b1, m3b2, "R13-A-MED-3b fmt idempotent");
+    assert!(
+        m3b1.contains("Some [1, 2]"),
+        "R13-A-MED-3b: `#_ else` before unbarred arm must keep `Some [1, 2]`, got:\n{m3b1}"
+    );
+
+    // 6. R13-B-MED-2: unbarred comma-separated match arms with `if-let`/`when-match`
+    //    in subsequent arm guards collect pattern binders hygienically.
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-MED-2_comma_arm_subsequent_if_let_guard_hygiene",
+        "macro mk = [body] -> quote do\n    match 2 do\n        1 -> 0, b if if-let y = Some 1 do y == 1 else false end -> $body\n        _ -> 0\n    end\nend\nb = 42\nmk b\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-MED-2_comma_arm_subsequent_when_match_guard_hygiene",
+        "macro mk = [body] -> quote do\n    match 2 do\n        1 -> 0, b if when-match Some y = Some 1 do y == 1 else false end -> $body\n        _ -> 0\n    end\nend\nb = 42\nmk b\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-MED-2_both_comma_arms_have_if_let_guards",
+        "macro mk = [body] -> quote do\n    match 2 do\n        a if if-let x = Some 1 do x == 0 else false end -> 0, b if if-let y = Some 1 do y == 1 else false end -> $body\n        _ -> 0\n    end\nend\nb = 42\nmk b\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-MED-2_comma_arm_double_if_let_guard",
+        "macro mk = [body] -> quote do\n    match 2 do\n        1 -> 0, b if if-let x = Some 1 do x == 1 else false end |> if-let y = Some 2 do z -> z and y == 2 else _ -> false end -> $body\n        _ -> 0\n    end\nend\nb = 42\nmk b\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R13-B-MED-2_comma_arm_tuple_pat_if_let_guard",
+        "macro mk = [body] -> quote do\n    match (1, 2) do\n        (0, 0) -> 0, a, b if if-let y = Some 1 do y == 1 else false end -> $body\n        _ -> 0\n    end\nend\na = 30\nb = 12\nmk (a + b)\n",
+        42,
+    );
+}
+
+#[test]
+fn wave13b15_audit_r13_linear_perf_regressions() {
+    use kikkoscript::{check_lex, check_read, inspect::analyze_document, is_balanced_input};
+
+    let host = Host::new();
+
+    let check_all_frontend_perf = |label: &str, src: &str| {
+        assert!(src.len() < 25_000, "{label} payload should stay compact");
+        let t = std::time::Instant::now();
+        assert!(is_balanced_input(src), "{label} balance");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label} lex: {e}"));
+        check_read(Source::named(src, label)).unwrap_or_else(|e| panic!("{label} read: {e}"));
+        let _ = format_source(src).unwrap_or_else(|e| panic!("{label} format: {e}"));
+        let analysis = analyze_document(Source::named(src, label));
+        let _ = analysis.encode_semantic_tokens();
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(5),
+            "{label} took {:?}",
+            t.elapsed()
+        );
+    };
+
+    fn assert_not_infix_abort<T, E: core::fmt::Display>(label: &str, res: Result<T, E>) {
+        if let Err(err) = res {
+            let msg = format!("{err}");
+            assert!(
+                !msg.contains("Unparenthesized macro"),
+                "{label} aborted early on infix macro error: {msg}"
+            );
+        }
+    }
+
+    // 1. R13-A-HIGH-1: O(N) `grammar` precompute in `format.rs` + `else if` variant
+    //    across Lexer, Reader, is_balanced_input, format_source, and semantic tokens.
+    let r13_1a = format!(
+        "if grammar do end {}{}\n",
+        "if if grammar do end ".repeat(700),
+        "do end ".repeat(701)
+    );
+    assert!(r13_1a.len() < 20_000, "R13-A-HIGH-1a payload < 20 KB");
+    check_all_frontend_perf("R13-A-HIGH-1a_if_grammar_chain", &r13_1a);
+
+    let r13_1b = format!(
+        "if c do 1 else if grammar do end {}{}\n",
+        "if if grammar do end ".repeat(650),
+        "do end ".repeat(651)
+    );
+    assert!(r13_1b.len() < 20_000, "R13-A-HIGH-1b payload < 20 KB");
+    check_all_frontend_perf("R13-A-HIGH-1b_else_if_grammar_chain", &r13_1b);
+
+    // 2. R13-A-HIGH-2: O(N)-time, O(N)-memory `multi_block_allows_recite` across all 3
+    //    distinct-name / multi-recited / same-name recited stress shapes.
+    let mut r13_2a = String::new();
+    for i in 0..900 {
+        r13_2a.push_str(&format!("f{i} :: multi\n| 0 +\n"));
+    }
+    r13_2a.push_str("a | 0 +\nb | 0\n");
+    assert!(r13_2a.len() < 20_000, "R13-A-HIGH-2a payload < 20 KB");
+    let t2a = std::time::Instant::now();
+    let _ = format_source(&r13_2a).expect("R13-A-HIGH-2a format");
+    assert!(
+        t2a.elapsed() < std::time::Duration::from_secs(2),
+        "R13-A-HIGH-2a took {:?}",
+        t2a.elapsed()
+    );
+
+    let mut r13_2b = String::new();
+    for i in 0..900 {
+        r13_2b.push_str(&format!("f{i} :: multi\n| 0 +\n"));
+    }
+    for k in 0..500 {
+        r13_2b.push_str(&format!("a{k} | 0 +\n"));
+    }
+    r13_2b.push_str("z | 0\n");
+    let t2b = std::time::Instant::now();
+    let _ = format_source(&r13_2b).expect("R13-A-HIGH-2b format");
+    assert!(
+        t2b.elapsed() < std::time::Duration::from_secs(2),
+        "R13-A-HIGH-2b took {:?}",
+        t2b.elapsed()
+    );
+
+    let r13_2c = "a :: multi\na | 0 +\n".repeat(900);
+    assert!(r13_2c.len() < 20_000, "R13-A-HIGH-2c payload < 20 KB");
+    let t2c = std::time::Instant::now();
+    let _ = format_source(&r13_2c).expect("R13-A-HIGH-2c format");
+    assert!(
+        t2c.elapsed() < std::time::Duration::from_secs(2),
+        "R13-A-HIGH-2c took {:?}",
+        t2c.elapsed()
+    );
+
+    // 3. R13-A-HIGH-3: `480x if if-let x = grammar do 1 end do 2 end` runs in O(N)
+    //    via `confirmed_second_safe_cache` (plus a typechecked `+`-chained variant).
+    let r13_3 = format!(
+        "grammar = 1\n_ = {}\n",
+        "if if-let x = grammar do 1 end do 2 end ".repeat(480)
+    );
+    assert!(r13_3.len() < 20_000, "R13-A-HIGH-3 payload < 20 KB");
+    let t3 = std::time::Instant::now();
+    assert_not_infix_abort("R13-A-HIGH-3", host.check_str(&r13_3));
+    assert!(
+        t3.elapsed() < std::time::Duration::from_secs(5),
+        "R13-A-HIGH-3 took {:?}",
+        t3.elapsed()
+    );
+    let r13_3_typed = format!(
+        "grammar = Some 1\n_ = {}0\n",
+        "if (if-let x = grammar do () end) == () do 1 else 0 end + ".repeat(80)
+    );
+    let r13_3_typed_unparen = format!(
+        "grammar = Some 1\n_ = {}0\n",
+        "if if-let x = grammar do () end == () do 1 else 0 end + ".repeat(80)
+    );
+    assert!(r13_3_typed.len() < 20_000, "R13-A-HIGH-3 typed payload < 20 KB");
+    assert!(
+        r13_3_typed_unparen.len() < 20_000,
+        "R13-A-HIGH-3 typed unparen payload < 20 KB"
+    );
+    let t3_typed = std::time::Instant::now();
+    host.check_str(&r13_3_typed_unparen)
+        .unwrap_or_else(|e| panic!("R13-A-HIGH-3 typed variant must typecheck: {e}"));
+    assert!(
+        t3_typed.elapsed() < std::time::Duration::from_secs(5),
+        "R13-A-HIGH-3 typed took {:?}",
+        t3_typed.elapsed()
+    );
+
+    // 4. R13-A-HIGH-4: `find_owner_block` LIFO `handle ... with` O(N) across
+    //    do-block, 0-block, and comma-tailed variants.
+    let r13_4a = format!(
+        "{}{}do 1 end\n",
+        "match when handle ".repeat(850),
+        "with ".repeat(850)
+    );
+    assert!(r13_4a.len() < 20_000, "R13-A-HIGH-4a payload < 20 KB");
+    let t4a = std::time::Instant::now();
+    assert_not_infix_abort("R13-A-HIGH-4a", host.check_str(&r13_4a));
+    assert!(
+        t4a.elapsed() < std::time::Duration::from_secs(5),
+        "R13-A-HIGH-4a took {:?}",
+        t4a.elapsed()
+    );
+
+    let r13_4b = format!(
+        "{}{}\n",
+        "match when handle ".repeat(850),
+        "with ".repeat(850)
+    );
+    assert!(r13_4b.len() < 20_000, "R13-A-HIGH-4b payload < 20 KB");
+    let t4b = std::time::Instant::now();
+    assert_not_infix_abort("R13-A-HIGH-4b", host.check_str(&r13_4b));
+    assert!(
+        t4b.elapsed() < std::time::Duration::from_secs(5),
+        "R13-A-HIGH-4b took {:?}",
+        t4b.elapsed()
+    );
+
+    let r13_4c = format!(
+        "{}{}{}\n",
+        "match when handle ".repeat(400),
+        "with ".repeat(400),
+        ",".repeat(10_000)
+    );
+    assert!(r13_4c.len() < 20_000, "R13-A-HIGH-4c payload < 20 KB");
+    let t4c = std::time::Instant::now();
+    assert_not_infix_abort("R13-A-HIGH-4c", host.check_str(&r13_4c));
+    assert!(
+        t4c.elapsed() < std::time::Duration::from_secs(5),
+        "R13-A-HIGH-4c took {:?}",
+        t4c.elapsed()
+    );
+}
+
+#[test]
+fn wave13b15_audit_r14_correctness_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input};
+
+    let mut host = Host::new();
+
+    let assert_all_frontends_i64 = |host: &mut Host, label: &str, src: &str, expected: i64| {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input");
+        check_lex(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: formatter not idempotent");
+        let analysis = kikkoscript::inspect::analyze_document(Source::named(src, label));
+        let _ = analysis.encode_semantic_tokens();
+        let v1: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval raw failed: {e}"));
+        let v2: i64 = host
+            .eval_str_as(&fmt1)
+            .unwrap_or_else(|e| panic!("{label}: eval formatted failed: {e}"));
+        assert_eq!(v1, expected, "{label}: raw eval mismatch");
+        assert_eq!(v2, expected, "{label}: formatted eval mismatch");
+    };
+
+    // 1. R14-B-CRIT-1: ALL FIVE 3-block tentative barrier reproducers (plus 2-block cond/grammar
+    //    barriers and 4-block comma_sealed barrier) across all frontends.
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_repro1_3block_disallow_barrier_under_match",
+        "grammar = true\ncond = 1\nf = _ -> x -> x\nmatch f if grammar do 10 else 0 end match cond do | 1 -> 40 | _ -> 0 end do | n -> n + 2 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_repro1_3block_disallow_barrier_eligible_grammar",
+        "grammar = true\ncond = 1\nf = _ -> x -> x\nmatch f if grammar do () end match cond do | 1 -> 40 | _ -> 0 end do | n -> n + 2 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_repro2_3block_require_barrier_under_if",
+        "cond = 1\ngrammar = true\nf = _ -> _ -> true\nif f match cond do | 1 -> 1 | _ -> 0 end if grammar do () end do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_repro3_3block_require_barrier_unbarred_arms",
+        "cond = 1\nmatch match cond do | 1 -> 20 | _ -> 0 end + match cond do | 1 -> 20 | _ -> 0 end do n -> n + 2 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_repro4a_3block_barrier_under_when_pipe_bar",
+        "grammar = true\ncond = 1\nf = _ -> x -> x\nwhen-pipe f if grammar do () end match cond do | 1 -> 40 | _ -> 0 end do | true -> (n -> n + 2) | false -> (n -> n) end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_repro4b_3block_barrier_under_if_let",
+        "cond = 1\ngrammar = true\nf = _ -> _ -> Some 40\nif-let n = f match cond do | 1 -> 0 | _ -> 1 end if grammar do () end do n + 2 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_repro5a_3block_else_if_disallow_barrier",
+        "grammar = true\ncond = 1\nf = _ -> x -> x\nif false do\n    0\nelse if match f if grammar do () end match cond do | 1 -> 40 | _ -> 0 end do | n -> n == 40 end do\n    42\nelse\n    1\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_repro5b_3block_else_if_require_barrier",
+        "cond = 1\ngrammar = true\nf = _ -> _ -> true\nif false do\n    0\nelse if if f match cond do | 1 -> 1 | _ -> 0 end if grammar do () end do true else false end do\n    42\nelse\n    1\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_2block_cond_after_tentative_if_under_match",
+        "grammar = true\ncond = 40\nf = _ -> x -> x\nmatch f if grammar do () end cond do | n -> n + 2 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-CRIT-1_2block_grammar_after_tentative_match_under_if",
+        "cond = 1\ngrammar = true\nf = _ -> _ -> true\nmatch (if f match cond do | 1 -> 1 | _ -> 0 end grammar do () end) do | () -> 42 end\n",
+        42,
+    );
+
+    // 2. R14-A-HIGH-1 / R14-B-HIGH-1: end-to-end KK compiler parity when both `if-let`
+    //    (`Disallow`) and `when-pipe` (`Optional`) share `BlockTermCaches` on one line.
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-A-HIGH-1_confirmed_second_mode_key_and_shield_e2e",
+        "grammar = Some 1\nif if-let x = grammar do () end == () do 1 else 0 end + if when-pipe if-let y = grammar do () end |> (_ -> true) do | true -> (b -> b) | false -> (b -> b) end do 41 else 0 end\n",
+        42,
+    );
+
+    // 3. R14-A-MED-1: `DoEndElseTracker::on_do_with_lookahead` mixed-kind tentative
+    //    stack desync: verify Panel A's exact 154-byte shape across balancer/lex/read/fmt
+    //    AND full end-to-end compile+eval (`42 + 5 == 47`).
+    let r14_m1_exact = "if true do 42 else if if grammar do rule r { 'a' } end |> k match cond do | _ -> 2 end do true else false end do 0 end + g do 5 end\n";
+    assert!(is_balanced_input(r14_m1_exact), "R14-A-MED-1 exact: balanced");
+    check_lex(Source::named(r14_m1_exact, "R14-A-MED-1_exact")).expect("R14-A-MED-1 exact: lex");
+    check_read(Source::named(r14_m1_exact, "R14-A-MED-1_exact")).expect("R14-A-MED-1 exact: read");
+    let r14_m1_fmt1 = format_source(r14_m1_exact).expect("R14-A-MED-1 exact: fmt1");
+    let r14_m1_fmt2 = format_source(&r14_m1_fmt1).expect("R14-A-MED-1 exact: fmt2");
+    assert_eq!(r14_m1_fmt1, r14_m1_fmt2, "R14-A-MED-1 exact: fmt idempotent");
+    let r14_m1_eval = "k = x -> _ -> x\ncond = 1\ng = x -> x\nif true do 42 else if when-match (0, _) = 0, grammar do rule r { 'a' } end |> k match cond do | _ -> 2 end do true else false end do 0 else 0 end + g do 5 end\n";
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-A-MED-1_else_if_mixed_tentative_desync",
+        r14_m1_eval,
+        47,
+    );
+
+    // 4. R14-A-MED-2 / R14-B-MED-2: `"where"` trigger stops before `->` (and guard ops
+    //    for `Default`) so macros inside `where` guards never swallow `-> arm_body`.
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-A-MED-2_where_default_macro_and_guard",
+        "macro is-pos = [x] -> quote do $x > 0 end\nmatch 10 do\n    | p where is-pos p and p < 20 -> 42\n    | _ -> 0\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-A-MED-2_where_if_not_macro",
+        "macro if-not = [c, t, f] -> quote do if not $c do $t else $f end end\nmatch 1 do\n    | n where if-not (n == 0) true false -> 42\n    | _ -> 0\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-A-MED-2_where_discard_all_comment_macro",
+        "macro comment = [.._] -> quote do true end\nmatch 1 do\n    | n where comment x -> 42\n    | _ -> 0\nend\n",
+        42,
+    );
+
+    // 5. R14-B-MED-1: `collect_seq_pattern_ranges` `in_arm_guard` must not mis-split
+    //    on a lambda `->` after an earlier `Block` inside an `if-let` guard RHS.
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-MED-1_if_let_guard_rhs_match_block_then_lambda",
+        "check = opt -> opt\nmacro mk = [body] -> quote do\n    match 1 do\n        a if if-let x = match 1 do | 1 -> Some 2 | _ -> None end |> z -> check z do x == 2 else false end -> $body\n        _ -> 0\n    end\nend\nz = 42\nmk z\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-MED-1_nested_if_let_guard_rhs_then_lambda",
+        "check = opt -> opt\nmacro mk = [body] -> quote do\n    match 1 do\n        a if if-let x = if-let y = Some 2 do Some y else None end |> z -> check z do x == 2 else false end -> $body\n        _ -> 0\n    end\nend\nz = 42\nmk z\n",
+        42,
+    );
+
+    // 6. R14-A-LOW-1: non-newline Unicode whitespace (`\u{00A0}`, `\x0C`) between
+    //    `@` and `pub` in `#_ @<ws>pub { ... }`.
+    assert!(
+        is_balanced_input("#_ @\u{00A0}pub { :a 1 }\n42\n"),
+        "R14-A-LOW-1: NBSP between @ and pub must balance discarded brace block"
+    );
+    assert!(
+        is_balanced_input("#_ @\x0Cpub { :a 1 }\n42\n"),
+        "R14-A-LOW-1: form-feed between @ and pub must balance discarded brace block"
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-A-LOW-1_discard_at_nbsp_pub_brace",
+        "match 42 do\n    #_ @\u{00A0}pub { :a 1 } | x -> x\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-A-LOW-1_discard_at_ff_pub_brace",
+        "match 42 do\n    #_ @\x0Cpub { :a 1 } | x -> x\nend\n",
+        42,
+    );
+
+    // 7. R14-B-LOW-1: record-update `|` after `::` when tail is explicit `field = val`,
+    //    `$f = 1` tail in raw record-update pipe, single-line `quote { if ... | a = 1 }`,
+    //    and `quote { if-let :: Int, b :: Int }`.
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-LOW-1_record_update_after_type_ascription_and_if_let_typed",
+        "\
+macro check_pipe_field_is_a = [tree] -> do
+    find-pipe = xs -> match xs do
+        | [t, field_tok, ..rest] -> match t.item do
+            | Op \"|\" -> match field_tok.item do | Iden \"a\" -> true | _ -> false end
+            | _ -> find-pipe ([field_tok] ++ rest)
+        end
+        | _ -> false
+    end
+    ok = match tree.item do
+        | Brace [line0] -> find-pipe line0
+        | _ -> false
+    end
+    if ok do quote do 21 end else quote do 0 end end
+end
+macro mk = [v] -> quote do
+    a = 999
+    _ = a
+    n1 = check_pipe_field_is_a { get_pt 1 :: Point | a = 1 }
+    n2 = check_pipe_field_is_a { if-let x :: Int = $v do r else d end | a = 2 }
+    n1 + n2
+end
+mk (Some 5)
+",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R14-B-LOW-1_quote_brace_dollar_field_single_line_if_and_if_let_type_field",
+        "\
+macro mk-upd = [r, f] -> do
+    q1 = quote { $r | $f = 1 }
+    q2 = quote { if true do r1 else r2 end | a = 1 }
+    q3 = quote { if-let :: Int, b :: Int }
+    _ = (q1, q2, q3)
+    quote do 42 end
+end
+mk-upd p a
+",
+        42,
+    );
+}
+
+#[test]
+fn wave13b15_audit_r14_linear_perf_regressions() {
+    let host = Host::new();
+
+    fn assert_not_infix_abort<T, E: core::fmt::Display>(label: &str, res: Result<T, E>) {
+        if let Err(err) = res {
+            let msg = format!("{err}");
+            assert!(
+                !msg.contains("Unparenthesized macro"),
+                "{label} aborted early on infix macro error: {msg}"
+            );
+        }
+    }
+
+    // 1. R14-A-HIGH-3 Bypass 3A: `reserve_outer_block == false` with tentative outer.
+    let r14_3a = format!(
+        "grammar = Some 1\n_ = 0 {}{}\n",
+        "|> if-let _ = grammar do end do | end ".repeat(260),
+        "a ".repeat(4500)
+    );
+    assert!(r14_3a.len() < 20_000, "R14-A-HIGH-3a payload < 20 KB");
+    let t3a = std::time::Instant::now();
+    assert_not_infix_abort("R14-A-HIGH-3a", host.check_str(&r14_3a));
+    assert!(
+        t3a.elapsed() < std::time::Duration::from_secs(5),
+        "R14-A-HIGH-3a took {:?}",
+        t3a.elapsed()
+    );
+
+    // 2. R14-A-HIGH-3 Bypass 3B: `confirmed_second` Hit cache across nested `if if-let`.
+    let r14_3b = format!(
+        "grammar = Some 1\n_ = {}{}{}\n",
+        "if if-let x = grammar do end do end ".repeat(300),
+        "a ".repeat(3000),
+        "do end ".repeat(301)
+    );
+    assert!(r14_3b.len() < 20_000, "R14-A-HIGH-3b payload < 20 KB");
+    let t3b = std::time::Instant::now();
+    assert_not_infix_abort("R14-A-HIGH-3b", host.check_str(&r14_3b));
+    assert!(
+        t3b.elapsed() < std::time::Duration::from_secs(5),
+        "R14-A-HIGH-3b took {:?}",
+        t3b.elapsed()
+    );
+
+    // 3. R14-A-HIGH-2: distinct recited heads continuation run in `multi_block_allows_recite`.
+    let mut r14_2 = String::new();
+    for i in 0..400 {
+        r14_2.push_str(&format!("f{i} :: multi\n| 0 +\n"));
+    }
+    for i in 0..400 {
+        r14_2.push_str(&format!("f{i} | 0 +\n"));
+    }
+    for _ in 0..1800 {
+        r14_2.push_str("0 +\n");
+    }
+    assert!(r14_2.len() < 20_500, "R14-A-HIGH-2 payload < 20.5 KB");
+    let t2 = std::time::Instant::now();
+    let _ = format_source(&r14_2).expect("R14-A-HIGH-2 format");
+    assert!(
+        t2.elapsed() < std::time::Duration::from_secs(2),
+        "R14-A-HIGH-2 took {:?}",
+        t2.elapsed()
+    );
+
+    // 4. R14-A-HIGH-4: `collect_seq_pattern_ranges` inside `macro` quote match arm.
+    let r14_4 = format!(
+        "macro mk = [] -> quote do\n    match 1 do\n        a if {} -> 1\n    end\nend\n",
+        "if-let x = v do end ".repeat(850)
+    );
+    assert!(r14_4.len() < 20_000, "R14-A-HIGH-4 payload < 20 KB");
+    let t4 = std::time::Instant::now();
+    assert_not_infix_abort("R14-A-HIGH-4", host.check_str(&r14_4));
+    assert!(
+        t4.elapsed() < std::time::Duration::from_secs(5),
+        "R14-A-HIGH-4 took {:?}",
+        t4.elapsed()
+    );
+
+    // 5. R14-A-HIGH-5: `find_owner_block` O(N) with `non_bar_indices` active.
+    let r14_5 = format!(
+        "{}{}{}\n",
+        "match when |> if ".repeat(300),
+        "a ".repeat(4500),
+        "do end do | end ".repeat(300)
+    );
+    assert!(r14_5.len() < 20_000, "R14-A-HIGH-5 payload < 20 KB");
+    let t5 = std::time::Instant::now();
+    assert_not_infix_abort("R14-A-HIGH-5", host.check_str(&r14_5));
+    assert!(
+        t5.elapsed() < std::time::Duration::from_secs(5),
+        "R14-A-HIGH-5 took {:?}",
+        t5.elapsed()
+    );
+}
+
+#[test]
+fn wave13b15_audit_r15_correctness_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input};
+
+    let mut host = Host::new();
+
+    let assert_all_frontends_i64 = |host: &mut Host, label: &str, src: &str, expected: i64| {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input");
+        check_lex(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: formatter not idempotent");
+        let analysis = kikkoscript::inspect::analyze_document(Source::named(src, label));
+        let _ = analysis.encode_semantic_tokens();
+        let v1: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval raw failed: {e}"));
+        let v2: i64 = host
+            .eval_str_as(&fmt1)
+            .unwrap_or_else(|e| panic!("{label}: eval formatted failed: {e}"));
+        assert_eq!(v1, expected, "{label}: raw eval mismatch");
+        assert_eq!(v2, expected, "{label}: formatted eval mismatch");
+    };
+
+    // 1. R15-A-C1: 3-`if` `grammar` chain (plain and `else if`) + symmetric 3-`match` `cond` chain.
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-A-C1_3_if_grammar_chain",
+        "grammar = true\nok = _ -> true\nif 1 |> _ -> grammar do token a { 'a' } end |> ok and if grammar do () end == () and if grammar do () end == () do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-A-C1_3_if_grammar_else_if",
+        "grammar = true\nok = _ -> true\nif false do\n    0\nelse if 1 |> _ -> grammar do token a { 'a' } end |> ok and if grammar do () end == () and if grammar do () end == () do\n    42\nelse\n    1\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-A-C1_3_match_cond_chain",
+        "cond = 1\nmatch cond do | true -> 10 | else -> 2 end + match cond do | 1 -> 10 | _ -> 0 end + match cond do | 1 -> 20 | _ -> 0 end do | n -> n + 2 end\n",
+        42,
+    );
+
+    // 2. R15-B-CRIT-1: Panel B Repro 1 (4-block, evaluates to 42) and Repro 2 (5-block).
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-CRIT-1_repro1_4block",
+        "a = v -> v + 10\nx = f -> f 10\ncond = 1\nmatch a match cond do | _ -> 10 end + match cond do | _ -> 11 end + x do y -> y + 1 end do | z -> z end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-CRIT-1_repro2_5block",
+        "a = v -> v\nx = f -> f 10\ncond = 1\nmatch a match cond do | true -> 10 | else -> 0 end + match cond do | _ -> 11 end + x do y -> y + 1 end do | z -> z + 9 end do | w -> w + 1 end\n",
+        42,
+    );
+
+    // 3. R15-B-CRIT-2 & R15-B-CRIT-3: outermost tentative frame `h` advances in strict FIFO
+    //    order across mixed barriers (4-block, 5-block, and 6-block `when-match`/`when-pipe` variants).
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-CRIT-2_match_if_match_4block",
+        "grammar = true\ncond = 1\nmatch if grammar do () end == () and cond do | true -> true | else -> false end and match cond do | 1 -> true | _ -> false end do | true -> 42 | false -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-CRIT-3_match_if_match_match_5block",
+        "grammar = true\ncond = 1\nmatch if grammar do () end == () and cond do | true -> true | else -> false end and match cond do | 1 -> true | _ -> false end and match cond do | 1 -> true | _ -> false end do | true -> 42 | false -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-CRIT-3_when_match_6block",
+        "cond = 1\ngrammar = true\nok = _ -> true\nwhen-match true = match cond do | 1 -> true | _ -> false end and 1 |> _ -> grammar do token a { 'a' } end |> ok and if grammar do () end == () and if grammar do () end == () do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-CRIT-3_when_pipe_6block",
+        "grammar = true\ncond = 1\nr = when-pipe if grammar do () end == () and cond do | true -> true | else -> false end and match cond do | 1 -> true | _ -> false end and match cond do | 1 -> true | _ -> false end do | true -> (b -> b) | false -> (b -> b) end\nif r do 42 else 0 end\n",
+        42,
+    );
+
+    // 4. R15-A-M2: `top_accepts_unbarred` must not be shadowed by leading `!is_bar` pop.
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-A-M2_if_let_match_cond_unbarred",
+        "if-let x = match cond do | true -> Some 1 | else -> None end do a -> a end do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-A-M2_when_pipe_match_cond_unbarred",
+        "when-pipe match cond do | true -> 40 | else -> 0 end do a -> a end do | true -> (n -> n + 2) end\n",
+        42,
+    );
+
+    // 5. R15-A-H3: in-place tentative `grammar` rollback pops exact frame `a` on `!eligible_grammar`.
+    let r15_h3_exact = "if a do 1 else if grammar do 0 end + match if match cond do | _ -> 1 end + grammar do 2 else 3 end do 4 -> 4 end do 5 else 99 end\n";
+    assert!(is_balanced_input(r15_h3_exact), "R15-A-H3 exact: balanced");
+    check_lex(Source::named(r15_h3_exact, "R15-A-H3_exact")).expect("R15-A-H3 exact: lex");
+    check_read(Source::named(r15_h3_exact, "R15-A-H3_exact")).expect("R15-A-H3 exact: read");
+    let r15_h3_fmt1 = format_source(r15_h3_exact).expect("R15-A-H3 exact: fmt1");
+    let r15_h3_fmt2 = format_source(&r15_h3_fmt1).expect("R15-A-H3 exact: fmt2");
+    assert_eq!(r15_h3_fmt1, r15_h3_fmt2, "R15-A-H3 exact: fmt idempotent");
+    let _ = kikkoscript::inspect::analyze_document(Source::named(r15_h3_exact, "R15-A-H3_exact"))
+        .encode_semantic_tokens();
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-A-H3_rollback_exact_frame_eval",
+        "a = false\ncond = 1\ngrammar = true\nok = _ -> true\nif a do 1 else if 1 |> _ -> grammar do token t { 'a' } end |> ok and match if match cond do | _ -> 1 end == 1 and grammar do 4 else 3 end do 4 -> true | _ -> false end do 42 else 99 end\n",
+        42,
+    );
+
+    // 6. R15-B-HIGH-2: `DoEndElseTracker::apply_block_info_check` runs
+    //    `top_exposed_forbids_top_level_else` sequentially after cancelling `GrammarHeader`
+    //    or speculative `ActionsHeader`.
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-2_grammar_header_else_if",
+        "cond = true\ngrammar = true\nf = x -> x + 36\nif false do 0 else if when-pipe cond do | true -> (b -> b) | false -> (b -> b) end == grammar do 2 else 3 end + f do 4 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-2_actions_header_else_if",
+        "cond = true\nactions = true\nf = x -> x + 36\nif false do 0 else if when-pipe cond do | true -> (b -> b) | false -> (b -> b) end == actions do 2 else 3 end + f do 4 end\n",
+        42,
+    );
+
+    // 7. R15-B-HIGH-3: `where` guard terminates tentative `if-let` / `when-pipe` at `->`
+    //    (Repros 1, 2, 3) while preserving `R14-B-MED-1` (`|> z -> check z`).
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-3_repro1_where_if_let_grammar",
+        "grammar = Some 1\nf = x -> x\nmatch 1 do\n    | x where if-let y = grammar do () end == () -> f do 42 end\n    | _ -> 0\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-3_repro2_where_when_pipe_cond",
+        "cond = true\nf = x -> x\nmatch 1 do\n    | x where when-pipe cond do | true -> (b -> b) | false -> (b -> b) end -> f do 42 end\n    | _ -> 0\nend\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-3_repro3_where_macro_hygiene",
+        "grammar = Some 1\nf = x -> x\nmacro mk = [body] -> quote do\n    match 2 do\n        1 where if-let a = grammar do () end == () -> f do 99 end, q -> $body\n    end\nend\nq = 42\nmk q\n",
+        42,
+    );
+
+    // 8. R15-B-HIGH-4: parenthesized `(x := when-pipe cond do ... end, f do 42 end)` stops
+    //    assign RHS at `,` while statement-level `t = when-pipe a, b do ... end` and
+    //    `(match a, b do ... end)` keep tuple scrutinees intact.
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-4_paren_assign_when_pipe_comma",
+        "mut x = (0, 0)\ncond = 10\nf = v -> v\n_ = (x := when-pipe cond do | true -> (y -> y) end, f do 42 end)\nif x.0 == 10 do x.1 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-4_paren_lambda_assign_when_pipe_comma",
+        "mut x = 1\ncond = 10\nf = v -> v\np = (_ -> x := when-pipe cond do | true -> (y -> y) end, f do 42 end)\nif p.0 () == () and x == 10 do p.1 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-4_stmt_when_pipe_tuple_and_paren_match_tuple",
+        "a = 20\nb = 22\nt = when-pipe a, b do | true -> (pair -> (pair.0 + pair.1, 0)) end\nm = (match a, b do | (20, 22) -> 42 | _ -> 0 end)\nif t.0 == 42 and m == 42 do 42 else 0 end\n",
+        42,
+    );
+
+    // 9. R15-B-HIGH-5 & R15-A-M1: end-to-end macro hygiene for comma-sealed `p2` and `outer_var`.
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-HIGH-5_comma_sealed_p2_hygiene",
+        "grammar = Some 1\ncond = 1\nf = x -> x == 0\nmacro mk = [body] -> quote do\n    match 2 do\n        1 -> if-let x = grammar do () end == match cond do | _ -> () end, p2 if true -> f do 0 end and $body\n        _ -> false\n    end\nend\np2 = true\nif mk p2 do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-A-M1_outer_var_not_captured",
+        "grammar = Some 1\ncheck = opt -> opt\nouter_var = 42\nmacro mk = [] -> quote do\n    match 1 do\n        a where if-let x = grammar do () end |> if-let y = Some 1 |> z -> check z do (_ -> y == 1) else (_ -> false) end -> outer_var\n        _ -> 0\n    end\nend\nmk\n",
+        42,
+    );
+
+    // 10. R15-B-MED-2: `quote { $r | $f = expr }` multi-line and single-line record updates.
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-MED-2_quote_brace_unquote_record_fields",
+        "\
+macro mk-upd = [r, f] -> do
+    q1 = quote { $r
+        | $f = 1
+        b = 2 }
+    q2 = quote { $r
+        | $f = 1 + 2 }
+    q3 = quote { $r | a = 1, $f = 2 }
+    _ = (q1, q2, q3)
+    quote do 42 end
+end
+mk-upd rec x
+",
+        42,
+    );
+
+    // 11. R15-B-LOW-2: `type Pos = Int where m as n -> n > 0` must not expand macro `m`.
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-LOW-2_where_as_pattern_no_macro_expand",
+        "macro m = [x] -> quote do $x + 100 end\ntype Pos = Int where m as n -> n > 0\nv :: Pos = 42\nv\n",
+        42,
+    );
+}
+
+#[test]
+fn wave13b15_audit_r15_linear_perf_regressions() {
+    let host = Host::new();
+
+    fn assert_not_infix_abort<T, E: core::fmt::Display>(label: &str, res: Result<T, E>) {
+        if let Err(err) = res {
+            let msg = format!("{err}");
+            assert!(
+                !msg.contains("Unparenthesized macro"),
+                "{label} aborted early on infix macro error: {msg}"
+            );
+        }
+    }
+
+    // 1. R15-A-H1: 19.8 KB O(N) `find_block_terminated_end` via `inner_eof_query` tentative `Disallow`.
+    let r15_h1 = format!(
+        "{}match if grammar do 1 end {}1 do 2 end\n",
+        "if if-let a=".repeat(650),
+        "1+".repeat(6000)
+    );
+    assert!(r15_h1.len() < 20_000, "R15-A-H1 payload < 20 KB");
+    let t1 = std::time::Instant::now();
+    assert_not_infix_abort("R15-A-H1", host.check_str(&r15_h1));
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(5),
+        "R15-A-H1 took {:?}",
+        t1.elapsed()
+    );
+
+    // 2. R15-A-H2: 19.9 KB O(N) `find_owner_block` with per-`non_bar_indices` finalize tracking.
+    let r15_h2 = format!(
+        "{}if if match cond do | _ -> 1 end do 2 end {}do end {}\n",
+        "match when |> ".repeat(550),
+        "1,".repeat(3600),
+        "do | end ".repeat(550)
+    );
+    assert!(r15_h2.len() < 20_000, "R15-A-H2 payload < 20 KB");
+    let t2 = std::time::Instant::now();
+    assert_not_infix_abort("R15-A-H2", host.check_str(&r15_h2));
+    assert!(
+        t2.elapsed() < std::time::Duration::from_secs(5),
+        "R15-A-H2 took {:?}",
+        t2.elapsed()
     );
 }

@@ -224,11 +224,18 @@ pub(crate) type OwnerBlockCacheKey = (u64, usize, usize, bool);
 
 /// Per-pass memoization for `find_owner_block`, pairing exact slice-length
 /// entries with prefix-invariant definitively closed owner entries
-/// (`(slice_id, start, outer_is_match) -> found` valid whenever `found < trees.len()`).
+/// (`(slice_id, start, outer_is_match) -> found` valid whenever `found < trees.len()`)
+/// and prefix-invariant `handle`/`restart` ... `with` end offsets.
+///
+/// Precondition: for a given `slice_id`, callers must pass non-growing prefix
+/// slices of the same underlying token slice (`trees.len()` monotonically
+/// non-increasing); `handle_with_end` additionally guards against growing-slice
+/// `grammar with do ... end` reinterpretation if a caller violates that order.
 #[derive(Debug, Default)]
 pub(crate) struct OwnerBlockCache {
     pub(crate) full: HashMap<OwnerBlockCacheKey, Option<usize>>,
     pub(crate) definite: HashMap<(u64, usize, bool), usize>,
+    pub(crate) handle_with_end: HashMap<(u64, usize), usize>,
 }
 
 #[derive(Debug, Clone)]
