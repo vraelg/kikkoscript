@@ -58,7 +58,8 @@ const HIGHLIGHT_COMPILE_ALLOC_BUDGET: usize = 8 * 1024 * 1024;
 const HIGHLIGHT_MAX_LOOKBEHIND_BYTES: usize = 64;
 
 const KEYWORD_PATTERN: &str = concat!(
-    "[ 'if-let' | 'if-not' | 'if' | 'else' | 'when-match' | 'when-pipe'",
+    "[ 'if-let' | 'if-not' | 'if' | 'else' | 'cond' <!after [ '.' | 'match' \\h+ ] 'cond'> <?before \\h+ 'do' <!before <alnum> | '_' | '-' <alnum>> \\s+ '|'> | 'cond' <!after [ '.' | [ 'match' | 'if' | 'if-not' | 'when' | 'unless' | 'while' | 'and' | 'or' ] [ \\h+ 'not' ]? \\h+ ] 'cond'> <?before \\h+ 'do' <!before <alnum> | '_' | '-' <alnum>> \\h* [ ';;' | $$ ]>",
+    " | 'when-match' | 'when-pipe'",
     " | 'when' | 'some-pipe' | 'unless' | 'do' | 'end' | 'match'",
     " | 'with' | 'for' | 'in' | 'while' | 'where' | 'module' | 'use'",
     " | 'type' | 'record' | 'opaque' | 'trait' | 'impl' | 'effect'",
@@ -70,7 +71,7 @@ const KEYWORD_PATTERN: &str = concat!(
 );
 
 const OP_PATTERN: &str = concat!(
-    "'|?>' | '<&>' | '..=' | '|>' | '->' | '=>' | '::' | ':=' | '~~' | '++'",
+    "'|?>' | '..=' | '|>' | '->' | '=>' | '::' | ':=' | '~~' | '++'",
     " | '..' | '==' | '!=' | '<=' | '>=' | '**' | <[=<>~+*/|&.-]>"
 );
 
@@ -103,7 +104,7 @@ fn build_kk_highlight_grammar() -> Arc<CompiledGrammar> {
     let sym_rules: &[(&str, &str)] = &[
         ("shebang", r"'#!' \N*"),
         ("doc-comment", r"';;;' \N*"),
-        ("comment", r"';' [ ';' <-[;\n]> \N* | ';' | <-[;\n]> \N* ]?"),
+        ("comment", r"';;' [ <-[;\n]> \N* ]?"),
         ("discard", "'#_'"),
         ("dheredoc-open", r#"'"""' '"'*"#),
         ("sheredoc-open", r"'\'\'\'' '\''*"),
@@ -128,7 +129,7 @@ fn build_kk_highlight_grammar() -> Arc<CompiledGrammar> {
         ),
         ("op", OP_PATTERN),
         ("ident", "<[a..z _]> [ '-' <alnum> | <alnum> | '_' ]*"),
-        ("punct", r"<[(){}\[\],@#]>"),
+        ("punct", r"<[(){}\[\],;@#]>"),
         ("ws", "<space>+"),
     ];
     for &(sym, pat) in sym_rules {
@@ -906,7 +907,39 @@ double = n -> do
     else
         #_(discarded) 0
     end
-end ; trailing note
+end ;; trailing note
+
+tier-port :: multi
+    | :dev -> 8080
+    | :prod -> 443
+
+x = 1; y = 2
+cond = true
+branch-if = if cond do 1 else 2 end
+branch-if-ml = if cond do
+    1
+else
+    2
+end
+branch-not = if not cond do
+    1
+else
+    2
+end
+branch-match = match cond do | true -> 1 | false -> 2 end
+branch-match-ml = match cond do
+    | true -> 1
+    | false -> 2
+end
+chosen = cond do
+    | cond -> 1
+    | else -> 2
+end
+inline-cond = cond do | cond -> 1 | else -> 2 end
+do-cond = do cond do | cond -> 1 | else -> 2 end end
+else-cond = if false do 0 else cond do | cond -> 1 | else -> 2 end end
+not-cond = not cond do | cond -> true | else -> false end
+if-cond-expr = if cond do | cond -> true | else -> false end do 1 else 2 end
 "#;
 
     #[test]
@@ -1007,7 +1040,56 @@ end ; trailing note
         assert!(pairs.contains(&("false", TOK_KEYWORD, MOD_READONLY)));
         assert!(pairs.contains(&("|>", TOK_OPERATOR, 0)));
         assert!(pairs.contains(&("#_", TOK_COMMENT, 0)));
-        assert!(pairs.contains(&("; trailing note", TOK_COMMENT, 0)));
+        assert!(pairs.contains(&(";; trailing note", TOK_COMMENT, 0)));
+        assert!(pairs.contains(&("multi", TOK_KEYWORD, 0)));
+        assert!(pairs.contains(&("cond", TOK_KEYWORD, 0)));
+        assert!(pairs.contains(&("cond", TOK_VARIABLE, 0)));
+        let cond_tokens_on_line = |prefix: &str| -> Vec<u32> {
+            let line_idx = lines
+                .iter()
+                .position(|l| l.starts_with(prefix))
+                .expect("expected sample line") as u32;
+            toks_direct
+                .iter()
+                .filter(|t| t.line == line_idx && token_text(t) == "cond")
+                .map(|t| t.token_type)
+                .collect()
+        };
+        assert_eq!(cond_tokens_on_line("branch-if = "), vec![TOK_VARIABLE]);
+        assert_eq!(cond_tokens_on_line("branch-if-ml = "), vec![TOK_VARIABLE]);
+        assert_eq!(cond_tokens_on_line("branch-not = "), vec![TOK_VARIABLE]);
+        assert_eq!(cond_tokens_on_line("branch-match = "), vec![TOK_VARIABLE]);
+        assert_eq!(cond_tokens_on_line("branch-match-ml = "), vec![TOK_VARIABLE]);
+        assert_eq!(cond_tokens_on_line("chosen = "), vec![TOK_KEYWORD]);
+        assert_eq!(
+            cond_tokens_on_line("inline-cond = "),
+            vec![TOK_KEYWORD, TOK_VARIABLE]
+        );
+        assert_eq!(
+            cond_tokens_on_line("do-cond = "),
+            vec![TOK_KEYWORD, TOK_VARIABLE]
+        );
+        assert_eq!(
+            cond_tokens_on_line("else-cond = "),
+            vec![TOK_KEYWORD, TOK_VARIABLE]
+        );
+        assert_eq!(
+            cond_tokens_on_line("not-cond = "),
+            vec![TOK_KEYWORD, TOK_VARIABLE]
+        );
+        assert_eq!(
+            cond_tokens_on_line("if-cond-expr = "),
+            vec![TOK_KEYWORD, TOK_VARIABLE]
+        );
+        assert!(
+            !pairs.iter().any(|(text, ty, _)| *text == ";" && *ty == TOK_COMMENT),
+            "single `;` must tokenize as punctuation, never as TOK_COMMENT"
+        );
+        assert!(
+            pairs.contains(&("y", TOK_VARIABLE, 0)),
+            "statement after single `;` must tokenize normally: {:?}",
+            pairs
+        );
     }
 
     #[test]
@@ -1153,7 +1235,7 @@ end ; trailing note
 
     #[test]
     fn ansi_highlighting_neutralizes_terminal_escapes_and_bidi_controls() {
-        let osc52_comment = "; \x1b]52;c;YWJj\x07\n";
+        let osc52_comment = ";; \x1b]52;c;YWJj\x07\n";
         let csi_str = "s = \"\x1b[2J\x7f\u{009B}31m\"\n";
         let bidi_rx = "re = /\u{202E}abc\u{2066}\u{2069}\u{200E}\u{200F}\u{061C}/\n";
         let standalone_cr = "a = 1\rb = 2\r\n\tc = 3\n";
@@ -1194,12 +1276,12 @@ end ; trailing note
         }
 
         // Oversized fallback (`> MAX_HIGHLIGHT_RENDER_BYTES`) also sanitizes when `use_color == true`.
-        let mut huge_evil = "; \x1b]52;c;ZGF0YQ==\x07\n".to_string();
+        let mut huge_evil = ";; \x1b]52;c;ZGF0YQ==\x07\n".to_string();
         huge_evil.push_str(&"a".repeat(MAX_HIGHLIGHT_RENDER_BYTES + 16));
         let huge_colored = highlight_kk_ansi(&huge_evil, true);
         assert!(!huge_colored.contains('\x1b'));
         assert!(!huge_colored.contains('\x07'));
-        assert!(huge_colored.starts_with("; \\x1B]52;c;ZGF0YQ==\\x07\n"));
+        assert!(huge_colored.starts_with(";; \\x1B]52;c;ZGF0YQ==\\x07\n"));
         assert_eq!(highlight_kk_ansi(&huge_evil, false), huge_evil);
     }
 

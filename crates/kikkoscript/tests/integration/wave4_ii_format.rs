@@ -10,7 +10,7 @@ use kikkoscript::{
 #[test]
 fn wave4_rust_ii_complete_syntax_and_exact_roundtrip() {
     let doc = r#"
-; Top-level configuration comment
+;; Top-level configuration comment
 {
     :kikko.policy/enabled true,
     :kikko.policy/disabled false,
@@ -59,7 +59,7 @@ fn wave4_rust_ii_complete_syntax_and_exact_roundtrip() {
     :kikko.policy/custom #vault/ref { :path "secret/app", :version 3 },
     #_ :ignored-key #_ [1, 2, 3]
 }
-; Trailing comment
+;; Trailing comment
 #_ :trailing-discard
 "#;
 
@@ -180,7 +180,7 @@ assert-eq (get-keyword :order/none doc |?> as-option) (Some None)
 assert-eq (get-keyword :order/when doc |?> as-tag) (Some ("inst", II-Str "2026-12-18T06:00:00Z"))
 assert-eq (get-keyword :id doc |?> as-tag) (Some ("uuid", II-Str "550e8400-e29b-41d4-a716-446655440000"))
 
-; Round-trip compact, pretty, and comment-preserving format inside KK
+;; Round-trip compact, pretty, and comment-preserving format inside KK
 assert-eq (unwrap (parse (stringify doc))) doc
 assert-eq (unwrap (parse (stringify-pretty doc))) doc
 fmt1 = unwrap (format raw)
@@ -220,11 +220,11 @@ doc = unwrap (parse "{ :price #cents 1999, :code #upper \"kikko\" }")
 assert-eq (get-keyword :price doc |?> as-rat) (Some (rat 1999 100))
 assert-eq (get-keyword :code doc |?> as-string) (Some "KIKKO")
 
-; Strict mode rejects unknown tags cleanly as Err
+;; Strict mode rejects unknown tags cleanly as Err
 bad = parse "#unknown 42"
 assert (match bad do | Err _ -> true | Ok _ -> false end)
 
-; Parallel workers inherit host-registered custom `.ii` tags
+;; Parallel workers inherit host-registered custom `.ii` tags
 inputs = ["#cents 100", "#cents 250", "#cents 500"]
 parsed = par.map (s -> match parse s do | Ok (II-Rat r) -> r | _ -> rat-from-int 0 end) inputs
 assert-eq parsed [rat 1 1, rat 5 2, rat 5 1]
@@ -251,7 +251,7 @@ res = unwrap (parse-with handlers "{ :a #double 21, :keep #other \"ok\" }")
 assert-eq (get-keyword :a res |?> as-int) (Some 42)
 assert-eq (get-keyword :keep res) (Some (II-Tag ("other", II-Str "ok")))
 
-; `parse-with-strict` rejects unregistered tags (except `#inst` and `#uuid`)
+;; `parse-with-strict` rejects unregistered tags (except `#inst` and `#uuid`)
 strict-ok = parse-with-strict handlers "{ :a #double 5, :ts #inst \"2026-01-01T00:00:00Z\" }"
 assert (match strict-ok do | Ok _ -> true | Err _ -> false end)
 

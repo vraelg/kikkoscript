@@ -432,13 +432,13 @@ first-item = (xs :: Non-Empty-List[Int]) -> match xs do
     | [] -> 0
 end
 
-; 1. Function parameter & return boundaries
+;; 1. Function parameter & return boundaries
 ok1 = connect 8080
 ok2 = make-port 443
 ok3 = curried 80 443
 ok4 = first-item [10, 20]
 
-; 2. Chained contract order: Positive runs before Port on -5, Port fails on 70000
+;; 2. Chained contract order: Positive runs before Port on -5, Port fails on 70000
 chain-neg = handle do
     x :: Port = -5
     x
@@ -454,7 +454,7 @@ end with k do
         k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Port" -> 3 | _ -> 4 end)
 end
 
-; 3. `mut` binding reassignment enforces the declared contract
+;; 3. `mut` binding reassignment enforces the declared contract
 mut-res = handle do
     mut p :: Port = 8080
     p := 99999
@@ -464,7 +464,7 @@ end with k do
         k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Port" -> 8081 | _ -> 0 end)
 end
 
-; 4. Compound destructuring enforces inline typed contracts
+;; 4. Compound destructuring enforces inline typed contracts
 destruct-res = handle do
     (a :: Port, b :: Positive) = (80, -3)
     a + b
@@ -473,7 +473,7 @@ end with k do
         k.restart :use-value (match map-get "contract" (record-to-map info) do | Some "Positive" -> 7 | _ -> 0 end)
 end
 
-; 5. ADT constructor payload (both direct call and first-class `map`)
+;; 5. ADT constructor payload (both direct call and first-class `map`)
 ep1 = Endpoint 8080
 ep-bad = handle do
     Endpoint 0
@@ -521,8 +521,8 @@ net = module do
 end
 use net.{ Port, make, raw }
 
-; External consumer of sealed opaque `Port` is strictly pure `can ()` because
-; every `Port` was already validated inside `net.make`.
+;; External consumer of sealed opaque `Port` is strictly pure `can ()` because
+;; every `Port` was already validated inside `net.make`.
 format-port :: (Port -> String can ()) = p -> ":" ~ to-string (raw p)
 
 p = make 8080

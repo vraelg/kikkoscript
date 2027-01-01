@@ -107,11 +107,11 @@ impl TestStrat {
 
         // build up a list of key-value pairs
         for line in lines {
-            if line.len() <= 1 || &line[0..1] != ";" {
+            let Some(rest) = line.strip_prefix(";;") else {
                 break;
             };
 
-            let spliced = line[1..].trim().split(":").collect::<Vec<&str>>();
+            let spliced = rest.trim().split(":").collect::<Vec<&str>>();
             if spliced.len() <= 1 {
                 panic!("Missing colon in test strat heading")
             }
@@ -728,22 +728,22 @@ reexport = module do
     quad = n -> square (square n)
 end
 
-; Wildcard import from re-exported module & nested submodule
+;; Wildcard import from re-exported module & nested submodule
 use reexport.{quad}
 use outer.inner.{..}
 
-; Aliased import and single-item import
+;; Aliased import and single-item import
 use math.{square as sq}
 use math.pi
 
-; Function-scoped `use` must NOT clobber outer `square`
+;; Function-scoped `use` must NOT clobber outer `square`
 square = n -> n + 100
 use_inside_fn = -> do
     use math.{square}
     square 4
 end
 
-; Explicit `use` also works on functor-returned runtime records
+;; Explicit `use` also works on functor-returned runtime records
 make_adder = base -> module do
     @pub { add, twice }
     add = n -> n + base
@@ -940,34 +940,34 @@ macro iden_name = [tok] -> match tok.item do
     | _         -> Err "expected an identifier"
 end
 
-; `do_twice` executes body twice
+;; `do_twice` executes body twice
 counter = 0
 do_twice do counter = counter + 1 end
 
-; Hygiene test A: caller has `tmp`, macro introduces `tmp` -> caller's `tmp` untouched
+;; Hygiene test A: caller has `tmp`, macro introduces `tmp` -> caller's `tmp` untouched
 tmp = 100
 x = 1
 y = 2
 swap x y
 
-; Hygiene test B: caller literally passes `tmp` INTO `swap tmp y`
+;; Hygiene test B: caller literally passes `tmp` INTO `swap tmp y`
 t_before = tmp
 swap tmp y
-; Now `tmp == 1` (old y was 1 after first swap) and `y == 100` (old tmp)
+;; Now `tmp == 1` (old y was 1 after first swap) and `y == 100` (old tmp)
 
-; Nested macro `rot` calling `swap` twice
+;; Nested macro `rot` calling `swap` twice
 a = 10
 b = 20
 c = 30
 rot a b c
 
-; Defining macro binds caller-supplied name
+;; Defining macro binds caller-supplied name
 defconst answer 42
 
-; Short-circuiting macro does NOT evaluate `1 / 0`
+;; Short-circuiting macro does NOT evaluate `1 / 0`
 short_ok = or_else true (1 / 0)
 
-; Variadic recursive macro in `=`, `->`, `match`, and `(...)` positions
+;; Variadic recursive macro in `=`, `->`, `match`, and `(...)` positions
 total = sum_all 1 2 3 4 5
 empty_sum = (sum_all)
 add_via_macro = n -> sum_all n 10 20
@@ -1300,7 +1300,7 @@ when false do acc := acc + 1000 end
 if-not false do acc := acc + 2 end
 if-not true do acc := acc + 1000 end
 
-; Module alias + wildcard import brings both macros and runtime functions
+;; Module alias + wildcard import brings both macros and runtime functions
 alias = helpers
 from-wildcard = do
     use alias.{..}
@@ -1379,9 +1379,9 @@ total
 
 #[test]
 fn rounds_7_and_8_lexer_reader_hygiene_and_parser_control_heads() {
-    // 1. Lisp-style `;` comments strip to end of line; newline separates `-5` from `x = 1`.
+    // 1. Uniform `;;` comments strip to end of line; newline separates `-5` from `x = 1`.
     let mut host = Host::new();
-    assert_eq!(host.eval_str("x = 1 ; comment\n-5").unwrap(), Data::Integer(-5));
+    assert_eq!(host.eval_str("x = 1 ;; comment\n-5").unwrap(), Data::Integer(-5));
 
     // 2. Round 7 (#15): overflow floats (`1e500`) and empty radix (`0x`) error cleanly;
     //    nested string interpolation and mid-identifier `EQ(x)` work cleanly.
@@ -1514,7 +1514,7 @@ math-mac = module do
         scale ($e) + Ask-Bias ()
     end
 
-    ; Same-module invocation stays unqualified (`scale` / `offset` directly in scope)
+    ;; Same-module invocation stays unqualified (`scale` / `offset` directly in scope)
     inside = affine 5
 end
 
@@ -1533,8 +1533,8 @@ use outer.inner.{trip-plus}
 alias = math-mac
 use alias.{affine as aliased-affine}
 
-; Caller defines conflicting `scale`, `offset`, and `tmp` — macro MUST still call
-; `math-mac.scale` and `math-mac.offset`, while caller's `$e` evaluates caller's `scale`
+;; Caller defines conflicting `scale`, `offset`, and `tmp` — macro MUST still call
+;; `math-mac.scale` and `math-mac.offset`, while caller's `$e` evaluates caller's `scale`
 scale = 20
 offset = 999
 tmp = 777

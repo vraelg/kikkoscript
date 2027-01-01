@@ -25,11 +25,10 @@ Use lowercase `kebab-case` everywhere an identifier or keyword begins with a low
   - Attach prefix unary `-`, `+`, and `.` directly to their operand with whitespace or an open delimiter before them (`add -5 +3`, `map .name users`, `-2 ** 2 == 4`, `-(2 ** 2) == -4`). Binary field access `.` is always tight (`rec.field`; `rec . field` is a syntax error).
   - Keep operators to their strict roles: `+` and `-` (binary and unary) are strictly numeric (`Num[a] =>`), `~` is strictly `String -> String -> String` (no unary `~`), and `++` is strictly sequence concatenation (`List[a] ++ List[a]`, `Bytes ++ Bytes`).
 - **Lowercase booleans**: Boolean values are lowercase `true` and `false`; the `Bool` type name stays capitalized.
-- **Unified 4-tier `;` comments and `#_` structural discard**: Use semicolon line comments everywhere — including inside `/regex/` literals and `grammar` blocks (quote literal `;` as `';'`, `\;`, or `<[;]>`) — following the 4-tier Lisp/Clojure convention enforced by `kk doc`:
+- **Uniform `;;` / `;;;` / `;;;;` comments, `;` statement separator, and `#_` structural discard**: Use double-or-more semicolon line comments uniformly across `.kk` files, `/regex/` literals, `grammar` blocks, and `.ii` documents (quote literal `;` inside regexes/grammars as `';'`, `\;`, or `<[;]>`), leaving single `;` as an inline statement separator (`x = 1; y = 2`):
   - `;;;;` — **Module / file header doc comment** at the top of a `.kk` file (extracted by `kk doc`, analogous to Rust `//!`).
   - `;;;` — **Declaration-attached doc comment** directly above a public binding, type, record, trait, effect, or grammar (extracted by `kk doc`, analogous to Rust `///`).
-  - `;;` — **Standalone or indented block comment** for non-doc implementation notes, section dividers, or commented explanations on their own line.
-  - `;` — **Trailing end-of-line comment** placed on the same line after code (`x = 1 ; trailing note`). Do not use a single `;` for standalone full-line comments.
+  - `;;` — **Standalone, indented, or trailing end-of-line comment** for non-doc implementation notes, section dividers, or inline explanations (`x = 1 ;; trailing note`). Single `;` never starts a comment.
   - Use `#_` to structurally discard a single form in expressions, lists, maps, sets, or blocks.
 
 ---
@@ -75,7 +74,7 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 | Trailing `!` for mutation / side effects (`swap!`, `reset!`) | Grammar-level `mut` / `:=` for local mutation; uppercase `Effect` tags for host IO (`Write`, `State-Put`, `Exec-Proc`) | Mutability and effects are enforced by the compiler and effect-row type system rather than relying only on naming discipline. |
 | `*earmuffs*` for dynamic variables (`*out*`, `*state*`) | Algebraic effects (`Write`, `State-Get`, `State-Put`) and `on-effect` / `handle` / `on-restart` scopes | Delimited effect handlers give lexically composable dynamic context with static effect rows and zero hidden global state. |
 | Single canonical vocabulary (zero duplicate aliases) | `first`, `rest`, `list-get`, `list-last`, `list-get-or`, `list-slice`, `list-set`, `list-update`, `list-reverse`, `nth`, `count`, `reduce`, `reduce-right`, `try-reduce`, `for-each`, `map`, `filter`, `remove`, `keep`, `some`, `flat-map`, `concat`, `interpose`, `any`, `all`, `find`, `find-index`, `take`, `drop`, `take-while`, `drop-while`, `split-by`, `partition`, `partition-all`, `dedupe`, `distinct`, `zip`, `zip-with`, `transpose`, `map-zip`, `frequencies`, `group-by`, `index-by`, `select-keys`, `map-dissoc`, `dissoc-keys`, `rename-keys`, `merge-with`, `update-keys`, `update-vals`, `deep-merge`, `get-in`, `assoc-in`, `update-in`, `set-intersect`, `into`, `tap`, `identity`, `constantly`, `flip`, `compose`, `complement`, `inc`, `dec` in [prelude.kk](../crates/kikkoscript/src/prelude.kk), plus data-driven `std.spec` validation | One canonical name per concept eliminates alias drift across libraries, docs, and AI-assisted code while combining domain-neutral sequence verbs (`first`/`rest`/`list-get`/`list-last`/`list-slice`/`list-set`/`list-update`/`count`/`nth`/`reduce`) with idiomatic Clojure value/data helpers (`frequencies`/`group-by`/`select-keys`/`deep-merge`/`into`/`std.spec`) and clear ML names (`flat-map`, `any`/`all`, `compose`, `flip`). |
-| ML-Style Currying & Curried Data-Last ("Operation First, Subject Last") | `map f xs`, `filter p xs`, `reduce step init xs`, `take n xs`, `list-get i xs`, `nth i xs`, `unwrap-or fb opt`, `map-option f opt`, `std.map.select spec m`, `str-join sep parts`, `f64-scale k arr`, `p0 p1 -> body`, curried internal loops (`go = acc rest -> ...` rather than tuple-packed `go = (acc, rest) -> ...`), and polymorphic curried Rust FFI (`Host::with_fn` / `HostModule::with_fn` via `IntoHostFn`) | Every multi-argument builtin, prelude function, internal recursive helper, and Rust host callback is natively curried with its operation/config first and data subject last. Pipelines obey one pure ML law (`x |> f` === `f x`) with concise `#(...)` lambdas (`xs |> map #(% * 2)`) or explicit `x -> ...` lambdas for non-last slots and inline updates. Reserve tuple parameters strictly for genuine data tuples (such as `(idx, item)` from `enumerate-from` or Rust `call_fn_as` entrypoints). |
+| ML-Style Currying & Curried Data-Last ("Operation First, Subject Last") | `map f xs`, `filter p xs`, `reduce step init xs`, `take n xs`, `list-get i xs`, `nth i xs`, `unwrap-or fb opt`, `map-option f opt`, `std.map.select spec m`, `str-join sep parts`, `f64-scale k arr`, `p0 p1 -> body`, curried internal loops with descriptive verbs (`step` for accumulator/state-machine loops, `walk` for tree/path traversals, `iter` for list/index iteration, `scan` for string/byte/regex scanning, `drain` for queue/buffer draining — e.g. `step = acc rest -> ...` rather than tuple-packed `step = (acc, rest) -> ...`), and polymorphic curried Rust FFI (`Host::with_fn` / `HostModule::with_fn` via `IntoHostFn`) | Every multi-argument builtin, prelude function, internal recursive helper, and Rust host callback is natively curried with its operation/config first and data subject last. Pipelines obey one pure ML law (`x |> f` === `f x`) with concise `#(...)` lambdas (`xs |> map #(% * 2)`) or explicit `x -> ...` lambdas for non-last slots and inline updates. Reserve tuple parameters strictly for genuine data tuples (such as `(idx, item)` from `enumerate-from` or Rust `call_fn_as` entrypoints). |
 | Persistent updates `(assoc user :age (inc (:age user)))` | Map spread `{ ..cfg, :port 8443 }` and nominal record FBIP update `User { ..user, age = inc user.age }` | Same immutable value semantics, compiled via static last-use Vaporization (`Opcode::Move` + `Arc::make_mut`) to mutate in place whenever uniquely owned. |
 
 ---
@@ -85,7 +84,10 @@ Rich Hickey’s Clojure conventions prioritize **clarity, value semantics, and e
 All `.kk` code, stdlib modules, examples, and documentation follow these canonical syntax and idiom conventions:
 
 - **Bracket generics, `List[a]`, and `impl ... for`**: Parameterize types and traits with square brackets — `Option[a]`, `Result[a, e]`, `List[a]`, `Set[a]`, `Map[k, v]`, `trait Into[target, source]` — and write trait implementations with `impl Trait for Type` (`impl To-String for List[a] where To-String[a] do ... end`, `impl Into for [List[a], Set[a]] do ... end`). Omit redundant parentheses around bracketed generic ADT payloads (`| Slot-Finished Child-Outcome[a]`).
-- **Unified `do ... [else ...] end` conditionals**: Use `do ... [else ...] end` across `if`, `if-let`, and `when-match` (`if cond do a else b end`, `if-let port = :port cfg do port else 8080 end`, `when-match Ok v = res do v else fallback end`).
+- **Unified `do ... [else ...] end` conditionals and `cond do` chains**: Use `do ... [else ...] end` across `if`, `if-let`, and `when-match` (`if flag do a else b end`, `if-let port = :port cfg do port else 8080 end`, `when-match Ok v = res do v else fallback end`). For multi-branch boolean dispatch (3 or more branches), prefer flat `cond do | test1 -> body1 | test2 -> body2 | else -> fallback end` over deep `else if` ladders (`cond` is contextual and remains usable as a variable name).
+- **1-element tuples (`(e1,)`)**: Write 1-element tuple values, patterns, and types with a trailing comma — `(42,)`, `(x,)`, `(Int,)` — keeping grouped `(e1)` distinct from 1-tuples.
+- **Castagna `name :: multi` dispatch**: Write singleton and multi-dispatch functions with `name :: multi` and `| pat -> body` arms (omitted-name style is the default formatted layout; optional recited `name | pat -> body` arms are supported and selectable per repository via `[fmt] multi-recite-name = false` / `true` in `Umibudo.toml`).
+- **Pattern guards (`if` and `where`) vs. type/record contracts (`where`)**: Both `if` and `where` guards are intentionally supported on `match`, `handle`, `on-effect`, `on-raise`, `on-warn`, and multi-clause function equations as a reading-comprehension aid; `where` is strictly required on `type` and `record` boundary contracts (`type Port = Int where p -> ...`).
 - **Explicit-constructor `opaque type` and `opaque record`**: Seal nominal abstractions with an explicit constructor or field schema — `opaque type Box[a] = | Box a` or `opaque record Port = { value :: Int } where p -> p.value >= 1 and p.value <= 65535`.
 - **Total lookup, optional chaining, and ascriptions**: Prefer pure total O(1) `list-get`, `list-last`, `list-get-or`, `list-slice`, FBIP `list-set` / `list-update`, `map-get`, and callable `:keyword` lookups chained with `|?>` (some-pipe) and closed with `option-or` / `result-or` over `|> option-and-then` or raising `nth` (reserve `nth` for recoverable `:std/index-out-of-bounds` contracts). Use inline `:: Type` ascriptions and `_` wildcards whenever explicit type guidance improves clarity.
 - **Open structural records (`has` / `..`)**: Express structural record constraints with `r has { field :: T } => ...` or open `{ field :: T, .. }` annotations.
@@ -120,13 +122,26 @@ last-port = cfg |> :servers |?> list-last |> map-option describe-port |> option-
 pairs = [("alpha", true), ("beta", false), ("gamma", true)]
 active-names = pairs |> filter .1 |> map .0
 
-classify = match do
+classify = slot -> match slot do
     | Slot-Empty | Slot-Finished Child-Cancelled -> :inactive
     | Slot-Finished (Child-Ok _)                 -> :ok
 end
 
+tier-port :: multi
+    | :dev -> 8080
+    | :prod -> 443
+
+size-band = n -> cond do
+    | n < 10 -> :small
+    | n < 100 -> :medium
+    | else -> :large
+end
+
+single = (42,)
+
 assert-eq (to-string (Box 42), last-port, active-names) ("Box(42)", "port=443", ["alpha", "gamma"])
 assert-eq (classify Slot-Empty, classify (Slot-Finished Child-Cancelled), classify (Slot-Finished (Child-Ok 1))) (:inactive, :inactive, :ok)
+assert-eq (tier-port :dev, tier-port :prod, size-band 50, single.0) (8080, 443, :medium, 42)
 ```
 
 ---
@@ -139,7 +154,6 @@ assert-eq (classify Slot-Empty, classify (Slot-Finished Child-Cancelled), classi
 - **Prefer readable domain names over cryptic abbreviations**: Use `items`, `coll`, `acc`, `rest-items`, `fallback`, and `pred` over opaque one-letter names except in short generic combinators (`x -> x`, `f g x -> ...`).
 - **Keep `::` signatures optional and intentional**: Let Hindley-Milner + row inference handle local code; add standalone signature lines (`name :: A -> B can Eff` above `name = ...`) or inline parameter annotations (`(user :: { name :: String, .. }) -> String`) at public boundaries, module interfaces, or where you want compiler-checked documentation.
 - **Prefer explicit `@pub { ... }` / `@pub use ...` exports and explicit `use`** (`use db`, `use net.http as web`, `use path.{ a, b as alias }`): keep file module exports gathered in one clear `@pub` interface block and reserve inline `module do ... end` for value-level functors and single-file opaque vaults.
-- **Prefer point-free `match do | ... end` and multi-clause equations** for concise pattern-dispatching helpers instead of repeating dummy parameter names (`x -> match x do ... end`).
 
 ---
 

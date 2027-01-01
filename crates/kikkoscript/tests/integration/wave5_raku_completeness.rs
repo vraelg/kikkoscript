@@ -71,16 +71,16 @@ assert-eq parsed-hex (Ok 255)
 assert-eq parsed-neg (Ok (-255))
 assert-eq parsed-bin (Ok 22)
 assert-eq (is-err parsed-bad) true
-; Pure `.kk` `int-to-hex` handles 0, negative boundaries, and `i64::MIN` safely.
+;; Pure `.kk` `int-to-hex` handles 0, negative boundaries, and `i64::MIN` safely.
 assert-eq (int-to-hex 0, int-to-hex (-16), int-to-hex (-9223372036854775807 - 1)) ("0", "-10", "-8000000000000000")
-; Elixir-style grapheme-first `str-len`, `str-slice`, `str-index-of`, `str-at`, `str-reverse`, `str-to-bytes`.
+;; Elixir-style grapheme-first `str-len`, `str-slice`, `str-index-of`, `str-at`, `str-reverse`, `str-to-bytes`.
 assert-eq (str-len "e\u{0301}", str-scalar-len "e\u{0301}", str-byte-len "e\u{0301}") (1, 2, 3)
 assert-eq (str-slice 0 1 "e\u{0301}x", str-scalar-slice 0 1 "e\u{0301}x") ("e\u{0301}", "e")
 assert-eq (str-index-of "e" "e\u{0301}", str-index-of "=" "cafe\u{0301}=1") (None, Some 4)
 assert-eq (str-at 0 "👨‍👩‍👧‍👦x", str-reverse "e\u{0301}a") (Some "👨‍👩‍👧‍👦", "ae\u{0301}")
 assert-eq (bytes-len (str-to-bytes "Hi")) 2
 
-; Explicit Unicode 17.0 normalization, canonical equality/ordering, §3.13 caseless fold, and Raku S05 NFC/grapheme regex parity.
+;; Explicit Unicode 17.0 normalization, canonical equality/ordering, §3.13 caseless fold, and Raku S05 NFC/grapheme regex parity.
 assert-eq (str-nfc "e\u{0301}") "\u{00E9}"
 assert-eq (str-nfd "\u{00E9}") "e\u{0301}"
 assert-eq (str-nfkc "\u{FB01}le") "file"
@@ -118,12 +118,12 @@ assert-eq (regex-match /^ <[\x[AC00]..\x[D7A3]]> $ / "\u{1100}\u{1161}" |> map-o
 fn wave5_raku_str_concat_smartmatch_and_callable_regex() {
     let out = eval(
         r#"
-; Strict single-pass `str-concat :: [String] -> String` + string `~` + interpolation
+;; Strict single-pass `str-concat :: [String] -> String` + string `~` + interpolation
 msg = str-concat ["count=", to-string (1 + 2), " ok=", to-string true, " tag=", to-string :ready]
 assert-eq msg "count=3 ok=true tag=:ready"
 assert-eq (str-concat ["hi-", "42"]) "hi-42"
 
-; Smartmatch `~~` across Regex, Predicate (pure & effectful), Set, Map, and equality
+;; Smartmatch `~~` across Regex, Predicate (pure & effectful), Set, Map, and equality
 assert-eq ("hello-123" ~~ /<ident> '-' <digit>+/) true
 assert-eq ("hello" ~~ /^ <digit>+ $/) false
 assert-eq (42 ~~ (n -> n > 10 and n mod 2 == 0)) true
@@ -141,7 +141,7 @@ assert-eq (42 ~~ 42) true
 assert-eq (42 ~~ 99) false
 assert-eq ("a" ~ "b" ~~ "ab") true
 
-; Effectful predicate on RHS of `~~`
+;; Effectful predicate on RHS of `~~`
 effect Threshold
 check-thresh = x -> x ~~ (n -> n >= Threshold ())
 eff-res = handle do
@@ -151,7 +151,7 @@ end with k do
 end
 assert-eq eff-res true
 
-; First-class callable Regex (`Regex <: String -> Bool`)
+;; First-class callable Regex (`Regex <: String -> Bool`)
 assert-eq (/^ 'foo' / "foobar") true
 assert-eq (/^ 'foo' / "barfoo") false
 xs = ["foo1", "bar2", "foo3", "baz"]
@@ -184,14 +184,14 @@ assert-eq (xs |> all /<alpha>+/) true
 fn wave5_nested_where_contracts_inline_where_guards_and_eq_match_narrowing() {
     let out = eval(
         r#"
-; Nested `where` contracts (`Pos-Even` refines `Even` which refines `Int`)
+;; Nested `where` contracts (`Pos-Even` refines `Even` which refines `Int`)
 type Even = Int where (n -> n mod 2 == 0)
 type Pos-Even = Even where (n -> n > 0)
 
 ok-val :: Pos-Even = 8
 assert-eq ok-val 8
 
-; `:use-value` recovery with a valid positive even replacement succeeds
+;; `:use-value` recovery with a valid positive even replacement succeeds
 recovered :: Pos-Even = do
     on-raise err do
         | :std/contract-failed _ -> err.restart :use-value 12
@@ -200,8 +200,8 @@ recovered :: Pos-Even = do
 end
 assert-eq recovered 12
 
-; `:use-value` attempting to smuggle an ODD positive value (3) when `Pos-Even`
-; fails on `-2` MUST fail re-verification against the base `Even` contract
+;; `:use-value` attempting to smuggle an ODD positive value (3) when `Pos-Even`
+;; fails on `-2` MUST fail re-verification against the base `Even` contract
 smuggled-caught = do
     on-raise err do
         | :std/contract-failed info if is-record info -> do
@@ -217,7 +217,7 @@ smuggled-caught = do
 end
 assert-eq smuggled-caught "Even"
 
-; Multi-clause function definitions with Raku/Nickel-inspired inline `where` guards
+;; Multi-clause function definitions with Raku/Nickel-inspired inline `where` guards
 classify n where n < 0 = :neg
 classify 0             = :zero
 classify _             = :pos
@@ -226,7 +226,7 @@ assert-eq (classify (-5)) :neg
 assert-eq (classify 0) :zero
 assert-eq (classify 9) :pos
 
-; `match` arms with `where` guards
+;; `match` arms with `where` guards
 grade = score -> match score do
     | s where s >= 90 -> "A"
     | s where s >= 80 -> "B"
@@ -236,7 +236,7 @@ assert-eq (grade 95) "A"
 assert-eq (grade 82) "B"
 assert-eq (grade 70) "C"
 
-; Singleton `==` / `!=` guard narrowing inside `match` arms
+;; Singleton `==` / `!=` guard narrowing inside `match` arms
 handle-tag :: Option[:ok | :err] -> :ok
 handle-tag = opt -> match opt do
     | Some x if x == :ok -> x
@@ -262,7 +262,7 @@ assert-eq (pick-exact "POST") 405
 fn wave5_raku_s05_unicode_lookbehind_adverbs_capture_markers_escapes_and_replace() {
     let out = eval(
         r#"
-; 1. Unicode `<digit>` (\p{Nd}), `<punct>`, `<blank>` vs `:a` ASCII strictness
+;; 1. Unicode `<digit>` (\p{Nd}), `<punct>`, `<blank>` vs `:a` ASCII strictness
 assert-eq ("٠١٢" ~~ /^ <digit>+ $/) true
 assert-eq ("１２３" ~~ /^ <digit>+ $/) true
 assert-eq ("٠١٢" ~~ /:a ^ <digit>+ $/) false
@@ -272,38 +272,38 @@ assert-eq ("—" ~~ /:a ^ <punct> $/) false
 assert-eq ("\u{3000}" ~~ /^ <blank> $/) true
 assert-eq ("\u{3000}" ~~ /:a ^ <blank> $/) false
 
-; 2. Multi-scalar Unicode `:i` case folding
+;; 2. Multi-scalar Unicode `:i` case folding
 assert-eq ("Straße" ~~ /:i 'strasse'/) true
 assert-eq ("STRASSE" ~~ /:i 'Straße'/) true
 assert-eq ("ﬁle" ~~ /:i 'FILE'/) true
 
-; 3. Lookbehind `<?after ...>` and `<!after ...>`
+;; 3. Lookbehind `<?after ...>` and `<!after ...>`
 m-lb = regex-match /<?after 'foo='> <digit>+/ "bar=1 foo=42 baz=9"
 assert-eq (match m-lb do | Some m -> m.text | None -> "" end) "42"
 m-nlb = regex-match /<!after 'no-'> 'run'/ "no-run do-run"
 assert-eq (match m-nlb do | Some m -> m.start | None -> -1 end) 10
 
-; 4. Inline group adverbs `[:i ...]`, `[:!i ...]`, `[:s ...]`, `[:a ...]`
+;; 4. Inline group adverbs `[:i ...]`, `[:!i ...]`, `[:s ...]`, `[:a ...]`
 assert-eq ("ABCdef" ~~ /^ [:i 'abc'] 'def' $/) true
 assert-eq ("ABCDEF" ~~ /^ [:i 'abc'] 'def' $/) false
 assert-eq ("AbCdef" ~~ /:i ^ 'abc' [:!i 'def'] $/) true
 assert-eq ("AbCDEF" ~~ /:i ^ 'abc' [:!i 'def'] $/) false
 assert-eq ("a   b" ~~ /^ [:s 'a' 'b'] $/) true
 
-; 5. Capture markers `<( ... )>` in regex-match and regex-replace
+;; 5. Capture markers `<( ... )>` in regex-match and regex-replace
 m-cap = regex-match /'[' <( <digit>+ )> ']'/ "id=[9001]"
 assert-eq (match m-cap do | Some m -> (m.text, m.start, m.end) | None -> ("", 0, 0) end) ("9001", 4, 8)
 rep-cap = regex-replace /'[' <( <digit>+ )> ']'/ "X" "a=[1] b=[22]"
 assert-eq rep-cap "a=[X] b=[X]"
 
-; 6. Escapes `\B`, `\N`, `\R`, and Raku word boundaries `<<` / `>>`
+;; 6. Escapes `\B`, `\N`, `\R`, and Raku word boundaries `<<` / `>>`
 assert-eq ("foobar" ~~ /'foo' \B 'bar'/) true
 assert-eq ("foo bar" ~~ /'foo' \B/) false
 assert-eq ("a\r\nb" ~~ /^ \N \R \N $/) true
 assert-eq ("hello world" ~~ /<< 'world' >>/) true
 assert-eq ("helloworld" ~~ /<< 'world' >>/) false
 
-; 7. Capture expansion `$0`, `$1`, `$<name>`, `$$` in `regex-replace`
+;; 7. Capture expansion `$0`, `$1`, `$<name>`, `$$` in `regex-replace`
 swapped = regex-replace /(<alpha>+) '=' (<digit>+)/ "$1:$0 ($$)" "a=1 b=22"
 assert-eq swapped "1:a ($) 22:b ($)"
 named-rep = regex-replace /$<k>=<ident> ':' $<v>=<digit>+/ "$<v>->$<k>" "port:8080"
@@ -336,7 +336,7 @@ fn wave5_raku_proto_multi_sym_aliases_captures_all_and_cached_lr() {
         r#"
 use std.grammar.{ default-opts, parse-with-opts, reduce-tree }
 
-; 1. `proto` / `multi` `:sym<...>` dispatch + `..Base` spread composition
+;; 1. `proto` / `multi` `:sym<...>` dispatch + `..Base` spread composition
 grammar Base-Expr do
     proto token term { <*> }
     multi token term:sym<num>  { <digit>+ }
@@ -361,7 +361,7 @@ match grammar-parse-result Ext-Expr "top" "0xFF" do
     | Err e -> assert false ("expected hex match, got: " ~ e.message)
 end
 
-; `<sym>` captures the literal symbol text `"true"`
+;; `<sym>` captures the literal symbol text `"true"`
 match grammar-parse-result Ext-Expr "top" "true" do
     | Ok (Parse-Node root) -> match root.children do
         | [Parse-Node term-node] -> match term-node.children do
@@ -376,8 +376,8 @@ match grammar-parse-result Ext-Expr "top" "true" do
     | Err e -> assert false ("expected true match, got: " ~ e.message)
 end
 
-; 2. `Span-Node.alias` / `Parse-Node.alias`, `captures-all`, `ctx.made` alias keys,
-;    `reduce-tree`, and `parse-with-opts`
+;; 2. `Span-Node.alias` / `Parse-Node.alias`, `captures-all`, `ctx.made` alias keys,
+;;    `reduce-tree`, and `parse-with-opts`
 grammar Add-G do
     token num { <digit>+ }
     rule add  { ^ $<lhs>=<num> '+' $<rhs>=<num> $ }
@@ -424,7 +424,7 @@ opt-res = parse-with-opts default-opts Add-G "add" (Add-Acts {
 }) (_ -> 0) "10 + 5"
 assert-eq opt-res (Ok 15)
 
-; 3. Cached left-recursion check: 150 parses of a 10-rule grammar fit in a modest step budget
+;; 3. Cached left-recursion check: 150 parses of a 10-rule grammar fit in a modest step budget
 grammar Multi-G do
     token r1 { 'a' }
     token r2 { <r1> | 'b' }
@@ -522,7 +522,7 @@ assert-eq (str-contains "99" (inspect (Opaque-Box { n = 99 }))) true
 use std.fmt.{ To-String, to-string, join, concat, join-lines, bracket, kv, indent, pad-left, pad-right }
 use std.pred.{ Accepts, accepts, matches, in-range, eq-to, not-eq, one-of, both, either, complement, all-of, any-of, by }
 
-; Custom nominal record implementing `To-String`
+;; Custom nominal record implementing `To-String`
 record Endpoint = { host :: String, port :: Int }
 impl To-String for Endpoint do
     to-string = ep -> ep.host ~ ":" ~ to-string ep.port
@@ -540,7 +540,7 @@ assert-eq (indent 2 (join-lines ["a", "", "b"])) "  a\n\n  b"
 assert-eq (pad-left 4 "7", pad-right 4 "7") ("   7", "7   ")
 assert-eq (concat ["x", "y", "z"]) "xyz"
 
-; Built-in `Accepts` impls via `matches` and `~~`
+;; Built-in `Accepts` impls via `matches` and `~~`
 assert-eq (matches /^ 'api' / "api.local") true
 assert-eq (matches #{:prod, :staging} :prod) true
 assert-eq (matches { :host "a" } :host) true
@@ -548,11 +548,11 @@ assert-eq (matches (in-range 80 443) 443) true
 assert-eq (443 ~~ (in-range 80 443)) true
 assert-eq (8080 ~~ (in-range 80 443)) false
 
-; Unique-candidate inference: `check-port` infers `Int -> Bool` from `in-range`
+;; Unique-candidate inference: `check-port` infers `Int -> Bool` from `in-range`
 check-port = p -> p ~~ (in-range 1 1024)
 assert-eq ([80, 443, 8080] |> filter check-port) [80, 443]
 
-; User-defined nominal pattern record implementing multi-parameter `Accepts`
+;; User-defined nominal pattern record implementing multi-parameter `Accepts`
 record Prefix-Pat = { prefix :: String }
 impl Accepts for [Prefix-Pat, String] do
     accepts = pat s -> str-starts-with pat.prefix s
@@ -562,7 +562,7 @@ p-api = Prefix-Pat { prefix = "api." }
 assert-eq ("api.v1" ~~ p-api, "web.v1" ~~ p-api) (true, false)
 assert-eq (["api.a", "web.b", "api.c"] |> filter (matches p-api)) ["api.a", "api.c"]
 
-; Effectful custom `Accepts` implementation (`can Min-Port`)
+;; Effectful custom `Accepts` implementation (`can Min-Port`)
 effect Min-Port
 record Above-Min = { offset :: Int }
 impl Accepts for [Above-Min, Int] can Min-Port do
@@ -574,7 +574,7 @@ eff-match = do
 end
 assert-eq eff-match (true, false)
 
-; Composable predicate combinators (`by`, `both`, `either`, `complement`, `all-of`, `any-of`, `eq-to`, `not-eq`, `one-of`)
+;; Composable predicate combinators (`by`, `both`, `either`, `complement`, `all-of`, `any-of`, `eq-to`, `not-eq`, `one-of`)
 is-prod-api = both (by .host (matches p-api)) (by .port (matches (in-range 80 443)))
 eps = [
     Endpoint { host = "api.edge", port = 443 },

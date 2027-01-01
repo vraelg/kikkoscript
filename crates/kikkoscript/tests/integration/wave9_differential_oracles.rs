@@ -152,7 +152,7 @@ fn valid_kk_program_strategy() -> impl Strategy<Value = String> {
         Just("".to_string()),
     ];
     let indent_prefix = prop_oneof![Just(""), Just("  "), Just("\t"), Just("    ")];
-    let trailing_comment = prop_oneof![Just(""), Just(" ; note"), Just("\t; trailing")];
+    let trailing_comment = prop_oneof![Just(""), Just(" ;; note"), Just("\t;; trailing")];
 
     (int_val.clone(), int_val, bool_val, str_val, indent_prefix, trailing_comment).prop_flat_map(
         move |(a, b, flag, s, ind, cmt)| {
@@ -198,7 +198,7 @@ fn valid_kk_program_strategy() -> impl Strategy<Value = String> {
                 Just(format!(
                     "{ind}use std.ii.{{ parse, stringify }}{cmt}\n\
                      {ind}grammar Pair do\n\
-                     {ind}  ; semicolon comment inside grammar\n\
+                     {ind}  ;; semicolon comment inside grammar\n\
                      {ind}  rule top {{ '(' ~ ')' [ <ident> & <[a..z]>+ ] }}\n\
                      {ind}  token ident {{ <[a..z0..9]>+ }}\n\
                      {ind}end\n\
@@ -4005,7 +4005,7 @@ make-rec = n -> Secret-Rec { x = n, raw = "classified" }
 use vault.{ Secret-Adt, Secret-Rec, make-adt, make-rec }
 f :: 0 -> String
 f :: not 0 -> Int
-f = match do
+f = x -> match x do
     | 0 -> "zero"
     | _ -> 1
 end

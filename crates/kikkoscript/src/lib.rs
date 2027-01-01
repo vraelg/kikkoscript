@@ -133,7 +133,10 @@ pub use compiler::{
     typecheck_module_tree,
     typecheck_source,
 };
-pub use format::{escape_kk_string, format_kk_string_literal, format_source};
+pub use format::{
+    escape_kk_string, format_kk_string_literal, format_source, format_source_with_options,
+    FormatOptions,
+};
 pub use host::{
     CompileConfig, Edition, EditionError, EffectEvent, EffectTrace, GlobalMismatchError, Host,
     HostBytecode, HostError, HostModule, IntoHostFn, SandboxConfig, TraceRedactionPolicy,

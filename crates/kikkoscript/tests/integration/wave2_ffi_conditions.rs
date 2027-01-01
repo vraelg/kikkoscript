@@ -54,9 +54,9 @@ effect Echo-Val
 effect Bounce-Restart
 effect Bounce-Raise
 
-; (a) ResumeSignal::Value returning a closure that captures a `mut` upvalue:
-;     after receiving `snap`, mutate `x := 999`; `snap` must still snapshot `10`
-;     in `EffectEvent.response` when replayed offline.
+;; (a) ResumeSignal::Value returning a closure that captures a `mut` upvalue:
+;;     after receiving `snap`, mutate `x := 999`; `snap` must still snapshot `10`
+;;     in `EffectEvent.response` when replayed offline.
 mut x = 10
 getter = -> x
 echoed = Echo-Val getter
@@ -64,7 +64,7 @@ v1 = echoed ()
 x := 999
 v2 = echoed ()
 
-; (b) ResumeSignal::InvokeRestart carrying a `mut`-capturing closure payload:
+;; (b) ResumeSignal::InvokeRestart carrying a `mut`-capturing closure payload:
 mut y = 20
 get-y = -> y
 v3 = restart do
@@ -78,7 +78,7 @@ end with do
     end
 end
 
-; (c) ResumeSignal::RaiseCondition carrying a `mut`-capturing closure payload:
+;; (c) ResumeSignal::RaiseCondition carrying a `mut`-capturing closure payload:
 mut z = 30
 get-z = -> z
 v4 = do
@@ -499,7 +499,7 @@ Reg-Bin-Op ("mul", a -> b -> a * b)
 Reg-Chain ("chain", Get-Second)
 Reg-Unary ("second:10", second-arg -> 10 * 10 + second-arg)
 
-; (a) Non-tail over-apply with declining inner `on-raise`, resumed by host with a 2-arg closure:
+;; (a) Non-tail over-apply with declining inner `on-raise`, resumed by host with a 2-arg closure:
 non-tail = do
     on-raise do
         | (:unrelated, _) -> 0
@@ -507,13 +507,13 @@ non-tail = do
     Get-Op "add" 17 25
 end
 
-; (b) Tail-position over-apply (`TailCallN`) resumed by host:
+;; (b) Tail-position over-apply (`TailCallN`) resumed by host:
 tail-helper = name -> x -> y -> Get-Op name x y
 tail-res = tail-helper "mul" 6 7
 
-; (c) Chained OverApply: resuming `Get-Chain "chain" 10 5` with `Get-Second`
-;     immediately invokes `Get-Second 10` with a remaining OverApply(1) prompt
-;     carrying `5`, which ALSO triggers `RaiseCondition` and resumes with a closure.
+;; (c) Chained OverApply: resuming `Get-Chain "chain" 10 5` with `Get-Second`
+;;     immediately invokes `Get-Second 10` with a remaining OverApply(1) prompt
+;;     carrying `5`, which ALSO triggers `RaiseCondition` and resumes with a closure.
 chained = Get-Chain "chain" 10 5
 
 (non-tail, tail-res, chained)
@@ -610,7 +610,7 @@ end
 effect Get-Op
 effect Log-Step
 
-; In-script restart from OverApply + RaiseCondition:
+;; In-script restart from OverApply + RaiseCondition:
 in-script = do
     on-raise err do
         | (:op/restart, "via-script") -> err.restart :use-fallback 707
@@ -623,7 +623,7 @@ in-script = do
     end
 end
 
-; Host `on_condition` InvokeRestart from OverApply + RaiseCondition:
+;; Host `on_condition` InvokeRestart from OverApply + RaiseCondition:
 from-host = restart do
     defer (Log-Step "host-restart-defer")
     Get-Op "via-host" 3 4
@@ -680,7 +680,7 @@ fn wave2_raise_condition_inside_defer_finish_return_exit_and_abort() {
             r#"
 effect Cleanup-Io
 
-; (a) Resume inside FinishReturn defer via host `on_condition`:
+;; (a) Resume inside FinishReturn defer via host `on_condition`:
 with-resume = -> do
     defer (Cleanup-Io "outer-resume")
     defer (Cleanup-Io "fail:inner-resume")
@@ -688,7 +688,7 @@ with-resume = -> do
 end
 r1 = with-resume ()
 
-; (b) Abort inside FinishReturn defer still drains remaining sibling defer LIFO:
+;; (b) Abort inside FinishReturn defer still drains remaining sibling defer LIFO:
 with-abort = -> do
     defer (Cleanup-Io "outer-abort-still-runs")
     defer (Cleanup-Io "fail:inner-abort")
@@ -701,7 +701,7 @@ r2 = do
     with-abort ()
 end
 
-; (c) Restart inside FinishReturn defer still drains remaining sibling defer LIFO:
+;; (c) Restart inside FinishReturn defer still drains remaining sibling defer LIFO:
 with-restart = -> do
     defer (Cleanup-Io "outer-restart-still-runs")
     defer (Cleanup-Io "fail:inner-restart")
@@ -901,7 +901,7 @@ fn wave2_eval_str_async_with_raise_condition() {
     let script = r#"
 effect Async-Op
 
-; 1. Async handler yields Poll::Pending then returns RaiseCondition -> caught by in-script `on-raise`.
+;; 1. Async handler yields Poll::Pending then returns RaiseCondition -> caught by in-script `on-raise`.
 r1 = do
     on-raise do
         | (:async/timeout, key) -> if is-string key do "cached:" ~ key else "cached:?" end
@@ -909,7 +909,7 @@ r1 = do
     Async-Op "k1"
 end
 
-; 2. Async RaiseCondition -> in-script `on-raise` invokes active `restart`.
+;; 2. Async RaiseCondition -> in-script `on-raise` invokes active `restart`.
 r2 = do
     on-raise err do
         | (:async/retryable, key) -> err.restart :fallback (if is-string key do "restarted:" ~ key else "restarted:?" end)
@@ -921,10 +921,10 @@ r2 = do
     end
 end
 
-; 3. Async RaiseCondition unhandled in-script -> handled by sync `Host::on_condition`.
+;; 3. Async RaiseCondition unhandled in-script -> handled by sync `Host::on_condition`.
 r3 = Async-Op "k3"
 
-; 4. Async RaiseCondition unhandled in-script and sync -> handled asynchronously by `async_handler` itself.
+;; 4. Async RaiseCondition unhandled in-script and sync -> handled asynchronously by `async_handler` itself.
 r4 = restart do
     Async-Op "k4"
 end with do
@@ -1037,14 +1037,14 @@ effect Process-Env
 box1 = Open-Box { label = "alpha", value = 21 }
 env1 = wrap-env 7 box1
 
-; 1. Generic nominal opaque record passed to and returned from HostModule fn:
+;; 1. Generic nominal opaque record passed to and returned from HostModule fn:
 env2 = bridge.bump-env env1
 
-; 2. Generic nominal transparent record across module boundary:
+;; 2. Generic nominal transparent record across module boundary:
 box2 = bridge.double-box (env-payload env2)
 
-; 3. Generic nominal ADT imported under an alias (`Decision as Dec`) crossing both
-;    Host::with_fn and nested inside `Host::on_effect`:
+;; 3. Generic nominal ADT imported under an alias (`Decision as Dec`) crossing both
+;;    Host::with_fn and nested inside `Host::on_effect`:
 dec1 :: Dec[Envelope[Int], String]
 dec1 = bridge.evaluate-env (wrap-env 9 42)
 d1 = match dec1 do

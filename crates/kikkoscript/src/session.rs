@@ -94,7 +94,7 @@ pub fn is_balanced_input(input: &str) -> bool {
             scan_ad_hoc_regex_span, scan_double_quoted_string_end,
             scan_grammar_rule_body_end, scan_single_quoted_string_end,
         },
-        construct::token::DoEndElseTracker,
+        construct::token::{DoEndElseTracker, SrcLookaheadCache},
     };
 
     enum BalanceFrame {
@@ -142,7 +142,7 @@ pub fn is_balanced_input(input: &str) -> bool {
     fn skip_ws_and_comments(mut s: &str) -> &str {
         loop {
             s = s.trim_start_matches([' ', '\t', '\r', '\n']);
-            if s.starts_with(';') {
+            if s.starts_with(";;") {
                 if let Some(nl) = s.find('\n') {
                     s = &s[nl + 1..];
                 } else {
@@ -213,6 +213,7 @@ pub fn is_balanced_input(input: &str) -> bool {
     let bytes = input.as_bytes();
     let mut delim_stack: Vec<BalanceFrame> = Vec::new();
     let mut discard_stack: Vec<DiscardState<'_>> = Vec::new();
+    let mut src_lookahead_cache = SrcLookaheadCache::default();
     let mut overall_depth: isize = 0;
     let mut i = 0usize;
     let mut prev_op: Option<&str> = None;
@@ -249,19 +250,33 @@ pub fn is_balanced_input(input: &str) -> bool {
             continue;
         }
         if ch == ';' {
-            expect_grammar_body = false;
-            if !at_discard_base && !matches!(delim_stack.last(), Some(BalanceFrame::Paren)) {
+            if input[i..].starts_with(";;") {
+                expect_grammar_body = false;
+                if !at_discard_base && !matches!(delim_stack.last(), Some(BalanceFrame::Paren)) {
+                    prev_op = None;
+                    prev_was_label = false;
+                    prev_word = None;
+                }
+                if let Some(nl_off) = input[i..].find('\n') {
+                    if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                        tracker.on_sep();
+                    }
+                    i += nl_off + 1;
+                } else {
+                    break;
+                }
+            } else {
+                if at_discard_base {
+                    return true;
+                }
+                expect_grammar_body = false;
                 prev_op = None;
                 prev_was_label = false;
                 prev_word = None;
-            }
-            if let Some(nl_off) = input[i..].find('\n') {
                 if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_sep();
+                    tracker.on_semi();
                 }
-                i += nl_off + 1;
-            } else {
-                break;
+                i += cl;
             }
             continue;
         }
@@ -618,7 +633,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                 && !rest.as_bytes().get(2).is_some_and(|&b| is_op_byte(b));
             let next_is_comma = rest.starts_with(',');
             let next_is_close_curly = rest.starts_with('}');
-            let next_is_sep = rest.starts_with('\n') || rest.starts_with(';');
+            let next_is_sep = rest.starts_with('\n') || rest.starts_with(";;");
             let next_is_sep_or_eof = rest.is_empty() || next_is_sep;
             let next_is_field_op = next_is_eq || next_is_colon;
             if word == "do" || word == "end" {
@@ -655,7 +670,12 @@ pub fn is_balanced_input(input: &str) -> bool {
                 if !is_exempt {
                     if word == "do" {
                         let is_chain = match delim_stack.last_mut() {
-                            Some(BalanceFrame::DoEnd(tracker)) => tracker.on_do(),
+                            Some(BalanceFrame::DoEnd(tracker)) => tracker.resolve_do_in_src(
+                                input,
+                                i,
+                                input.len(),
+                                &mut src_lookahead_cache,
+                            ),
                             _ => false,
                         };
                         if !is_chain {
@@ -664,10 +684,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                             overall_depth += 1;
                         }
                     } else {
-                        let started_with_bar = match delim_stack.pop() {
-                            Some(BalanceFrame::DoEnd(closed)) => closed.started_with_bar(),
-                            _ => false,
-                        };
+                        let _ = delim_stack.pop();
                         overall_depth -= 1;
                         let closed_discard = discard_stack
                             .last()
@@ -685,7 +702,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                             continue;
                         }
                         if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                            tracker.on_nested_do_end_complete(started_with_bar);
+                            tracker.on_nested_group_complete();
                         }
                     }
                 } else {
@@ -2362,10 +2379,19 @@ impl Session {
     /// lambdas (`x :: Int -> x + 1`) all return `false` so they execute
     /// immediately.
     pub fn needs_signature_continuation(&self, input: &str) -> bool {
-        use crate::construct::token::{ResIden, TokenTree};
+        use crate::construct::token::{is_valid_sig_binding_name, Token, TokenTree};
         let Ok(tokens) = Lexer::lex(Source::source(input)) else {
             return false;
         };
+        if tokens
+            .item
+            .iter()
+            .rev()
+            .find(|t| !matches!(t.item, Token::Sep))
+            .is_some_and(|t| matches!(t.item, Token::Semi))
+        {
+            return false;
+        }
         let Ok(tree) = Reader::read(tokens) else {
             return false;
         };
@@ -2382,17 +2408,43 @@ impl Session {
         let TokenTree::Iden(name) = &toks[0].item else {
             return false;
         };
-        if name == "_"
-            || ResIden::try_new(name).is_some()
-            || matches!(
-                name.as_str(),
-                "else" | "and" | "or" | "mod" | "rem" | "with" | "do" | "end" | "as"
-            )
-        {
+        if !is_valid_sig_binding_name(name) {
             return false;
+        }
+        let multi_clauses_need_cont = |clauses: &[Spanned<TokenTree>]| -> bool {
+            let ranges = crate::compiler::parse::split_arm_ranges(clauses);
+            if let Some(&(arm_start, arm_end)) = ranges.last() {
+                let last_arm = &clauses[arm_start..arm_end];
+                if !last_arm
+                    .iter()
+                    .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+                {
+                    return true;
+                }
+            }
+            match &clauses.last().unwrap().item {
+                TokenTree::Op(op, _) => matches!(op.as_str(), "::" | "->" | "=>" | "|" | "&" | ","),
+                TokenTree::Iden(kw) => matches!(kw.as_str(), "can" | "has" | "not"),
+                _ => false,
+            }
+        };
+        if let Some((rec_name, _, clause_toks)) = Parser::as_recited_multi_clause_line(toks) {
+            let has_header = lines[..lines.len().saturating_sub(1)].iter().rev().any(|l| {
+                Parser::as_multi_header_line(&l.item)
+                    .is_some_and(|(hdr_name, _, inline)| hdr_name == rec_name && inline.is_empty())
+            });
+            if has_header {
+                return multi_clauses_need_cont(clause_toks);
+            }
         }
         if !matches!(&toks[1].item, TokenTree::Op(op, _) if op == "::") {
             return false;
+        }
+        if let Some((_, _, inline_clauses)) = Parser::as_multi_header_line(toks) {
+            if inline_clauses.is_empty() {
+                return true;
+            }
+            return multi_clauses_need_cont(inline_clauses);
         }
         if toks[2..]
             .iter()
@@ -2418,7 +2470,7 @@ impl Session {
             return false;
         }
         let is_sig_only_shape = ty_tokens.iter().any(|t| match &t.item {
-            TokenTree::Op(op, _) => matches!(op.as_str(), "->" | "=>" | "<&>"),
+            TokenTree::Op(op, _) => matches!(op.as_str(), "->" | "=>"),
             TokenTree::Iden(kw) => matches!(kw.as_str(), "can" | "has"),
             _ => false,
         });
@@ -5587,8 +5639,8 @@ mod tests {
             "Record {\n    do\n}",
             "Record {\n    end\n}",
             "Record {\n    ..r,\n    end\n}",
-            "Record {\n    start,\n    end ; trailing note\n}",
-            "Record {\n    do ; trailing note\n}",
+            "Record {\n    start,\n    end ;; trailing note\n}",
+            "Record {\n    do ;; trailing note\n}",
             "record Span = { do :: Int, end :: Int }",
             "do = 1",
             "end = 2",
@@ -5652,15 +5704,18 @@ mod tests {
         // Same-line nominal record punning is balanced.
         assert!(is_balanced_input("Rec { do }"));
 
-        // A label on a preceding line (with or without a trailing `;` comment)
-        // does not make a `{` on the next line a nominal record constructor.
+        // A label on a preceding line (with or without a trailing `;;` comment
+        // or `;` statement separator) does not make a `{` on the next line a
+        // nominal record constructor.
         assert!(!is_balanced_input("x = None\n{ do }"));
-        assert!(!is_balanced_input("x = None ; comment\n{ do }"));
+        assert!(!is_balanced_input("x = None ;; comment\n{ do }"));
+        assert!(!is_balanced_input("x = None; { do }"));
 
-        // A trailing `.` operator on a preceding line (or before a `;` comment)
-        // does not exempt `do` on the next line from opening a block.
+        // A trailing `.` operator on a preceding line (or before a `;;` comment
+        // or `;` separator) does not exempt `do` from opening a block.
         assert!(!is_balanced_input("r.\ndo 1\n"));
-        assert!(!is_balanced_input("r. ; comment\ndo 1\n"));
+        assert!(!is_balanced_input("r. ;; comment\ndo 1\n"));
+        assert!(!is_balanced_input("r.; do 1\n"));
 
         // Inside `(...)`, newlines are ignored (matching `Reader::form`), while
         // `[...]` list newlines insert a synthetic comma (matching `Reader::list`).
@@ -5705,12 +5760,14 @@ mod tests {
 
         // `#;` is rejected as a lex error at `#` by `Lexer`, so `#; end` does
         // not swallow `end` as a comment and hang continuation buffering, while
-        // real `;` line comments still skip to end of line.
+        // real `;;` line comments still skip to end of line and single `;` acts
+        // as a statement separator.
         assert!(Lexer::lex(Source::source("do\n    #; end\n")).is_err());
         assert!(is_balanced_input("do\n    #; end\n"));
         assert!(is_balanced_input("do\n    #; end\n    1\n"));
         assert!(is_balanced_input("#; end"));
-        assert!(!is_balanced_input("do\n    ; end\n    1\n"));
+        assert!(!is_balanced_input("do\n    ;; end\n    1\n"));
+        assert!(is_balanced_input("do\n    ; end\n"));
 
         // Line-1 POSIX `#!` shebangs are still skipped cleanly.
         assert!(is_balanced_input("#!/usr/bin/env kk"));
@@ -5759,7 +5816,7 @@ mod tests {
             "#_ #_ (1) (2",
             "#_ do\n    1\n",
             "#_ \"unclosed",
-            "#_ ; comment\n(1 + 2",
+            "#_ ;; comment\n(1 + 2",
             "Rec #_ 1\n{ do }",
             "#_ token { do }",
             "token = { a = do 1 }",
@@ -15253,5 +15310,238 @@ mod tests {
             fresh.env_module_grammars.contains_key("std"),
             "unshadowed std module grammar schema must merge"
         );
+    }
+
+    #[test]
+    fn wave13b15_end_to_end_semi_multi_match_one_tuple_and_cond() {
+        let mut sess = Session::with_prelude().expect("prelude session");
+
+        // 1. `;` statement separator, interpolation with `;`, unary `-`, ad-hoc regex, inline grammar.
+        let semi_res = sess
+            .eval_str(
+                r#"
+x = 1; y = 2; s = "${ a = 10; a + 5 }"
+s2 = "${= b = 3; b * 4 =}"
+neg = do z = 7; -z end
+rx-ok = do k = 1; "foo" ~~ /foo/ end
+rx-semi = do k = 1; /foo/ end
+rx-ok2 = "foo" ~~ rx-semi
+mut log = []
+mut count = 0
+if true do log := [..log, :a]; count := count + 1 end
+grammar InlineG do token a { \d+ }; token b { \w+ } end
+(x + y, s, s2, neg, rx-ok and rx-ok2, log, count)
+"#,
+            )
+            .expect("semicolon statement separator suite must evaluate");
+        assert_eq!(
+            semi_res,
+            Data::tuple(vec![
+                Data::Integer(3),
+                Data::string("15"),
+                Data::string("12"),
+                Data::Integer(-7),
+                Data::Boolean(true),
+                Data::list(vec![Data::keyword("a")]),
+                Data::Integer(1),
+            ])
+        );
+        assert!(sess.eval_str("1 + ; 2").is_err());
+        assert!(sess.eval_str("{ a = 1; b = 2 }").is_err());
+        assert!(sess.eval_str("(1; 2)").is_err());
+        assert!(sess.eval_str("[1; 2]").is_err());
+        assert!(sess.eval_str("#{1; 2}").is_err());
+        assert!(sess.eval_str("#_; 1").is_err());
+        assert!(sess.eval_str("x = 1 ; old single semi comment").is_err());
+
+        // 2. Point-free `match do` retired; `match do 1 end do ... end` works.
+        assert!(sess.eval_str("match do | 1 -> :one | _ -> :other end").is_err());
+        assert_eq!(
+            sess.eval_str("match do 1 end do | 1 -> :one | _ -> :other end")
+                .expect("block scrutinee match must evaluate"),
+            Data::keyword("one")
+        );
+
+        // 3. `name :: multi` (omitted-name, recited-name, one-line, multi-arg, or-patterns, mutation).
+        let multi_res = sess
+            .eval_str(
+                r#"
+tier-port :: multi
+    | :dev  -> 8080
+    | :prod -> 443
+
+recited-port :: multi
+recited-port | :http
+             | :dev  -> 80
+recited-port | :prod -> 443
+
+inline-port :: multi | :a -> 1 | :b -> 2; ip = inline-port :b
+
+route :: multi
+    | :get  "/health" -> 200
+    | :post "/items"  -> 201
+
+mut counter = 0
+bump :: multi
+    | :inc -> counter := counter + 1
+    | :dec -> counter := counter - 1
+
+bump :inc; bump :inc; bump :dec
+
+id-poly :: multi -> multi
+id-poly = x -> x
+
+(tier-port :dev, recited-port :http, ip, route :post "/items", counter, id-poly 99)
+"#,
+            )
+            .expect("multi suite must typecheck and evaluate");
+        assert_eq!(
+            multi_res,
+            Data::tuple(vec![
+                Data::Integer(8080),
+                Data::Integer(80),
+                Data::Integer(2),
+                Data::Integer(201),
+                Data::Integer(1),
+                Data::Integer(99),
+            ])
+        );
+        // Out-of-domain call to `multi` must fail statically.
+        assert!(sess.eval_str("tier-port :staging").is_err());
+        // REPL `needs_signature_continuation` for `name :: multi`.
+        assert!(sess.needs_signature_continuation("my-fn :: multi\n"));
+        assert!(!sess.needs_signature_continuation("my-fn :: multi\n    | :dev -> 8080\n"));
+        assert!(!sess.needs_signature_continuation("my-fn :: multi | :dev -> 8080\n"));
+        assert!(!sess.needs_signature_continuation("my-fn :: multi;"));
+        assert!(sess.needs_signature_continuation("my-fn :: multi\n    | :dev ->\n"));
+
+        // 4. Parenthesized 1-element tuples `(e1,)` across values, patterns, types, `.0`, Eq/Ord/To-String.
+        let tup_res = sess
+            .eval_str(
+                r#"
+t1 :: (Int,) = (42,)
+(unpacked,) = t1
+m = match (10,) do | (n,) -> n + 5 end
+proj = [(10,), (20,)] |> map .0
+nested = ((1,), 2)
+inner-pair = ((1, 2),)
+unit-one = ((),)
+(
+    t1.0,
+    unpacked,
+    m,
+    proj,
+    nested.0.0,
+    inner-pair.0.1,
+    unit-one.0,
+    to-string (42,),
+    compare (1,) (2,),
+    (1,) == (1,),
+    (1,) != (2,),
+)
+"#,
+            )
+            .expect("1-tuple suite must typecheck and evaluate");
+        assert_eq!(
+            tup_res,
+            Data::tuple(vec![
+                Data::Integer(42),
+                Data::Integer(42),
+                Data::Integer(15),
+                Data::list(vec![Data::Integer(10), Data::Integer(20)]),
+                Data::Integer(1),
+                Data::Integer(2),
+                Data::Unit,
+                Data::string("(42,)"),
+                Data::label("LT", Data::Unit),
+                Data::Boolean(true),
+                Data::Boolean(true),
+            ])
+        );
+
+        // 5. Context-sensitive `cond do` (branching, omitted else, narrowing, `#(...)`, and `cond` variable).
+        let cond_res = sess
+            .eval_str(
+                r#"
+grade = s -> cond do
+    | s >= 90 -> "A"
+    | s >= 80 -> "B"
+    | s >= 70 -> "C"
+    | else    -> "F"
+end
+grades = [95, 82, 50] |> map #(cond do | % >= 90 -> "A" | % >= 80 -> "B" | else -> "F" end)
+no-else = cond do | false -> () end
+
+narrow :: Int | String -> Int
+narrow = x -> cond do
+    | is-int x    -> x + 1
+    | is-string x -> str-len x
+    | else        -> 0
+end
+
+;; `cond` as an ordinary local variable and inside `if` / `match` / `else if`.
+cond = true
+v1 = if cond do 1 else 2 end
+v2 = if not cond do 1 else 2 end
+v3 = match cond do | true -> 10 | false -> 20 end
+v4 = match cond do | true -> 1 | else -> 2 end do | 1 -> :one | _ -> :other end
+v5 = if cond do | false -> false | else -> true end do 100 else 200 end
+v6 = if true do cond do | false -> 1 | else -> 2 end else 3 end
+v7 = if false do 1 else if cond do | true -> true | else -> false end do 77 else 88 end
+assert true "prelude assert uses `if not cond do`"
+
+(grade 85, grades, no-else, narrow 41, narrow "abc", v1, v2, v3, v4, v5, v6, v7)
+"#,
+            )
+            .expect("cond suite must typecheck and evaluate");
+        assert_eq!(
+            cond_res,
+            Data::tuple(vec![
+                Data::string("B"),
+                Data::list(vec![
+                    Data::string("A"),
+                    Data::string("B"),
+                    Data::string("F"),
+                ]),
+                Data::Unit,
+                Data::Integer(42),
+                Data::Integer(3),
+                Data::Integer(1),
+                Data::Integer(2),
+                Data::Integer(10),
+                Data::keyword("one"),
+                Data::Integer(100),
+                Data::Integer(2),
+                Data::Integer(77),
+            ])
+        );
+    }
+
+    #[test]
+    fn wave13b15_audit_r1_session_balance_regressions() {
+        // R1-A-LOW-1: `#_; do 1` submits immediately instead of hanging waiting for `end`.
+        assert!(is_balanced_input("#_; do 1"));
+        assert!(!is_balanced_input("#_ do a = 1; b = 2"));
+        assert!(is_balanced_input("#_ do a = 1; b = 2 end"));
+
+        // R1-B-HIGH-3: `else if match cond do ... end do ... end do ... end` and nested
+        // `else if if match cond do ... end do ... end do ... end do ... end` balance cleanly.
+        assert!(is_balanced_input(
+            "if false do 1 else if match cond do | b -> 1 | else -> 2 end do | 1 -> true | _ -> false end do 2 else 3 end"
+        ));
+        assert!(is_balanced_input(
+            "if false do 1 else if if match cond do | b -> 1 | else -> 2 end do | 1 -> true | _ -> false end do true else false end do 2 else 3 end"
+        ));
+        assert!(!is_balanced_input(
+            "if false do 1 else if match cond do | b -> 1 | else -> 2 end do | 1 -> true | _ -> false end do 2 else 3"
+        ));
+
+        // R1-B-LOW-1: `#_` discard between `cond do` and `|` balances cleanly in `else if`.
+        assert!(is_balanced_input(
+            "if false do 1 else if cond do #_ note | true -> true | else -> false end do 2 else 3 end"
+        ));
+        assert!(!is_balanced_input(
+            "if false do 1 else if cond do #_ note | true -> true | else -> false end do 2 else 3"
+        ));
     }
 }

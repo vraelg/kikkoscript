@@ -423,7 +423,35 @@ impl Inject for FloatArray {
     }
 }
 
-// Tuples `(A, B)`, `(A, B, C)`, and `(A, B, C, D)`
+// Tuples `(A,)`, `(A, B)`, `(A, B, C)`, and `(A, B, C, D)`
+
+impl<A: Inject> Inject for (A,) {
+    fn serialize((a,): Self) -> Data {
+        Data::tuple(vec![A::serialize(a)])
+    }
+
+    fn deserialize(data: Data) -> Option<Self> {
+        Self::deserialize_bounded(data, MAX_INJECT_DEPTH)
+    }
+
+    fn deserialize_bounded(data: Data, depth: usize) -> Option<Self> {
+        if depth == 0 {
+            return None;
+        }
+        match data {
+            Data::Tuple(items) if items.len() == 1 => {
+                let mut v = items.into_vec();
+                let a = A::deserialize_bounded(v.pop()?, depth - 1)?;
+                Some((a,))
+            }
+            _ => None,
+        }
+    }
+
+    fn ty() -> Ty {
+        Ty::Tuple(vec![A::ty()])
+    }
+}
 
 impl<A: Inject, B: Inject> Inject for (A, B) {
     fn serialize((a, b): Self) -> Data {
@@ -627,6 +655,15 @@ impl<T: Inject + Ord> HostReturn for BTreeSet<T> {
     }
 }
 
+impl<A: Inject> HostReturn for (A,) {
+    type Output = Self;
+
+    #[inline]
+    fn into_host_result(self) -> core::result::Result<Self, String> {
+        Ok(self)
+    }
+}
+
 impl<A: Inject, B: Inject> HostReturn for (A, B) {
     type Output = Self;
 
@@ -705,5 +742,15 @@ mod tests {
             <(String, i64)>::deserialize(<(String, i64)>::serialize(pair.clone())),
             Some(pair)
         );
+
+        let single = (42_i64,);
+        let single_data = <(i64,)>::serialize(single);
+        assert_eq!(single_data.to_string(), "(42,)");
+        assert_eq!(<(i64,)>::deserialize(single_data), Some((42,)));
+        assert_eq!(<(i64,)>::deserialize(Data::Integer(42)), None);
+        assert_eq!(<(i64,)>::deserialize(<(i64, i64)>::serialize((1, 2))), None);
+        assert_eq!(<(i64,)>::ty(), Ty::Tuple(vec![Ty::Int]));
+        assert_eq!(<(i64,)>::ty().to_string(), "(Int,)");
+        assert_eq!(single.into_host_result(), Ok((42,)));
     }
 }

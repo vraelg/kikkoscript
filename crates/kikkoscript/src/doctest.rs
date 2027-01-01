@@ -399,7 +399,11 @@ pub fn extract_kk_doc_blocks(source: &str) -> Vec<DocCommentBlock> {
                 }
             }
             if ch == ';' {
-                break;
+                if source[i..line_end].starts_with(";;") {
+                    break;
+                }
+                i += cl;
+                continue;
             }
             if ch == '{' && grammar_depth > 0 && line_has_grammar_rule {
                 match scan_grammar_rule_body_end(source, i) {
@@ -821,7 +825,7 @@ broken syntax (((
 ;;; ```
 double = n :: Int -> n * 2
 
-; Regular comment with a multi-quote raw string containing Markdown `;;;` must NOT be mistaken for a doctest:
+;; Regular comment with a multi-quote raw string containing Markdown `;;;` must NOT be mistaken for a doctest:
 doc-str = '''
     ;;; Not a doc-comment
     ```kk

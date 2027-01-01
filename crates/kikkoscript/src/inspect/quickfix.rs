@@ -7,7 +7,7 @@ use crate::{
     common::Source,
     compat::*,
     compiler::Lexer,
-    construct::token::{Delim, DoEndElseTracker, Token},
+    construct::token::{Delim, DoEndElseTracker, Token, TokenLookaheadCache},
 };
 
 use super::{
@@ -466,6 +466,7 @@ fn find_enclosing_immutable_binding_start(
         binding: None,
         else_tracker: DoEndElseTracker::default(),
     }];
+    let mut lookahead_cache = TokenLookaheadCache::default();
     let mut pending_do_shadow = false;
     let mut at_stmt_start = true;
     let mut i = 0usize;
@@ -479,9 +480,10 @@ fn find_enclosing_immutable_binding_start(
             && scopes.last().is_some_and(|s| s.kind == ScopeKind::DoBlock);
         if is_do_opener(&toks, i) {
             let is_chain = in_top_do
-                && scopes
-                    .last_mut()
-                    .is_some_and(|s| s.else_tracker.on_do());
+                && scopes.last_mut().is_some_and(|s| {
+                    s.else_tracker
+                        .resolve_do_in_tokens(&toks, i + 1, 0, &mut lookahead_cache)
+                });
             if is_chain {
                 if let Some(frame) = scopes.last_mut() {
                     frame.binding = None;
@@ -499,16 +501,13 @@ fn find_enclosing_immutable_binding_start(
             continue;
         }
         if is_end_closer(&toks, i) {
-            let mut closed_started_with_bar = false;
             while scopes.len() > 1 {
                 match scopes.last().map(|s| s.kind) {
                     Some(ScopeKind::LineArrow | ScopeKind::Paren) => {
                         scopes.pop();
                     }
                     Some(ScopeKind::DoBlock) => {
-                        if let Some(popped) = scopes.pop() {
-                            closed_started_with_bar = popped.else_tracker.started_with_bar();
-                        }
+                        scopes.pop();
                         break;
                     }
                     _ => break,
@@ -517,9 +516,7 @@ fn find_enclosing_immutable_binding_start(
             if brace_depth == 0 && bracket_depth == 0 {
                 if let Some(frame) = scopes.last_mut() {
                     if frame.kind == ScopeKind::DoBlock {
-                        frame
-                            .else_tracker
-                            .on_nested_do_end_complete(closed_started_with_bar);
+                        frame.else_tracker.on_nested_group_complete();
                     }
                 }
             }
@@ -543,7 +540,7 @@ fn find_enclosing_immutable_binding_start(
             }
         }
         match &tok.item {
-            Token::Sep => {
+            Token::Sep | Token::Semi => {
                 while scopes.last().is_some_and(|s| s.kind == ScopeKind::LineArrow) {
                     scopes.pop();
                 }

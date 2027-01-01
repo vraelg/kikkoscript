@@ -4,7 +4,7 @@
 ;;;; - Pure-`.kk` lazy `std.json` parsing & serialization (zero external deps)
 ;;;; - Pure-`.kk` CSV parsing without bloating the language prelude
 ;;;; - Declared nominal `record`s with Nickel-style `where` boundary contracts
-;;;; - Castagna `<&>` singleton tier dispatch (`'prod' | 'staging' | 'dev'`)
+;;;; - Castagna `multi` singleton tier dispatch (`'prod' | 'staging' | 'dev'`)
 ;;;; - Emitting both canonical JSON and declarative Nix attrset output
 
 use std.json.{ parse, stringify-pretty, get-field, as-string }
@@ -25,10 +25,10 @@ record Transformed-Config = {
     replicas :: Int,
 }
 
-tier-replicas :: <&>
-tier-replicas 'prod' = 3
-tier-replicas 'staging' = 2
-tier-replicas 'dev' = 1
+tier-replicas :: multi
+    | 'prod' -> 3
+    | 'staging' -> 2
+    | 'dev' -> 1
 
 parse-csv-rows = raw -> do
     lines = str-split "\n" (str-trim raw)

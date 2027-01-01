@@ -282,7 +282,7 @@ catch-ovf = thunk -> do
     (seen-op, val)
 end
 
-; Fused superinstruction helpers
+;; Fused superinstruction helpers
 fused-load-add a b = (a + b) + a
 fused-load-sub a b = (a - b) + b
 fused-move-add a b = a + b
@@ -292,7 +292,7 @@ fused-load-sub-con a = (a - 1) + a
 fused-move-add-con a = a + 1
 fused-move-sub-con a = a - 1
 
-; Non-fused stack Add/Sub/Mul
+;; Non-fused stack Add/Sub/Mul
 stack-add = () -> (imax + 0) + (1 + 0)
 stack-sub = () -> (imin - 0) - (1 + 0)
 stack-mul = () -> (imax * 1) * (2 + 0)
@@ -608,11 +608,11 @@ block-and-inner = #(do
     reduce (a b -> a + b) 0 xs
 end) 4
 
-; Discarded nested `#(...)` inside `#(...)` is allowed, and top-level `#_` discards `#(...)`.
+;; Discarded nested `#(...)` inside `#(...)` is allowed, and top-level `#_` discards `#(...)`.
 #_ #(% + 1)
 disc-inner = #(#_ #(% + 99) % + 5) 10
 
-; Multiline placeholder lambda
+;; Multiline placeholder lambda
 multi = #(
     %1
     + %2

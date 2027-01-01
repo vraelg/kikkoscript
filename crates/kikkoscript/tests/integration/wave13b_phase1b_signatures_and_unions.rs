@@ -163,8 +163,8 @@ end
     for (label, code) in [
         ("stacked non-function", "x :: Int\nx :: String\nx = 1\n"),
         (
-            "stacked with <&>",
-            "f :: Int -> Int\nf :: <&>\nf 0 = 0\n",
+            "stacked with multi",
+            "f :: Int -> Int\nf :: multi\n    | 0 -> 0\n",
         ),
         (
             "stacked on mut binding",
@@ -267,25 +267,25 @@ fn infer_intersection_umbrella_single_multi_effects_modules_lsp_doc_and_rejectio
             r#"
 effect Audit
 
-port :: <&>
-port :dev = 8080
-port :prod = do
-    _ = Audit "prod"
-    443
-end
+port :: multi
+    | :dev -> 8080
+    | :prod -> do
+        _ = Audit "prod"
+        443
+    end
 
-is-a :: <&>
-is-a "a" = true
-is-a (s :: String) = s == "a"
+is-a :: multi
+    | "a" -> true
+    | (s :: String) -> s == "a"
 
-sign-tag :: <&>
-sign-tag 0 = "zero"
-sign-tag -1 = "neg-one"
-sign-tag (_ :: Int) = "other"
+sign-tag :: multi
+    | 0 -> "zero"
+    | -1 -> "neg-one"
+    | (_ :: Int) -> "other"
 
-svc-port :: <&>
-svc-port (:http | :dev) = 80
-svc-port :https = 443
+svc-port :: multi
+    | (:http | :dev) -> 80
+    | :https -> 443
 
 pure-dev :: () -> 8080 can ()
 pure-dev = () -> port :dev
@@ -304,7 +304,7 @@ ss :: 443 = svc-port :https
 ((p-dev, p-prod, ta, tb), (s0, sm1, so), (sh, ss))
 "#,
         )
-        .expect("single-arg `<&>` suite must typecheck and evaluate");
+        .expect("single-arg `multi` suite must typecheck and evaluate");
     assert_eq!(
         out,
         (
@@ -323,17 +323,17 @@ ss :: 443 = svc-port :https
         .check_str(
             r#"
 effect Audit
-port :: <&>
-port :dev = 8080
-port :prod = do
-    _ = Audit "prod"
-    443
-end
+port :: multi
+    | :dev -> 8080
+    | :prod -> do
+        _ = Audit "prod"
+        443
+    end
 bad :: () -> 443 can ()
 bad = () -> port :prod
 "#,
         )
-        .expect_err("calling effectful `<&>` arm in pure function must fail")
+        .expect_err("calling effectful `multi` arm in pure function must fail")
         .to_string();
     assert!(
         eff_err.contains("Audit"),
@@ -345,13 +345,13 @@ bad = () -> port :prod
     let dom_err = host
         .check_str(
             r#"
-port :: <&>
-port :dev = 8080
-port :prod = 443
+port :: multi
+    | :dev -> 8080
+    | :prod -> 443
 port :staging
 "#,
         )
-        .expect_err("out-of-domain call to `<&>` must fail")
+        .expect_err("out-of-domain call to `multi` must fail")
         .to_string();
     assert!(
         dom_err.contains("outside intersection function domain"),
@@ -359,36 +359,36 @@ port :staging
         dom_err
     );
 
-    // 2. Multi-arg curried `<&>` (disjoint, shared outer arg factored, and Cartesian difference),
+    // 2. Multi-arg curried `multi` (disjoint, shared outer arg factored, and Cartesian difference),
     //    plus nominal records and single-constructor ADTs.
     let multi: ((i64, i64, bool, bool), (i64, i64, i64), (i64, i64, i64)) = host
         .eval_str_as(
             r#"
-route :: <&>
-route :get "/health" = 200
-route :post "/items" = 201
+route :: multi
+    | :get "/health" -> 200
+    | :post "/items" -> 201
 
-check-pair :: <&>
-check-pair "a" 0 = true
-check-pair "a" (_ :: Int) = false
+check-pair :: multi
+    | "a" 0 -> true
+    | "a" (_ :: Int) -> false
 
-grid :: <&>
-grid "a" 0 = 1
-grid (_ :: String) (_ :: Int) = 2
+grid :: multi
+    | "a" 0 -> 1
+    | (_ :: String) (_ :: Int) -> 2
 
 record Point = { x :: Int, y :: Int }
 record Circle = { r :: Int }
 
-measure :: <&>
-measure (Point { x, y }) = x + y
-measure (Circle { r }) = r * 2
+measure :: multi
+    | (Point { x, y }) -> x + y
+    | (Circle { r }) -> r * 2
 
 type Wrap-A = | Wrap-A Int
 type Wrap-B = | Wrap-B String
 
-unwrap-wrap :: <&>
-unwrap-wrap (Wrap-A n) = n + 1
-unwrap-wrap (Wrap-B s) = str-len s
+unwrap-wrap :: multi
+    | (Wrap-A n) -> n + 1
+    | (Wrap-B s) -> str-len s
 
 r1 :: 200 = route :get "/health"
 r2 :: 201 = route :post "/items"
@@ -403,10 +403,10 @@ w1 = unwrap-wrap (Wrap-A 9) + unwrap-wrap (Wrap-B "abc")
 ((r1, r2, c1, c2), (g1, g2, g3), (m1, m2, w1))
 "#,
         )
-        .expect("multi-arg and nominal `<&>` suite must typecheck and evaluate");
+        .expect("multi-arg and nominal `multi` suite must typecheck and evaluate");
     assert_eq!(multi, ((200, 201, true, false), (1, 2, 2), (7, 10, 13)));
 
-    // 3. Cross-module export/import of `<&>` function (separate compilation).
+    // 3. Cross-module export/import of `multi` function (separate compilation).
     let module = Module::from_parts(
         Source::new(
             "use cfg.{ tier-port }\np1 :: 8080 = tier-port :dev\np2 :: 443 = tier-port :prod\n(p1, p2)\n",
@@ -414,7 +414,7 @@ w1 = unwrap-wrap (Wrap-A 9) + unwrap-wrap (Wrap-B "abc")
         ),
         vec![Module::from_parts(
             Source::new(
-                "@pub { tier-port }\ntier-port :: <&>\ntier-port :dev = 8080\ntier-port :prod = 443\n",
+                "@pub { tier-port }\ntier-port :: multi\n    | :dev -> 8080\n    | :prod -> 443\n",
                 &PathBuf::from("src/cfg.kk"),
             ),
             vec![],
@@ -424,21 +424,21 @@ w1 = unwrap-wrap (Wrap-A 9) + unwrap-wrap (Wrap-B "abc")
     let mut mod_host = Host::new();
     let exported_ports: (i64, i64) = mod_host
         .eval_module_as(&module)
-        .expect("cross-module `<&>` call must succeed");
+        .expect("cross-module `multi` call must succeed");
     assert_eq!(exported_ports, (8080, 443));
 
     // 4. LSP hover, `kk doc`, `kk-highlight`, REPL buffering, and `kk fmt` idempotency.
     let doc_src = r#"@pub { tier-port }
 
 ;;; Resolves default port by tier.
-tier-port :: <&>
-tier-port :dev = 8080
-tier-port :prod = 443
+tier-port :: multi
+    | :dev -> 8080
+    | :prod -> 443
 "#;
     let analysis = analyze_document(Source::source(doc_src));
     assert!(
         analysis.diagnostics.is_empty(),
-        "`<&>` document must have zero diagnostics: {:?}",
+        "`multi` document must have zero diagnostics: {:?}",
         analysis.diagnostics
     );
     let has_synth_hover = analysis.hovers.iter().any(|h| {
@@ -453,66 +453,66 @@ tier-port :prod = 443
     let md = render_module_markdown(&mod_doc);
     assert!(
         md.contains(":dev -> 8080") && md.contains(":prod -> 443"),
-        "kk doc must render synthesized `<&>` signature, got:\n{}",
+        "kk doc must render synthesized `multi` signature, got:\n{}",
         md
     );
     let sem_toks = highlight_kk_range_semantic_tokens(doc_src, 0, 10, None);
-    let op_idx = SEMANTIC_TOKEN_TYPES
+    let kw_idx = SEMANTIC_TOKEN_TYPES
         .iter()
-        .position(|&t| t == "operator")
-        .expect("operator semantic token type");
+        .position(|&t| t == "keyword")
+        .expect("keyword semantic token type");
     assert!(
-        sem_toks.iter().any(|t| t.line == 3 && t.length == 3 && t.token_type == op_idx as u32),
-        "`kk-highlight` must tokenize `<&>` as an operator token"
+        sem_toks.iter().any(|t| t.line == 3 && t.length == 5 && t.token_type == kw_idx as u32),
+        "`kk-highlight` must tokenize `multi` as a keyword token"
     );
 
     let sess = Session::with_prelude().expect("prelude session");
-    assert!(sess.needs_signature_continuation("tier-port :: <&>\n"));
-    let fmt1 = format_source(doc_src).expect("format `<&>` source");
-    let fmt2 = format_source(&fmt1).expect("reformat `<&>` source");
-    assert_eq!(fmt1, fmt2, "kk fmt must be idempotent on `<&>`");
+    assert!(sess.needs_signature_continuation("tier-port :: multi\n"));
+    let fmt1 = format_source(doc_src).expect("format `multi` source");
+    let fmt2 = format_source(&fmt1).expect("reformat `multi` source");
+    assert_eq!(fmt1, fmt2, "kk fmt must be idempotent on `multi`");
 
-    // 5. Soundness and syntax rejections under `<&>`.
+    // 5. Soundness and syntax rejections under `multi`.
     for (label, code) in [
         (
             "bare wildcard catch-all",
-            "f :: <&>\nf :dev = 8080\nf _ = 0\n",
+            "f :: multi\n    | :dev -> 8080\n    | _ -> 0\n",
         ),
         (
             "bare identifier catch-all",
-            "f :: <&>\nf :dev = 8080\nf x = 0\n",
+            "f :: multi\n    | :dev -> 8080\n    | x -> 0\n",
         ),
         (
             "wildcard type annotation",
-            "f :: <&>\nf :dev = 8080\nf (_ :: _) = 0\n",
+            "f :: multi\n    | :dev -> 8080\n    | (_ :: _) -> 0\n",
         ),
         (
             "unreachable duplicate literal arm",
-            "f :: <&>\nf :dev = 8080\nf :dev = 9000\n",
+            "f :: multi\n    | :dev -> 8080\n    | :dev -> 9000\n",
         ),
         (
             "unreachable literal after typed supertype",
-            "f :: <&>\nf (s :: String) = str-len s\nf \"a\" = 1\n",
+            "f :: multi\n    | (s :: String) -> str-len s\n    | \"a\" -> 1\n",
         ),
         (
             "erased typed pattern intercepting later arm",
-            "f :: <&>\nf (s :: String) = str-len s\nf (n :: Int) = n + 1\n",
+            "f :: multi\n    | (s :: String) -> str-len s\n    | (n :: Int) -> n + 1\n",
         ),
         (
-            "direct self-recursion under <&>",
-            "f :: <&>\nf 0 = 1\nf (n :: Int) = f (n - 1)\n",
+            "direct self-recursion under multi",
+            "f :: multi\n    | 0 -> 1\n    | (n :: Int) -> f (n - 1)\n",
         ),
         (
-            "pattern guard under <&>",
-            "f :: <&>\nf (n :: Int) if n > 0 = 1\nf (_ :: Int) = 0\n",
+            "pattern guard under multi",
+            "f :: multi\n    | (n :: Int) if n > 0 -> 1\n    | (_ :: Int) -> 0\n",
         ),
         (
-            "<&> above plain = binding",
-            "f :: <&>\nf = x -> x\n",
+            "multi above plain = binding",
+            "f :: multi\nf = x -> x\n",
         ),
         (
-            "<&> above mut binding",
-            "f :: <&>\nmut f = x -> x\n",
+            "multi above mut binding",
+            "f :: multi\nmut f = x -> x\n",
         ),
         (
             "<&> inside normal type expression",
@@ -520,11 +520,11 @@ tier-port :prod = 443
         ),
         (
             "partial multi-constructor ADT pattern",
-            "f :: <&>\nf (Some (x :: Int)) = x\n",
+            "f :: multi\n    | (Some (x :: Int)) -> x\n",
         ),
         (
             "runtime-indistinguishable nominal records with identical field layout",
-            "record Rec-A = { x :: Int }\nrecord Rec-B = { x :: String }\nf :: <&>\nf (Rec-A { x }) = x + 1\nf (Rec-B { x }) = str-len x\n",
+            "record Rec-A = { x :: Int }\nrecord Rec-B = { x :: String }\nf :: multi\n    | (Rec-A { x }) -> x + 1\n    | (Rec-B { x }) -> str-len x\n",
         ),
     ] {
         assert!(
@@ -684,15 +684,15 @@ x = 1
 fn remediation_infer_intersection_contracts_bounds_and_diagnostics() {
     let mut host = Host::new();
 
-    // MUST-FIX #1: `<&>` pattern-bound `where` contracts must execute at runtime
+    // MUST-FIX #1: `multi` pattern-bound `where` contracts must execute at runtime
     // on `MatchArm` elaboration (not be silently dropped).
     let ok_val = host
         .eval_str(
             r#"
 type Pos = Int where n -> n > 0
-f :: <&>
-f "abc" = 3
-f (x :: Pos) = x + 1
+f :: multi
+    | "abc" -> 3
+    | (x :: Pos) -> x + 1
 
 caught = handle (f -5) with k do
     | raise :std/contract-failed _ -> -999
@@ -700,7 +700,7 @@ end
 (f 5, f "abc", caught)
 "#,
         )
-        .expect("<&> pattern where-contract valid and handled invalid calls must succeed");
+        .expect("multi pattern where-contract valid and handled invalid calls must succeed");
     assert_eq!(
         ok_val,
         Data::tuple(vec![
@@ -713,61 +713,61 @@ end
     let unhandled_err = host.eval_str(
         r#"
 type Pos = Int where n -> n > 0
-f :: <&>
-f (x :: Pos) = x + 1
+f :: multi
+    | (x :: Pos) -> x + 1
 f -5
 "#,
     );
     assert!(
         unhandled_err.is_err(),
-        "unhandled `<&>` pattern where-contract violation must fail at runtime"
+        "unhandled `multi` pattern where-contract violation must fail at runtime"
     );
 
     // Pure caller without handling `Condition` must be statically rejected.
     let pure_err = host.check_str(
         r#"
 type Pos = Int where n -> n > 0
-f :: <&>
-f (x :: Pos) = x + 1
+f :: multi
+    | (x :: Pos) -> x + 1
 pure-call :: Int -> Int can ()
 pure-call = n -> f n
 "#,
     );
     assert!(
         pure_err.is_err(),
-        "calling `<&>` with pattern where-contract from pure function must fail"
+        "calling `multi` with pattern where-contract from pure function must fail"
     );
 
-    // MUST-FIX #7 + Audit R1 B-LOW-1: Forward-referenced `<&>` produces a clear diagnostic
+    // MUST-FIX #7 + Audit R1 B-LOW-1: Forward-referenced `multi` produces a clear diagnostic
     // recommending stacked `name :: ...` overload signatures (never banned bare infix `&`).
     let fwd_err = host
         .check_str(
             r#"
 g = x -> f x
-f :: <&>
-f (x :: Int) = x + 1
-f (s :: String) = str-len s
+f :: multi
+    | (x :: Int) -> x + 1
+    | (s :: String) -> str-len s
 "#,
         )
-        .expect_err("forward-referenced `<&>` must be rejected");
+        .expect_err("forward-referenced `multi` must be rejected");
     let fwd_msg = fwd_err.to_string();
     assert!(
         (fwd_msg.contains("forward-referenced") || fwd_msg.contains("mutually recursive"))
             && fwd_msg.contains("stacked `name :: ...`")
             && !fwd_msg.contains("(A -> B) & (C -> D)"),
-        "expected stacked-signature forward-referenced `<&>` diagnostic, got: {}",
+        "expected stacked-signature forward-referenced `multi` diagnostic, got: {}",
         fwd_msg
     );
 
-    // MUST-FIX #7: Synthesized `<&>` arm count exceeding MAX_SYNTH_INTER_ARMS (256)
+    // MUST-FIX #7: Synthesized `multi` arm count exceeding MAX_SYNTH_INTER_ARMS (256)
     // fails closed with a clear diagnostic.
-    let mut many_arms = String::from("big :: <&>\n");
+    let mut many_arms = String::from("big :: multi\n");
     for i in 0..260 {
-        many_arms.push_str(&format!("big {} = {}\n", i, i));
+        many_arms.push_str(&format!("    | {} -> {}\n", i, i));
     }
     let cap_err = host
         .check_str(&many_arms)
-        .expect_err("260-arm `<&>` must exceed MAX_SYNTH_INTER_ARMS cap");
+        .expect_err("260-arm `multi` must exceed MAX_SYNTH_INTER_ARMS cap");
     let cap_msg = cap_err.to_string();
     assert!(
         cap_msg.contains("256") || cap_msg.contains("complexity limit"),
@@ -789,26 +789,26 @@ f (s :: String) = str-len s
 fn audit_r1_infer_intersection_scope_isolation_nominal_coverage_and_syntax_hardening() {
     let mut host = Host::new();
 
-    // 1. [B-CRIT-1a] Local `impl Eq for R` inside a `<&>` arm must not leak to outer scope
+    // 1. [B-CRIT-1a] Local `impl Eq for R` inside a `multi` arm must not leak to outer scope
     //    or bind outer `==` to a branch-local dictionary symbol.
     let eq_iso: (bool, bool, bool) = host
         .eval_str_as(
             r#"
 record Box-Eq = { x :: Int }
 
-f :: <&>
-f :local = do
-    impl Eq for Box-Eq do
-        eq = _ _ -> true
+f :: multi
+    | :local -> do
+        impl Eq for Box-Eq do
+            eq = _ _ -> true
+        end
+        Box-Eq { x = 1 } == Box-Eq { x = 2 }
     end
-    Box-Eq { x = 1 } == Box-Eq { x = 2 }
-end
-f :plain = Box-Eq { x = 1 } == Box-Eq { x = 2 }
+    | :plain -> Box-Eq { x = 1 } == Box-Eq { x = 2 }
 
 (f :local, f :plain, Box-Eq { x = 1 } == Box-Eq { x = 2 })
 "#,
         )
-        .expect("local impl Eq inside `<&>` arm must stay isolated from sibling arms and outer scope");
+        .expect("local impl Eq inside `multi` arm must stay isolated from sibling arms and outer scope");
     assert_eq!(eq_iso, (true, false, false));
 
     let trait_leak_err = host
@@ -818,62 +818,62 @@ trait Secret-Tag[a] = do
     tag-of :: a -> Int
 end
 record R = { x :: Int }
-f :: <&>
-f :a = do
-    impl Secret-Tag for R do
-        tag-of = r -> r.x
+f :: multi
+    | :a -> do
+        impl Secret-Tag for R do
+            tag-of = r -> r.x
+        end
+        tag-of (R { x = 7 })
     end
-    tag-of (R { x = 7 })
-end
-f :b = 0
+    | :b -> 0
 tag-of (R { x = 1 })
 "#,
         )
-        .expect_err("local trait impl inside `<&>` arm must not leak to outer scope")
+        .expect_err("local trait impl inside `multi` arm must not leak to outer scope")
         .to_string();
     assert!(
         trait_leak_err.contains("No `impl`"),
-        "expected No impl error for leaked `<&>` arm impl, got:\n{}",
+        "expected No impl error for leaked `multi` arm impl, got:\n{}",
         trait_leak_err
     );
 
-    // 2. [B-CRIT-1b] Local `type Local = | L Int` inside a `<&>` arm must not leak `Local` or `L`
+    // 2. [B-CRIT-1b] Local `type Local = | L Int` inside a `multi` arm must not leak `Local` or `L`
     //    into the outer scope or collide with an outer `type Local`, and local generative `effect`
-    //    must not escape a `<&>` arm.
+    //    must not escape a `multi` arm.
     for (label, code) in [
         (
-            "outer ctor reference after <&> arm local type",
+            "outer ctor reference after multi arm local type",
             r#"
-f :: <&>
-f (x :: Int) = do
-    type Local = | L Int
-    L x
-end
-f (s :: String) = s
+f :: multi
+    | (x :: Int) -> do
+        type Local = | L Int
+        L x
+    end
+    | (s :: String) -> s
 L 1
 "#,
         ),
         (
-            "outer type annotation after <&> arm local type",
+            "outer type annotation after multi arm local type",
             r#"
-f :: <&>
-f (x :: Int) = do
-    type Local = | L Int
-    L x
-end
-f (s :: String) = s
+f :: multi
+    | (x :: Int) -> do
+        type Local = | L Int
+        L x
+    end
+    | (s :: String) -> s
 y :: Local = f 1
 y
 "#,
         ),
         (
-            "sibling outer type Local confusion with <&> arm returned L 1",
+            "sibling outer type Local confusion with multi arm returned L 1",
             r#"
-f :: <&>
-f (x :: Int) = do
-    type Local = | L Int
-    L x
-end
+f :: multi
+    | (x :: Int) -> do
+        type Local = | L Int
+        L x
+    end
 type Local = | L String
 match f 1 do
     | L s -> str-len s
@@ -881,24 +881,24 @@ end
 "#,
         ),
         (
-            "escaping local generative effect returned as closure from <&> arm",
+            "escaping local generative effect returned as closure from multi arm",
             r#"
-f :: <&>
-f (x :: Int) = do
-    effect Secret
-    () -> Secret x
-end
+f :: multi
+    | (x :: Int) -> do
+        effect Secret
+        () -> Secret x
+    end
 f 1
 "#,
         ),
         (
-            "escaping local generative effect raised directly in <&> arm",
+            "escaping local generative effect raised directly in multi arm",
             r#"
-f :: <&>
-f (x :: Int) = do
-    effect Secret
-    Secret x
-end
+f :: multi
+    | (x :: Int) -> do
+        effect Secret
+        Secret x
+    end
 f 1
 "#,
         ),
@@ -910,34 +910,34 @@ f 1
         );
     }
 
-    // 3. [B-CRIT-1c] Local `mut` inside a `<&>` arm must stay isolated from outer scopes and
+    // 3. [B-CRIT-1c] Local `mut` inside a `multi` arm must stay isolated from outer scopes and
     //    outer `mut` cannot smuggle an arm-local generative effect closure out.
     let mut_ok: (i64, i64) = host
         .eval_str_as(
             r#"
-f :: <&>
-f :inc = do
-    mut acc = 10
-    acc := acc + 5
-    acc
-end
-f :zero = 0
+f :: multi
+    | :inc -> do
+        mut acc = 10
+        acc := acc + 5
+        acc
+    end
+    | :zero -> 0
 (f :inc, f :zero)
 "#,
         )
-        .expect("local mut inside `<&>` arm must evaluate cleanly");
+        .expect("local mut inside `multi` arm must evaluate cleanly");
     assert_eq!(mut_ok, (15, 0));
 
     let mut_leak_err = host
         .check_str(
             r#"
 mut leaked :: Option[() -> ()] = None
-f :: <&>
-f :a = do
-    effect Secret
-    leaked := Some (() -> Secret ())
-    0
-end
+f :: multi
+    | :a -> do
+        effect Secret
+        leaked := Some (() -> Secret ())
+        0
+    end
 f :a
 "#,
         )
@@ -950,20 +950,20 @@ f :a
     );
 
     // 4. [B-CRIT-1d] Tuple-index (`.0`) and `~~` smartmatch (direct and higher-order/deferred)
-    //    inside `<&>` arms drain cleanly and preserve per-arm effect rows.
+    //    inside `multi` arms drain cleanly and preserve per-arm effect rows.
     let drain_ok: (i64, bool, Vec<bool>, bool) = host
         .eval_str_as(
             r#"
 effect Probe
 
-inspect-arm :: <&>
-inspect-arm :pair (p :: (Int, String)) = p.0
-inspect-arm :str (s :: String) = s ~~ /^ok/
-inspect-arm :zip (xs :: List[String]) = zip-with (a b -> a ~~ b) xs [/^a/, /^b/]
-inspect-arm :eff (_ :: ()) = do
-    _ = Probe ()
-    "hi" ~~ /hi/
-end
+inspect-arm :: multi
+    | :pair (p :: (Int, String)) -> p.0
+    | :str (s :: String) -> s ~~ /^ok/
+    | :zip (xs :: List[String]) -> zip-with (a b -> a ~~ b) xs [/^a/, /^b/]
+    | :eff (_ :: ()) -> do
+        _ = Probe ()
+        "hi" ~~ /hi/
+    end
 
 pure-check :: () -> (Int, Bool, List[Bool]) can ()
 pure-check = () -> (
@@ -979,7 +979,7 @@ end
 (a, b, c, d)
 "#,
         )
-        .expect("tuple index and smartmatch inside `<&>` arms must work cleanly");
+        .expect("tuple index and smartmatch inside `multi` arms must work cleanly");
     assert_eq!(drain_ok, (42, true, vec![true, true], true));
 
     // 5. [B-CRIT-2] Nominal identity and struct-variant disambiguation in `infer_inter_pat_covers_ty`.
@@ -989,8 +989,8 @@ end
             r#"
 type Box = | S { x :: Int }
 record B = { x :: Int }
-f :: <&>
-f (S { x } :: Box | B) = x
+f :: multi
+    | (S { x } :: Box | B) -> x
 f (B { x = 1 })
 "#,
         ),
@@ -999,8 +999,8 @@ f (B { x = 1 })
             r#"
 record A = { x :: Int }
 record B = { x :: Int }
-f :: <&>
-f (A { x } :: A | B) = x
+f :: multi
+    | (A { x } :: A | B) -> x
 f (B { x = 1 })
 "#,
         ),
@@ -1009,8 +1009,8 @@ f (B { x = 1 })
             r#"
 type Box = | S { x :: Int }
 record S = { x :: Int }
-f :: <&>
-f (S { x } :: Box) = x
+f :: multi
+    | (S { x } :: Box) -> x
 "#,
         ),
         (
@@ -1021,8 +1021,8 @@ m = module do
     type A = | Tag Int
 end
 type B = | Tag String
-f :: <&>
-f (Tag x :: m.A) = x
+f :: multi
+    | (Tag x :: m.A) -> x
 "#,
         ),
         (
@@ -1033,20 +1033,20 @@ m = module do
     type A = | S { x :: Int }
 end
 type B = | S { x :: String }
-f :: <&>
-f (S { x } :: m.A) = x
+f :: multi
+    | (S { x } :: m.A) -> x
 "#,
         ),
         (
-            "sealed opaque ADT ctor under <&>",
+            "sealed opaque ADT ctor under multi",
             r#"
 m = module do
     @pub { Secret, mk }
     opaque type Secret = | Secret Int
     mk = n -> Secret n
 end
-f :: <&>
-f (Secret x :: m.Secret) = x
+f :: multi
+    | (Secret x :: m.Secret) -> x
 "#,
         ),
     ] {
@@ -1063,12 +1063,12 @@ f (Secret x :: m.Secret) = x
         .check_str(
             r#"
 type Box = | Wrap Int
-f :: <&>
-f (Wrap _) = 42
-f (g :: (Int -> Box)) = "hello"
+f :: multi
+    | (Wrap _) -> 42
+    | (g :: (Int -> Box)) -> "hello"
 "#,
         )
-        .expect_err("B-MED-1 unapplied ctor function interception under `<&>` must be rejected")
+        .expect_err("B-MED-1 unapplied ctor function interception under `multi` must be rejected")
         .to_string();
     assert!(
         fn_intercept_err.contains("intercepted at runtime"),
@@ -1164,24 +1164,24 @@ p = P { x = 7 }
 fn audit_r2_infer_intersection_deferred_tuple_index_opaque_adt_and_lambda_mut_assign() {
     let host = Host::new();
 
-    // 1. [R2-B-CRIT-1] Deferred tuple index inside `<&>` arm (and plain `do` block via
+    // 1. [R2-B-CRIT-1] Deferred tuple index inside `multi` arm (and plain `do` block via
     //    `pop_decl_scope` defense-in-depth) must resolve BEFORE local effect escape checks.
     for (label, code) in [
         (
-            "deferred tuple index smuggling local effect out of <&> arm",
+            "deferred tuple index smuggling local effect out of multi arm",
             r#"
-f :: <&>
-f (x :: Int) = do
-    effect Secret
-    mut cell = []
-    get = () -> match cell do
-        | [p] -> p.0
-        | _ -> raise "no"
+f :: multi
+    | (x :: Int) -> do
+        effect Secret
+        mut cell = []
+        get = () -> match cell do
+            | [p] -> p.0
+            | _ -> raise "no"
+        end
+        cell := [((() -> Secret ()), 1)]
+        get
     end
-    cell := [((() -> Secret ()), 1)]
-    get
-end
-f (s :: String) = s
+    | (s :: String) -> s
 "#,
         ),
         (
@@ -1235,9 +1235,9 @@ b = make-secret "secret-payload"
             .eval_str(
                 r#"
 type Fake = | Tag Int
-f :: <&>
-f (Tag n) = n
-f (s :: Secret-Box) = 0
+f :: multi
+    | (Tag n) -> n
+    | (s :: Secret-Box) -> 0
 f b
 "#,
             )
@@ -1273,9 +1273,9 @@ b = make-secret-rec "secret-payload"
             .eval_str(
                 r#"
 type Fake-Rec = | Tag { x :: Int }
-f :: <&>
-f (Tag { x }) = x
-f (s :: Secret-Rec) = 0
+f :: multi
+    | (Tag { x }) -> x
+    | (s :: Secret-Rec) -> 0
 f b
 "#,
             )
@@ -1305,9 +1305,9 @@ m = module do
 end
 use m.{{ Secret-Box }}
 type Fake = | {ctor} Int
-f :: <&>
-f ({ctor} n) = n
-f (s :: Secret-Box) = 0
+f :: multi
+    | ({ctor} n) -> n
+    | (s :: Secret-Box) -> 0
 "#,
             ctor = ctor_name
         );
@@ -1350,7 +1350,7 @@ fn audit_r3_fixed_point_tuple_index_smartmatch_local_effect_escape() {
     // [R3-B-CRIT-1] Both Path A (reparented local effect on `pop_decl_scope` fast path,
     // 1-step `sm -> ti` at `trail_depth == 0` and `trail_depth > 0`) and Path B (2-step
     // `sm1 -> ti1 -> sm2 -> ti2` on main path and 3-step `sm1 -> ti1 -> sm2 -> ti2 -> sm3 -> ti3`
-    // directly inside `<&>` arm) must reject escaping local effects at compile time.
+    // directly inside `multi` arm) must reject escaping local effects at compile time.
     let cases = [
         (
             "Path A: fast-path reparented effect 1-step sm->ti at top level (trail_depth == 0)",
@@ -1385,42 +1385,42 @@ end
 "#,
         ),
         (
-            "Path A: fast-path reparented effect 1-step sm->ti inside <&> arm (trail_depth > 0)",
+            "Path A: fast-path reparented effect 1-step sm->ti inside multi arm (trail_depth > 0)",
             r#"
 type Tag-A = | Mk-A Int
 type Tag-B = | Mk-B String
-f :: <&>
-f (Mk-A x) = do
-    mut out = None
-    if true do
-        h = match () do
-            | () -> do
-                effect E
-                E
+f :: multi
+    | (Mk-A x) -> do
+        mut out = None
+        if true do
+            h = match () do
+                | () -> do
+                    effect E
+                    E
+                end
             end
-        end
-        mut pcell = []
-        mut vcell = []
-        leak = () -> match (vcell, pcell) do
-            | ([v], [p]) -> do
-                _ = v ~~ p
-                v.0
+            mut pcell = []
+            mut vcell = []
+            leak = () -> match (vcell, pcell) do
+                | ([v], [p]) -> do
+                    _ = v ~~ p
+                    v.0
+                end
+                | _ -> raise "no"
             end
-            | _ -> raise "no"
+            pcell := [(pair -> do
+                (g, _) = pair
+                _ = [g, () -> h ()]
+                true
+            end)]
+            out := Some leak
+            ()
+        else
+            ()
         end
-        pcell := [(pair -> do
-            (g, _) = pair
-            _ = [g, () -> h ()]
-            true
-        end)]
-        out := Some leak
-        ()
-    else
-        ()
+        x
     end
-    x
-end
-f (Mk-B s) = s
+    | (Mk-B s) -> s
 "#,
         ),
         (
@@ -1498,44 +1498,44 @@ end
 "#,
         ),
         (
-            "Path B: 3-step sm1->ti1->sm2->ti2->sm3->ti3 directly inside <&> arm (trail_depth > 0)",
+            "Path B: 3-step sm1->ti1->sm2->ti2->sm3->ti3 directly inside multi arm (trail_depth > 0)",
             r#"
 type Tag-A = | Mk-A Int
 type Tag-B = | Mk-B String
-f :: <&>
-f (Mk-A x) = do
-    effect E
-    mut p1cell = []
-    mut t1cell = []
-    mut t2cell = []
-    mut t3cell = []
-    leak = () -> match (p1cell, t1cell, t2cell, t3cell) do
-        | ([p1], [t1], [t2], [t3]) -> do
-            _ = t1 ~~ p1
-            p2 = t1.0
-            _ = t2 ~~ p2
-            p3 = t2.0
-            _ = t3 ~~ p3
-            t3.0
+f :: multi
+    | (Mk-A x) -> do
+        effect E
+        mut p1cell = []
+        mut t1cell = []
+        mut t2cell = []
+        mut t3cell = []
+        leak = () -> match (p1cell, t1cell, t2cell, t3cell) do
+            | ([p1], [t1], [t2], [t3]) -> do
+                _ = t1 ~~ p1
+                p2 = t1.0
+                _ = t2 ~~ p2
+                p3 = t2.0
+                _ = t3 ~~ p3
+                t3.0
+            end
+            | _ -> raise "no"
         end
-        | _ -> raise "no"
-    end
-    p1cell := [(pair1 -> do
-        (p2-fn, _) = pair1
-        _ = [p2-fn, (pair2 -> do
-            (p3-fn, _) = pair2
-            _ = [p3-fn, (pair3 -> do
-                (fn-e, _) = pair3
-                _ = [fn-e, () -> E ()]
+        p1cell := [(pair1 -> do
+            (p2-fn, _) = pair1
+            _ = [p2-fn, (pair2 -> do
+                (p3-fn, _) = pair2
+                _ = [p3-fn, (pair3 -> do
+                    (fn-e, _) = pair3
+                    _ = [fn-e, () -> E ()]
+                    true
+                end)]
                 true
             end)]
             true
         end)]
-        true
-    end)]
-    leak
-end
-f (Mk-B s) = s
+        leak
+    end
+    | (Mk-B s) -> s
 "#,
         ),
     ];
@@ -1554,38 +1554,38 @@ f (Mk-B s) = s
     }
 
     // Positive control: pure 2-step `sm1 -> ti1 -> sm2 -> ti2` without escaping local effects
-    // compiles and evaluates cleanly both at top level and inside a `<&>` arm.
+    // compiles and evaluates cleanly both at top level and inside a `multi` arm.
     let ok_val = host
         .eval_str(
             r#"
 type Tag-A = | Mk-A Int
 type Tag-B = | Mk-B String
-f :: <&>
-f (Mk-A x) = do
-    mut p1cell = []
-    mut t1cell = []
-    mut t2cell = []
-    run = () -> match (p1cell, t1cell, t2cell) do
-        | ([p1], [t1], [t2]) -> do
-            _ = t1 ~~ p1
-            p2 = t1.0
-            _ = t2 ~~ p2
-            t2.0 + x
+f :: multi
+    | (Mk-A x) -> do
+        mut p1cell = []
+        mut t1cell = []
+        mut t2cell = []
+        run = () -> match (p1cell, t1cell, t2cell) do
+            | ([p1], [t1], [t2]) -> do
+                _ = t1 ~~ p1
+                p2 = t1.0
+                _ = t2 ~~ p2
+                t2.0 + x
+            end
+            | _ -> 0
         end
-        | _ -> 0
+        p2-impl = (pair2 :: (Int, Int)) -> pair2.0 > 0
+        p1-impl = (pair1 :: ((Int, Int) -> Bool, Int)) -> pair1.1 > 0
+        p1cell := [p1-impl]
+        t1cell := [(p2-impl, 1)]
+        t2cell := [(40, 2)]
+        run ()
     end
-    p2-impl = (pair2 :: (Int, Int)) -> pair2.0 > 0
-    p1-impl = (pair1 :: ((Int, Int) -> Bool, Int)) -> pair1.1 > 0
-    p1cell := [p1-impl]
-    t1cell := [(p2-impl, 1)]
-    t2cell := [(40, 2)]
-    run ()
-end
-f (Mk-B s) = s
+    | (Mk-B s) -> s
 (f (Mk-A 2), f (Mk-B "ok"))
 "#,
         )
-        .expect("pure 2-step sm->ti->sm->ti chain inside <&> arm must succeed");
+        .expect("pure 2-step sm->ti->sm->ti chain inside `multi` arm must succeed");
     assert_eq!(
         ok_val,
         Data::tuple(vec![Data::Integer(42), Data::string("ok")])
@@ -1598,7 +1598,7 @@ fn audit_r4_probe_wanted_escape_and_parser_sig_memoization() {
 
     let mut host = Host::new();
 
-    // 1. [R4-B-CRIT-2] Exact Panel B R4 repro: `<&>` arm containing `module do effect E;
+    // 1. [R4-B-CRIT-2] Exact Panel B R4 repro: `multi` arm containing `module do effect E;
     //    boom = () -> E 1; (dummy, boom) ~~ r2; ... end` with sinking `impl Accepts for [Sink, a]`
     //    MUST be rejected at compile time as an escaping local effect.
     {
@@ -1618,29 +1618,29 @@ end
 type Tag-A = | Mk-A Int
 type Tag-B = | Mk-B String
 
-f :: <&>
-f (Mk-A dummy) = do
-    m = module do
-        @pub { run }
-        effect E
-        boom = () -> E 1
-        mut ucell = []
-        run = () -> match ucell do
-            | [u] -> do
-                r2 = u.0
-                (dummy, boom) ~~ r2
+f :: multi
+    | (Mk-A dummy) -> do
+        m = module do
+            @pub { run }
+            effect E
+            boom = () -> E 1
+            mut ucell = []
+            run = () -> match ucell do
+                | [u] -> do
+                    r2 = u.0
+                    (dummy, boom) ~~ r2
+                end
+                | _ -> false
             end
-            | _ -> false
+            ucell := [(Sink { id = 0 }, 0)]
         end
-        ucell := [(Sink { id = 0 }, 0)]
+        dummy
     end
-    dummy
-end
-f (Mk-B s) = s
+    | (Mk-B s) -> s
 0
 "#,
             )
-            .expect_err("R4-B-CRIT-2 sinking Accepts inside <&> arm module must reject local effect escape")
+            .expect_err("R4-B-CRIT-2 sinking Accepts inside `multi` arm module must reject local effect escape")
             .to_string();
         assert!(
             err_accepts.contains("escapes its declaring scope"),
@@ -1649,7 +1649,7 @@ f (Mk-B s) = s
         );
     }
 
-    // 2. [R4-B-CRIT-2] Same escape inside `<&>` arm using sinking `impl Eq for Box[a]`
+    // 2. [R4-B-CRIT-2] Same escape inside `multi` arm using sinking `impl Eq for Box[a]`
     //    (`(dummy, Box { v = boom }) ~~ r2`, zero `Accepts` impl) MUST be rejected at
     //    compile time as an escaping local effect.
     {
@@ -1668,29 +1668,29 @@ end
 type Tag-A = | Mk-A Int
 type Tag-B = | Mk-B String
 
-f :: <&>
-f (Mk-A dummy) = do
-    m = module do
-        @pub { run }
-        effect E
-        boom = () -> E 1
-        mut ucell = []
-        run = () -> match ucell do
-            | [u] -> do
-                r2 = u.0
-                (dummy, Box { v = boom }) ~~ r2
+f :: multi
+    | (Mk-A dummy) -> do
+        m = module do
+            @pub { run }
+            effect E
+            boom = () -> E 1
+            mut ucell = []
+            run = () -> match ucell do
+                | [u] -> do
+                    r2 = u.0
+                    (dummy, Box { v = boom }) ~~ r2
+                end
+                | _ -> false
             end
-            | _ -> false
+            ucell := [((0, Box { v = () -> E 2 }), 0)]
         end
-        ucell := [((0, Box { v = () -> E 2 }), 0)]
+        dummy
     end
-    dummy
-end
-f (Mk-B s) = s
+    | (Mk-B s) -> s
 0
 "#,
             )
-            .expect_err("R4-B-CRIT-2 sinking Eq inside <&> arm module must reject local effect escape")
+            .expect_err("R4-B-CRIT-2 sinking Eq inside `multi` arm module must reject local effect escape")
             .to_string();
         assert!(
             err_eq.contains("escapes its declaring scope"),
@@ -1699,7 +1699,7 @@ f (Mk-B s) = s
         );
     }
 
-    // 3. [R4-A-HIGH-1] Huge sealed `opaque record Bomb` (150 fields) checked inside `<&>`
+    // 3. [R4-A-HIGH-1] Huge sealed `opaque record Bomb` (150 fields) checked inside `multi`
     //    arm pattern overlap against Tuple and Label patterns completes quickly without
     //    unmetered `TypeDef` cloning.
     {
@@ -1723,19 +1723,19 @@ f (Mk-B s) = s
              end\n\
              use m.{ Bomb, mk-bomb }\n\
              type Tag = | Mk Int\n\
-             g :: <&>\n\
-             g (a :: Int, b :: Int) = a + b\n\
-             g (Mk n) = n\n\
-             g (b :: Bomb) = 7\n\
+             g :: multi\n\
+                 | (a :: Int, b :: Int) -> a + b\n\
+                 | (Mk n) -> n\n\
+                 | (b :: Bomb) -> 7\n\
              (g (1, 2), g (Mk 5), g (mk-bomb ()))\n",
         );
         let t0 = Instant::now();
         let val = host
             .eval_str(&full)
-            .expect("R4-A-HIGH-1 <&> pattern overlap with huge sealed Bomb must succeed");
+            .expect("R4-A-HIGH-1 `multi` pattern overlap with huge sealed Bomb must succeed");
         assert!(
             t0.elapsed().as_secs() < 5,
-            "R4-A-HIGH-1 <&> overlap on huge sealed Bomb took {:?}",
+            "R4-A-HIGH-1 `multi` overlap on huge sealed Bomb took {:?}",
             t0.elapsed()
         );
         assert_eq!(
@@ -1910,7 +1910,7 @@ end
     //    `smartmatch_stack` and `tuple_index_stack` are empty.
     {
         // 2a. Panel A exploit: local effect smuggled through multi-param `Bridge`
-        //     inside a `<&>` arm into an outer mutable cell must be rejected.
+        //     inside a `multi` arm into an outer mutable cell must be rejected.
         let err_bridge = host
             .check_str(
                 r#"
@@ -1922,17 +1922,17 @@ impl Bridge for [a, Wrap[a]] do
     bridge = x -> Wrap { val = x }
 end
 mut escaped = None
-f :: <&>
-f 0 = do
-    effect E
-    escaped := Some (bridge (_ -> E 1))
-    0
-end
-f (_ :: Int) = 1
+f :: multi
+    | 0 -> do
+        effect E
+        escaped := Some (bridge (_ -> E 1))
+        0
+    end
+    | (_ :: Int) -> 1
 f 0
 "#,
             )
-            .expect_err("R5-A-HIGH-1 local effect escaped via Bridge in `<&>` arm must fail")
+            .expect_err("R5-A-HIGH-1 local effect escaped via Bridge in `multi` arm must fail")
             .to_string();
         assert!(
             err_bridge.contains("escapes its declaring scope"),
@@ -2080,16 +2080,16 @@ outer = Box { x = 1 } ~~ Box { x = 1 }
 
     // 4. [R5-A-HIGH-2] Bounded `Arc<str>` `arm_sig` eliminates quadratic heap
     //    amplification on pair-doubling DAGs with many local bindings, and `> 256`
-    //    arms in `<&>` are rejected upfront before entering the arm loop.
+    //    arms in `multi` are rejected upfront before entering the arm loop.
     {
         // Build a 14-level pair-doubling DAG via monomorphic lambda-bound steps
         // (staying compact in the type arena) plus 2,000 local bindings inside a
-        // `<&>` arm. Before R5-A-HIGH-2, `format!("{}", self.resolve_ty(&ret_ty))`
+        // `multi` arm. Before R5-A-HIGH-2, `format!("{}", self.resolve_ty(&ret_ty))`
         // + 2,000 `arm_sig.to_string()` clones amplified heap memory quadratically
         // before let-generalization even ran.
         let mut dag_src = String::with_capacity(2000 * 16 + 1024);
         dag_src.push_str(
-            "type Dag-A = | Dag-Int Int\ntype Dag-B = | Dag-Str String\nf :: <&>\nf (Dag-Int x) = do\n",
+            "type Dag-A = | Dag-Int Int\ntype Dag-B = | Dag-Str String\nf :: multi\n    | (Dag-Int x) -> do\n",
         );
         for i in 0..2_000 {
             dag_src.push_str(&format!("    b{} = {}\n", i, i));
@@ -2102,7 +2102,7 @@ outer = Box { x = 1 } ~~ Box { x = 1 }
         for _ in 0..14 {
             dag_src.push(')');
         }
-        dag_src.push_str("\nend\nf (Dag-Str s) = s\n0\n");
+        dag_src.push_str("\n    end\n    | (Dag-Str s) -> s\n0\n");
 
         let t0 = Instant::now();
         let dag_res = host.check_str(&dag_src);
@@ -2125,7 +2125,7 @@ outer = Box { x = 1 } ~~ Box { x = 1 }
         // and still exercises bounded `Arc<str>` `arm_sig` truncation (> 256 bytes).
         let mut dag10 = String::with_capacity(2000 * 16 + 1024);
         dag10.push_str(
-            "type Dag-A = | Dag-Int Int\ntype Dag-B = | Dag-Str String\nf :: <&>\nf (Dag-Int x) = do\n",
+            "type Dag-A = | Dag-Int Int\ntype Dag-B = | Dag-Str String\nf :: multi\n    | (Dag-Int x) -> do\n",
         );
         for i in 0..2_000 {
             dag10.push_str(&format!("    b{} = {}\n", i, i));
@@ -2138,7 +2138,7 @@ outer = Box { x = 1 } ~~ Box { x = 1 }
         for _ in 0..10 {
             dag10.push(')');
         }
-        dag10.push_str("\nend\nf (Dag-Str s) = s\n0\n");
+        dag10.push_str("\n    end\n    | (Dag-Str s) -> s\n0\n");
         let t1 = Instant::now();
         host.check_str(&dag10)
             .expect("R5-A-HIGH-2 10-level pair DAG + 2,000 bindings must check cleanly");
@@ -2150,13 +2150,13 @@ outer = Box { x = 1 } ~~ Box { x = 1 }
 
         // > 256 arms must reject upfront with the arm-cap diagnostic before even
         // typechecking arm 1 (arm 1 has an intentional type error).
-        let mut over_cap = String::from("big :: <&>\nbig 0 = 1 + \"oops\"\n");
+        let mut over_cap = String::from("big :: multi\n    | 0 -> 1 + \"oops\"\n");
         for i in 1..260 {
-            over_cap.push_str(&format!("big {} = {}\n", i, i));
+            over_cap.push_str(&format!("    | {} -> {}\n", i, i));
         }
         let err_cap = host
             .check_str(&over_cap)
-            .expect_err("R5-A-HIGH-2 260-arm `<&>` must reject upfront")
+            .expect_err("R5-A-HIGH-2 260-arm `multi` must reject upfront")
             .to_string();
         assert!(
             err_cap.contains("exceeded maximum arm count (256)"),
@@ -2167,7 +2167,7 @@ outer = Box { x = 1 } ~~ Box { x = 1 }
 
     // 5. [R5-A-MED-1 / R5-B-MED-1] Intersection arm fixed-point loops must improve
     //    arm-body `wanted_stack` entries so `wanted -> ti -> sm` chains resolve
-    //    consistently in both stacked signatures and `<&>`.
+    //    consistently in both stacked signatures and `multi`.
     {
         let stacked_sm: (bool, bool) = host
             .eval_str_as(
@@ -2196,15 +2196,15 @@ end
 impl Make-Pair for [Int, (Int, () -> Bool)] do
     make-pair = n -> (n, () -> true)
 end
-f :: <&>
-f 0 = () ~~ (make-pair 1).1
-f (_ :: Int) = false
+f :: multi
+    | 0 -> () ~~ (make-pair 1).1
+    | (_ :: Int) -> false
 check-pure :: (Int -> Bool) -> Bool
 check-pure = g -> g 0
 (check-pure f, f 1)
 "#,
             )
-            .expect("R5-B-MED-1 `<&>` arm with `(make-pair 1).1` predicate smartmatch must synthesize pure `Int -> Bool`");
+            .expect("R5-B-MED-1 `multi` arm with `(make-pair 1).1` predicate smartmatch must synthesize pure `Int -> Bool`");
         assert_eq!(infer_inter_pure, (true, false));
     }
 
@@ -2299,7 +2299,7 @@ end
     }
 
     // 2. Single-scope `effect Local-Eff` + local `impl Convert` inside
-    //    stacked intersection arms (`trail_depth > 0`), `<&>` arms
+    //    stacked intersection arms (`trail_depth > 0`), `multi` arms
     //    (`trail_depth > 0`), nested `infer_block` `do ... end`, and
     //    bidirectional `check_expr_block` `do ... end`.
     //    In the `trail_depth > 0` arms, `y.0` turns any spurious `?b = String`
@@ -2340,26 +2340,26 @@ end
 trait Convert[a, b] = do
     convert :: a -> b
 end
-h :: <&>
-h 0 = do
-    mut slot = () -> (convert 1).0
-    _ = (() -> do
-        effect Local-Eff
-        impl Convert for [Int, String] do
-            convert = _ -> "local"
+h :: multi
+    | 0 -> do
+        mut slot = () -> (convert 1).0
+        _ = (() -> do
+            effect Local-Eff
+            impl Convert for [Int, String] do
+                convert = _ -> "local"
+            end
+            ()
+        end) ()
+        impl Convert for [Int, (Int, Int)] do
+            convert = n -> (n + 41, n)
         end
-        ()
-    end) ()
-    impl Convert for [Int, (Int, Int)] do
-        convert = n -> (n + 41, n)
+        (slot ()) + 0
     end
-    (slot ()) + 0
-end
-h (_ :: Int) = 0
+    | (_ :: Int) -> 0
 (h 0, h 1)
 "#,
             )
-            .expect("R6 `<&>` arm trail_depth > 0 probe must respect active decl scopes");
+            .expect("R6 `multi` arm trail_depth > 0 probe must respect active decl scopes");
         assert_eq!(res_infer_inter, (42, 0));
 
         let res_infer_block: i64 = host

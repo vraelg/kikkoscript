@@ -225,95 +225,92 @@ std = module do
         ;;; OSC 8 hyperlink with `\x1B]8;;\x07\x1B[0m`, and appending an SGR
         ;;; reset (`\x1B[0m`) whenever styling was active before truncation.
         truncate-width :: Int -> String -> String
-        truncate-width = max-w text -> if max-w <= 0 do
-            ""
-        else if str-display-width text <= max-w do
-            text
-        else if not (str-contains "\x1B" text) do
-            go-plain = remaining used acc -> match remaining do
-                | [] -> str-concat (list-reverse acc)
-                | [g, ..tail] -> do
-                    gw = str-display-width g
-                    if used + gw > max-w do
-                        str-concat (list-reverse acc)
-                    else
-                        go-plain tail (used + gw) [g, ..acc]
+        truncate-width = max-w text -> cond do
+            | max-w <= 0 -> ""
+            | str-display-width text <= max-w -> text
+            | not (str-contains "\x1B" text) -> do
+                scan-plain = remaining used acc -> match remaining do
+                    | [] -> str-concat (list-reverse acc)
+                    | [g, ..tail] -> do
+                        gw = str-display-width g
+                        if used + gw > max-w do
+                            str-concat (list-reverse acc)
+                        else
+                            scan-plain tail (used + gw) [g, ..acc]
+                        end
                     end
                 end
+                scan-plain (str-graphemes text) 0 []
             end
-            go-plain (str-graphemes text) 0 []
-        else
-            ansi-matches = regex-find-all /\e '[' <[\x30..\x3F]>* <[\x20..\x2F]>* <[\x40..\x7E]> | \e ']' .*? [ '\x07' | '\e\\' ] | \e ./ text
-            total-len = str-byte-len text
-            next-osc8 = seq was-open -> if not (str-starts-with "\x1B]8;" seq) do
-                was-open
-            else
-                n = str-byte-len seq
-                end-idx = if str-ends-with "\x1B\\" seq do
-                    n - 2
-                else if str-ends-with "\x07" seq do
-                    n - 1
+            | else -> do
+                ansi-matches = regex-find-all /\e '[' <[\x30..\x3F]>* <[\x20..\x2F]>* <[\x40..\x7E]> | \e ']' .*? [ '\x07' | '\e\\' ] | \e ./ text
+                total-len = str-byte-len text
+                next-osc8 = seq was-open -> if not (str-starts-with "\x1B]8;" seq) do
+                    was-open
                 else
-                    n
-                end
-                body = option-or "" (str-byte-slice-opt 4 end-idx seq)
-                match str-split ";" body do
-                    | [_, ""] -> false
-                    | [_, ..rest] -> not (is-empty rest)
-                    | _ -> false
-                end
-            end
-            flush-pending = remaining acc osc8-open -> match remaining do
-                | [] -> (acc, osc8-open)
-                | [seq, ..tail] ->
-                    flush-pending tail [seq, ..acc] (next-osc8 seq osc8-open)
-            end
-            finish = acc emitted-ansi osc8-open -> do
-                out = if osc8-open do
-                    ["\x1B]8;;\x07\x1B[0m", ..acc]
-                else if emitted-ansi do
-                    ["\x1B[0m", ..acc]
-                else
-                    acc
-                end
-                str-concat (list-reverse out)
-            end
-            take-plain = clusters used acc pending emitted-ansi osc8-open -> match clusters do
-                | [] -> (false, used, acc, pending, emitted-ansi, osc8-open)
-                | [g, ..tail] -> do
-                    gw = str-display-width g
-                    if used + gw > max-w do
-                        (true, used, acc, pending, emitted-ansi, osc8-open)
-                    else if is-empty pending do
-                        take-plain tail (used + gw) [g, ..acc] [] emitted-ansi osc8-open
-                    else
-                        (flushed-acc, next-open) =
-                            flush-pending (list-reverse pending) acc osc8-open
-                        take-plain tail (used + gw) [g, ..flushed-acc] [] true next-open
+                    n = str-byte-len seq
+                    end-idx = cond do
+                        | str-ends-with "\x1B\\" seq -> n - 2
+                        | str-ends-with "\x07" seq -> n - 1
+                        | else -> n
+                    end
+                    body = option-or "" (str-byte-slice-opt 4 end-idx seq)
+                    match str-split ";" body do
+                        | [_, ""] -> false
+                        | [_, ..rest] -> not (is-empty rest)
+                        | _ -> false
                     end
                 end
-            end
-            walk = cursor rem-matches used acc pending emitted-ansi osc8-open -> match rem-matches do
-                | [] -> do
-                    tail-seg = option-or "" (str-byte-slice-opt cursor total-len text)
-                    (_, _, final-acc, _, final-ansi, final-open) =
-                        take-plain (str-graphemes tail-seg) used acc pending emitted-ansi osc8-open
-                    finish final-acc final-ansi final-open
+                flush-pending = remaining acc osc8-open -> match remaining do
+                    | [] -> (acc, osc8-open)
+                    | [seq, ..tail] ->
+                        flush-pending tail [seq, ..acc] (next-osc8 seq osc8-open)
                 end
-                | [m, ..more] -> do
-                    seg-start = max cursor m.start
-                    next-cursor = max seg-start m.end
-                    plain-seg = option-or "" (str-byte-slice-opt cursor seg-start text)
-                    (stopped, next-used, next-acc, next-pending, next-ansi, next-open) =
-                        take-plain (str-graphemes plain-seg) used acc pending emitted-ansi osc8-open
-                    if stopped or next-used >= max-w do
-                        finish next-acc next-ansi next-open
-                    else
-                        walk next-cursor more next-used next-acc [m.text, ..next-pending] next-ansi next-open
+                finish = acc emitted-ansi osc8-open -> do
+                    out = cond do
+                        | osc8-open -> ["\x1B]8;;\x07\x1B[0m", ..acc]
+                        | emitted-ansi -> ["\x1B[0m", ..acc]
+                        | else -> acc
+                    end
+                    str-concat (list-reverse out)
+                end
+                take-plain = clusters used acc pending emitted-ansi osc8-open -> match clusters do
+                    | [] -> (false, used, acc, pending, emitted-ansi, osc8-open)
+                    | [g, ..tail] -> do
+                        gw = str-display-width g
+                        cond do
+                            | used + gw > max-w -> (true, used, acc, pending, emitted-ansi, osc8-open)
+                            | is-empty pending -> take-plain tail (used + gw) [g, ..acc] [] emitted-ansi osc8-open
+                            | else -> do
+                                (flushed-acc, next-open) =
+                                    flush-pending (list-reverse pending) acc osc8-open
+                                take-plain tail (used + gw) [g, ..flushed-acc] [] true next-open
+                            end
+                        end
                     end
                 end
+                walk = cursor rem-matches used acc pending emitted-ansi osc8-open -> match rem-matches do
+                    | [] -> do
+                        tail-seg = option-or "" (str-byte-slice-opt cursor total-len text)
+                        (_, _, final-acc, _, final-ansi, final-open) =
+                            take-plain (str-graphemes tail-seg) used acc pending emitted-ansi osc8-open
+                        finish final-acc final-ansi final-open
+                    end
+                    | [m, ..more] -> do
+                        seg-start = max cursor m.start
+                        next-cursor = max seg-start m.end
+                        plain-seg = option-or "" (str-byte-slice-opt cursor seg-start text)
+                        (stopped, next-used, next-acc, next-pending, next-ansi, next-open) =
+                            take-plain (str-graphemes plain-seg) used acc pending emitted-ansi osc8-open
+                        if stopped or next-used >= max-w do
+                            finish next-acc next-ansi next-open
+                        else
+                            walk next-cursor more next-used next-acc [m.text, ..next-pending] next-ansi next-open
+                        end
+                    end
+                end
+                walk 0 ansi-matches 0 [] [] false false
             end
-            walk 0 ansi-matches 0 [] [] false false
         end
 
         ;;; Pads or ANSI-safely truncates `text` on the right with spaces to exact
@@ -371,29 +368,29 @@ std = module do
         ;;; Renders a selectable list widget highlighting 0-based `selected` row.
         render-list :: Bool -> Int -> Int -> List[String] -> List[String]
         render-list = no-color selected width items -> do
-            go = idx remaining acc -> match remaining do
+            iter = idx remaining acc -> match remaining do
                 | [] -> list-reverse acc
                 | [item, ..tail] -> do
                     is-sel = idx == selected
                     prefix = if is-sel do "> " else "  " end
                     line = pad-width-right width (prefix ~ item)
                     styled = if is-sel do style-bold no-color (style-fg no-color :cyan line) else line end
-                    go (idx + 1) tail [styled, ..acc]
+                    iter (idx + 1) tail [styled, ..acc]
                 end
             end
-            go 0 items []
+            iter 0 items []
         end
 
         ;;; Renders a fixed-column table from `(headers, col-widths, rows)`.
         render-table :: List[String] -> List[Int] -> List[List[String]] -> List[String]
         render-table = headers widths rows -> do
             fmt-row = cells -> do
-                go = ws cs acc -> match (ws, cs) do
-                    | ([w, ..tw], [c, ..tc]) -> go tw tc [pad-width-right w c, ..acc]
-                    | ([w, ..tw], []) -> go tw [] [pad-width-right w "", ..acc]
+                iter = ws cs acc -> match (ws, cs) do
+                    | ([w, ..tw], [c, ..tc]) -> iter tw tc [pad-width-right w c, ..acc]
+                    | ([w, ..tw], []) -> iter tw [] [pad-width-right w "", ..acc]
                     | _ -> str-join " │ " (list-reverse acc)
                 end
-                go widths cells []
+                iter widths cells []
             end
             sep = str-join "─┼─" (map (w -> str-repeat w "─") widths)
             [fmt-row headers, sep] ++ (map fmt-row rows)
@@ -429,20 +426,18 @@ std = module do
             split-word = word -> if str-display-width word <= w do
                 [word]
             else
-                go-g = remaining cur cur-w acc -> match remaining do
+                scan-grapheme = remaining cur cur-w acc -> match remaining do
                     | [] -> if is-empty cur do acc else [..acc, str-concat cur] end
                     | [g, ..tail] -> do
                         gw = str-display-width g
-                        if is-empty cur do
-                            go-g tail [g] gw acc
-                        else if cur-w + gw <= w do
-                            go-g tail [..cur, g] (cur-w + gw) acc
-                        else
-                            go-g tail [g] gw [..acc, str-concat cur]
+                        cond do
+                            | is-empty cur -> scan-grapheme tail [g] gw acc
+                            | cur-w + gw <= w -> scan-grapheme tail [..cur, g] (cur-w + gw) acc
+                            | else -> scan-grapheme tail [g] gw [..acc, str-concat cur]
                         end
                     end
                 end
-                go-g (str-graphemes word) [] 0 []
+                scan-grapheme (str-graphemes word) [] 0 []
             end
             wrap-para = raw-para -> do
                 para = raw-para |> str-replace "\r" "" |> str-replace "\t" "    "
@@ -495,12 +490,12 @@ std = module do
                 end) cols
                 str-join sep cells
             end
-            go = r acc -> if r >= max-rows do
+            iter = r acc -> if r >= max-rows do
                 acc
             else
-                go (r + 1) [..acc, build-row r]
+                iter (r + 1) [..acc, build-row r]
             end
-            go 0 []
+            iter 0 []
         end
 
         ;;; Pure Elm-architecture TUI event loop: renders `view state` via `Term-Write`,

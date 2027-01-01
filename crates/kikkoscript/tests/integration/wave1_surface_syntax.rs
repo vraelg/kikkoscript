@@ -95,19 +95,19 @@ both = (true and not false, false or true, true != false)
 fn wave1_regex_and_grammar_semicolon_comments_and_s05_preserved() {
     let val = eval_prelude(
         r#"
-; Single-line ad-hoc `/.../` with quoted `;` and escaped `\;` and `<[;]>`.
+;; Single-line ad-hoc `/.../` with quoted `;` and escaped `\;` and `<[;]>`.
 kv-rx = /$<key>=(<[a..z_]>+) '=' $<val>=(<-[;\n]>+) ';'/
 semi-escaped = /a \; b <[;]> c/
 
 grammar Ini-Line do
-    ; grammar rule comment using semicolon
+    ;; grammar rule comment using semicolon
     token key {
-        ; identifier chars with semicolon comment
+        ;; identifier chars with semicolon comment
         <[a..z_]>+
     }
     token val { <[0..9]>+ }
     rule pair {
-        ; S05 cut, alternation, separator, lookahead, quoted semicolon
+        ;; S05 cut, alternation, separator, lookahead, quoted semicolon
         $<k>=<key> '=' :: $<v>=<val> <?before ';'> ';'
     }
     token list { <val>+ %% ',' }
@@ -168,7 +168,7 @@ fn wave1_backticks_removed_and_hygienic_std_os_cmd_macros() {
     let src = r#"
 use std.os.{ cmd, cmd-in }
 
-; Mock Exec-Proc locally to inspect exact argv and cwd records.
+;; Mock Exec-Proc locally to inspect exact argv and cwd records.
 cwd-str = c -> match c do
     | Some (Cwd-Path d) -> d
     | _ -> "NONE"
@@ -183,7 +183,7 @@ capture = thunk -> handle do thunk () end with k do
     }))
 end
 
-; Local variables matching macro internal names must not collide with `cmd` expansion.
+;; Local variables matching macro internal names must not collide with `cmd` expansion.
 run-hygienic = () -> do
     argv = "caller-argv"
     dir = "/srv/work"
@@ -734,7 +734,7 @@ end
 
 grammar Rx-Comment do
     token ok {
-        ; semicolon comment inside grammar rule
+        ;; semicolon comment inside grammar rule
         'ok' ';'
     }
 end
@@ -820,7 +820,7 @@ f 70000
 use std.fmt.{ To-String as Display }
 type Tag = | Tag Int
 impl Display for Tag do
-    to-string = match do | Tag n -> "tag:" ~ to-string n end
+    to-string = t -> match t do | Tag n -> "tag:" ~ to-string n end
 end
 render :: Display[a] => a -> String
 render = x -> to-string x

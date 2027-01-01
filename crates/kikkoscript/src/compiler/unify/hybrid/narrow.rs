@@ -1839,7 +1839,11 @@ impl Unifier {
                 PortableTypeExpr::Tuple(xs) => {
                     let parts: Vec<String> =
                         xs.iter().map(|x| fmt_portable(x, depth + 1)).collect();
-                    format!("({})", parts.join(", "))
+                    if parts.len() == 1 {
+                        format!("({},)", parts[0])
+                    } else {
+                        format!("({})", parts.join(", "))
+                    }
                 }
                 PortableTypeExpr::Record { fields, open } => {
                     if fields.is_empty() && !*open {

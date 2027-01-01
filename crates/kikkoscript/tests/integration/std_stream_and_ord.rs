@@ -26,9 +26,9 @@ record Endpoint = {
     port :: Int,
 }
 
-; 1. Early termination proof via algebraic effect counter:
-;    `range 1 100` has 99 items; `taking 3` after `filtering is-even` must stop
-;    immediately after seeing `6` (only 6 items ever touch `Seen`).
+;; 1. Early termination proof via algebraic effect counter:
+;;    `range 1 100` has 99 items; `taking 3` after `filtering is-even` must stop
+;;    immediately after seeing `6` (only 6 items ever touch `Seen`).
 effect Seen
 (first-three-evens, seen-count) = run-state 0 (-> do
     on-effect k do
@@ -47,19 +47,19 @@ effect Seen
     collect to-list pipe (range 1 100)
 end)
 
-; 2. Reusable pure transducer (zero `mut`): running the same `taking 2`
-;    pipeline twice produces identical deterministic outputs.
+;; 2. Reusable pure transducer (zero `mut`): running the same `taking 2`
+;;    pipeline twice produces identical deterministic outputs.
 top-two = filtering (n -> n > 10) |> then-flow (taking 2)
 run-a = into-list top-two [5, 12, 20, 30, 40]
 run-b = into-list top-two [1, 15, 25, 35]
 
-; 3. `sink-both` + `sink-map`: single-pass sum, count, and exact rational mean
-;    with zero intermediate lists.
+;; 3. `sink-both` + `sink-map`: single-pass sum, count, and exact rational mean
+;;    with zero intermediate lists.
 to-mean = sink-map ((total, n) -> if n == 0 do rat 0 1 else rat total n end) (sink-both to-sum to-count)
 stats = collect (sink-both (sink-both to-sum to-count) to-mean) (filtering is-even) [1, 2, 3, 4, 5, 6]
 
-; 4. `sink-both` asymmetric early stop: left (`to-first`) stops at item 1 while
-;    right (`to-count`) finishes; both-reduced stops upstream immediately.
+;; 4. `sink-both` asymmetric early stop: left (`to-first`) stops at item 1 while
+;;    right (`to-count`) finishes; both-reduced stops upstream immediately.
 asym = collect-raw (sink-both to-first to-count) [10, 20, 30, 40]
 (both-early, both-seen) = run-state 0 (-> do
     on-effect k do
@@ -75,8 +75,8 @@ asym = collect-raw (sink-both to-first to-count) [10, 20, 30, 40]
     collect (sink-both to-first (to-any (n -> n == 3))) probe [1, 2, 3, 4, 5, 6, 7]
 end)
 
-; 5. `keeping`, `flat-mapping` mid-sublist stop, `dropping`, `taking-while`,
-;    `dropping-while`, `deduping`, and `chunking` (flushing trailing partial batch).
+;; 5. `keeping`, `flat-mapping` mid-sublist stop, `dropping`, `taking-while`,
+;;    `dropping-while`, `deduping`, and `chunking` (flushing trailing partial batch).
 kept = into-list (keeping (n -> if is-even n do Some (n / 2) else None end)) [1, 2, 3, 4, 5, 6]
 flat-cut = into-list (flat-mapping (n -> [n, n * 10, n * 100]) |> then-flow (taking 5)) [1, 2, 3]
 sliced = into-list (dropping 2 |> then-flow (taking-while (n -> n < 8))) [1, 2, 3, 5, 7, 9, 4]
@@ -84,8 +84,8 @@ dropped-w = into-list (dropping-while (n -> n < 5)) [1, 3, 5, 2, 6]
 deduped = into-list deduping [1, 1, 2, 2, 2, 3, 1, 1]
 chunked = into-list (chunking 2) [1, 2, 3, 4, 5]
 
-; 6. Sinks: `to-set`, `to-map`, `to-map-by`, `to-string`, `to-last`, `to-all`,
-;    custom user `Sink`, `transduce`, and `run`.
+;; 6. Sinks: `to-set`, `to-map`, `to-map-by`, `to-string`, `to-last`, `to-all`,
+;;    custom user `Sink`, `transduce`, and `run`.
 s-set = into-set (mapping (n -> n mod 3)) [1, 2, 3, 4, 5, 6]
 s-map = into-map (mapping (n -> (n, n * n))) [2, 3]
 eps = [Endpoint { id = "api", port = 443 }, Endpoint { id = "db", port = 5432 }]
@@ -261,7 +261,7 @@ record Server = {
     port :: Int,
 }
 
-; 1. Primitive & pre-built ops (`int-ops`, `str-ops`, `keyword-ops`)
+;; 1. Primitive & pre-built ops (`int-ops`, `str-ops`, `keyword-ops`)
 sorted-strs = str-ops.sort ["zeta", "alpha", "mu", "beta"]
 sorted-kws = keyword-ops.sort [:prod, :dev, :staging, :alpha]
 clamped = (int-ops.clamp 1 10 (-5), int-ops.clamp 1 10 7, int-ops.clamp 1 10 99)
@@ -273,7 +273,7 @@ prim-cmps = (
     compare-bool false true,
 )
 
-; 2. Multi-key lexicographic tie-breaking with `.field` sections + `then-compare` + `reverse`
+;; 2. Multi-key lexicographic tie-breaking with `.field` sections + `then-compare` + `reverse`
 servers = [
     Server { host = "b.local", port = 443 },
     Server { host = "a.local", port = 8080 },
@@ -285,8 +285,8 @@ srv-ops = make-ops (Ord-Spec { compare = by-host-then-port })
 sorted-srvs = srv-ops.sort servers |> map (s -> "${s.host}:${s.port}")
 desc-ports = sort-by .port (reverse compare-int) servers |> map .port
 
-; 3. Value-level functor over a plain user `mod` with an algebraic effect:
-;    proves `make-ops` propagates `can e` automatically with zero trait ceremony.
+;; 3. Value-level functor over a plain user `mod` with an algebraic effect:
+;;    proves `make-ops` propagates `can e` automatically with zero trait ceremony.
 effect Cmp-Tick
 counted-ord = module do
     @pub { compare }
@@ -306,7 +306,7 @@ eff-ops = make-ops counted-ord
     eff-ops.sort [3, 1, 4, 2]
 end)
 
-; 4. `sort-with` direct helper + `lt`/`le`/`gt`/`ge`/`eq`/`min`/`max`
+;; 4. `sort-with` direct helper + `lt`/`le`/`gt`/`ge`/`eq`/`min`/`max`
 direct-desc = sort-with (reverse compare-int) [1, 4, 2, 3]
 preds = (
     int-ops.lt 1 2,

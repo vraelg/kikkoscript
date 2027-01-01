@@ -41,26 +41,21 @@ std = module do
             abs = is-abs p
             segs = collapse-segments abs (str-split "/" p)
             joined = str-join "/" segs
-            if abs do
-                "/" ~ joined
-            else if str-is-empty joined do
-                "."
-            else
-                joined
+            cond do
+                | abs -> "/" ~ joined
+                | str-is-empty joined -> "."
+                | else -> joined
             end
         end
 
         ;;; Joins two POSIX path segments (`a` and `b`) and normalizes the result.
         ;;; If `b` is absolute, returns `normalize b`.
         join :: String -> String -> String
-        join = a b -> if is-abs b do
-            normalize b
-        else if str-is-empty a do
-            normalize b
-        else if str-is-empty b do
-            normalize a
-        else
-            normalize (a ~ "/" ~ b)
+        join = a b -> cond do
+            | is-abs b -> normalize b
+            | str-is-empty a -> normalize b
+            | str-is-empty b -> normalize a
+            | else -> normalize (a ~ "/" ~ b)
         end
 
         ;;; Joins a list of POSIX path segments left-to-right and normalizes the result.
@@ -73,12 +68,12 @@ std = module do
         ;; Internal helper finding the last `needle` scalar index in `s`.
         last-scalar-index = needle s -> do
             chars = str-scalars s
-            go = idx last-idx remaining -> match remaining do
+            scan = idx last-idx remaining -> match remaining do
                 | [] -> last-idx
-                | [ch, ..rest] if ch == needle -> go (idx + 1) (Some idx) rest
-                | [_, ..rest] -> go (idx + 1) last-idx rest
+                | [ch, ..rest] if ch == needle -> scan (idx + 1) (Some idx) rest
+                | [_, ..rest] -> scan (idx + 1) last-idx rest
             end
-            go 0 None chars
+            scan 0 None chars
         end
 
         ;; Collapses consecutive `/` separators and strips trailing slashes
@@ -161,20 +156,16 @@ std = module do
                 p
             else
                 base-stem = stem b
-                suffix = if str-is-empty new-ext do
-                    ""
-                else if str-starts-with "." new-ext do
-                    new-ext
-                else
-                    "." ~ new-ext
+                suffix = cond do
+                    | str-is-empty new-ext -> ""
+                    | str-starts-with "." new-ext -> new-ext
+                    | else -> "." ~ new-ext
                 end
                 file = base-stem ~ suffix
-                if d == "." and not (str-starts-with "./" p) do
-                    file
-                else if d == "/" do
-                    "/" ~ file
-                else
-                    d ~ "/" ~ file
+                cond do
+                    | d == "." and not (str-starts-with "./" p) -> file
+                    | d == "/" -> "/" ~ file
+                    | else -> d ~ "/" ~ file
                 end
             end
         end

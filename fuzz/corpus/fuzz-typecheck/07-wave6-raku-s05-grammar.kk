@@ -1,5 +1,5 @@
 grammar Expr do
-    ; Raku S05 conjunction (& / &&) and goal-matching (~)
+    ;; Raku S05 conjunction (& / &&) and goal-matching (~)
     rule top { '(' ~ ')' [ <ident> & <[a..z]>+ ] }
     token ident { <[a..z0..9_]>+ }
 end

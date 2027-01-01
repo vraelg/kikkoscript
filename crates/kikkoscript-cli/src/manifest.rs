@@ -11,6 +11,38 @@ use crate::{MANIFEST, SOURCE};
 
 static MANIFEST_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_MANIFEST_ANCESTOR_STEPS: usize = 256;
+
+/// Lexically normalizes `.` and `..` path components without touching the
+/// filesystem, so paths such as `sub/../other.kk` or `file://` LSP URIs with
+/// `..` resolve ancestors from their true logical directory.
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = out
+                    .components()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
 
 /// Strips trailing path separators so POSIX `lstat()` (`fs::symlink_metadata`)
 /// inspects a symlink itself instead of dereferencing it via a trailing `/`.
@@ -733,6 +765,12 @@ impl BuildProfileConfig {
     }
 }
 
+/// Optional `[fmt]` formatter configuration in `Umibudo.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FmtConfig {
+    pub multi_recite_name: bool,
+}
+
 /// Parsed `Umibudo.toml` package or workspace manifest using a zero-dependency
 /// TOML-subset parser (no `serde` or `toml` crate needed).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -745,6 +783,7 @@ pub struct Manifest {
     pub host: Option<HostMetadata>,
     pub effects: Option<EffectsMetadata>,
     pub build: Option<BuildProfileConfig>,
+    pub fmt: Option<FmtConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -821,7 +860,70 @@ impl Manifest {
             host: None,
             effects: None,
             build: None,
+            fmt: None,
         }
+    }
+
+    /// Returns the [`kikkoscript::FormatOptions`] configured by `[fmt]`, or
+    /// default options when `[fmt]` is omitted.
+    pub fn format_options(&self) -> kikkoscript::FormatOptions {
+        match &self.fmt {
+            Some(fmt) => kikkoscript::FormatOptions {
+                multi_recite_name: fmt.multi_recite_name,
+            },
+            None => kikkoscript::FormatOptions::default(),
+        }
+    }
+
+    /// Discovers the nearest enclosing `Umibudo.toml` for `path` (falling back
+    /// to an enclosing `[workspace]` manifest's `[fmt]` table when a workspace
+    /// member package omits `[fmt]`) and returns its [`kikkoscript::FormatOptions`].
+    ///
+    /// Normalizes lexical `.` / `..` segments before walking bounded ancestors,
+    /// verifies workspace membership so unrelated parent workspaces never
+    /// hijack independent nested packages, and surfaces parse, validation, or
+    /// symlink errors from any present nearest manifest or claiming workspace.
+    pub fn resolve_format_options_for_path(
+        path: &Path,
+    ) -> Result<kikkoscript::FormatOptions, String> {
+        let raw_abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("Unable to resolve current directory: {}", e))?
+                .join(path)
+        };
+        let abs_start = normalize_lexical_path(&raw_abs);
+        let search_dir = if fs::symlink_metadata(&abs_start)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        {
+            abs_start.as_path()
+        } else {
+            abs_start.parent().unwrap_or(abs_start.as_path())
+        };
+
+        let mut dir_opt = Some(search_dir);
+        for _ in 0..MAX_MANIFEST_ANCESTOR_STEPS {
+            let Some(dir) = dir_opt else {
+                break;
+            };
+            let candidate = dir.join(MANIFEST);
+            if fs::symlink_metadata(&candidate).is_ok() {
+                let manifest = Manifest::load_from_dir(dir)?;
+                if manifest.fmt.is_some() {
+                    return Ok(manifest.format_options());
+                }
+                if manifest.workspace.is_some() {
+                    return Ok(kikkoscript::FormatOptions::default());
+                }
+                if let Some((_, ws_manifest, _)) = find_enclosing_workspace(dir)? {
+                    return Ok(ws_manifest.format_options());
+                }
+                return Ok(kikkoscript::FormatOptions::default());
+            }
+            dir_opt = dir.parent();
+        }
+        Ok(kikkoscript::FormatOptions::default())
     }
 
     /// Returns the `[package]` table or a clear error for virtual workspaces.
@@ -942,6 +1044,15 @@ impl Manifest {
                 bld.write_toml_fields(&mut out);
                 need_sep = true;
             }
+        }
+
+        if let Some(ref fmt) = self.fmt {
+            if need_sep {
+                out.push('\n');
+            }
+            out.push_str("[fmt]\n");
+            out.push_str(&format!("multi-recite-name = {}\n", fmt.multi_recite_name));
+            need_sep = true;
         }
 
         if !self.dependencies.is_empty() {
@@ -1171,6 +1282,7 @@ impl Manifest {
             Effects,
             Build,
             BinBuild,
+            Fmt,
         }
 
         let mut section = Section::Root;
@@ -1216,6 +1328,10 @@ impl Manifest {
         let mut saw_build = false;
         let mut build_cfg = BuildProfileConfig::default();
         let mut seen_build_keys: BTreeSet<String> = BTreeSet::new();
+
+        let mut saw_fmt = false;
+        let mut fmt_cfg = FmtConfig::default();
+        let mut seen_fmt_keys: BTreeSet<String> = BTreeSet::new();
 
         let flush_bin = |in_bin: bool,
                          bins: &mut Vec<BinTarget>,
@@ -1384,6 +1500,16 @@ impl Manifest {
                         }
                         saw_build = true;
                         Section::Build
+                    }
+                    "fmt" => {
+                        if saw_fmt {
+                            return Err(format!(
+                                "Could not parse manifest file: duplicate `[fmt]` section on line {}",
+                                line_no
+                            ));
+                        }
+                        saw_fmt = true;
+                        Section::Fmt
                     }
                     other => {
                         return Err(format!(
@@ -1582,6 +1708,25 @@ impl Manifest {
                         ));
                     }
                 }
+                Section::Fmt => {
+                    if !seen_fmt_keys.insert(key.to_string()) {
+                        return Err(format!(
+                            "Could not parse manifest file: duplicate `[fmt]` key `{}` on line {}",
+                            key, line_no
+                        ));
+                    }
+                    match key {
+                        "multi-recite-name" => {
+                            fmt_cfg.multi_recite_name = parse_toml_bool(val, line_no)?;
+                        }
+                        other => {
+                            return Err(format!(
+                                "Could not parse manifest file: unknown `[fmt]` key `{}` on line {}",
+                                other, line_no
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -1657,6 +1802,7 @@ impl Manifest {
         };
 
         let build = if saw_build { Some(build_cfg) } else { None };
+        let fmt = if saw_fmt { Some(fmt_cfg) } else { None };
 
         Ok(Manifest {
             package,
@@ -1667,6 +1813,7 @@ impl Manifest {
             host,
             effects,
             build,
+            fmt,
         })
     }
 }
@@ -1675,13 +1822,14 @@ impl WorkspaceContext {
     /// Discovers the enclosing package and (if present) workspace starting at
     /// `start_path`.
     pub fn discover(start_path: &Path) -> Result<WorkspaceContext, String> {
-        let abs_start = if start_path.is_absolute() {
+        let raw_abs = if start_path.is_absolute() {
             start_path.to_path_buf()
         } else {
             std::env::current_dir()
                 .map_err(|e| format!("Unable to resolve current directory: {}", e))?
                 .join(start_path)
         };
+        let abs_start = normalize_lexical_path(&raw_abs);
         let search_dir = if abs_start.is_file() {
             abs_start.parent().unwrap_or(&abs_start)
         } else {
@@ -1705,43 +1853,14 @@ impl WorkspaceContext {
 
         // Otherwise, walk ancestors to see if an enclosing `[workspace]` lists
         // `current_root` as a member.
-        let canon_current =
-            fs::canonicalize(&current_root).unwrap_or_else(|_| current_root.clone());
-        let mut ancestor = current_root.parent();
-        while let Some(dir) = ancestor {
-            if fs::symlink_metadata(dir.join(MANIFEST)).is_ok() {
-                if let Ok(anc_manifest) = Manifest::load_from_dir(dir) {
-                    if let Some(ref ws_cfg) = anc_manifest.workspace {
-                        let claims_current = current_root
-                            .strip_prefix(dir)
-                            .ok()
-                            .is_some_and(|rel| workspace_patterns_claim_rel(&ws_cfg.members, rel));
-                        let members = match expand_workspace_members(dir, &anc_manifest, ws_cfg) {
-                            Ok(m) => m,
-                            Err(err) if claims_current => return Err(err),
-                            Err(_) => {
-                                ancestor = dir.parent();
-                                continue;
-                            }
-                        };
-                        let contains_current = members.iter().any(|m| {
-                            fs::canonicalize(&m.root)
-                                .unwrap_or_else(|_| m.root.clone())
-                                == canon_current
-                        });
-                        if contains_current {
-                            return Ok(WorkspaceContext {
-                                lock_root: dir.to_path_buf(),
-                                current_root,
-                                current_manifest,
-                                is_workspace: true,
-                                members,
-                            });
-                        }
-                    }
-                }
-            }
-            ancestor = dir.parent();
+        if let Some((lock_root, _, members)) = find_enclosing_workspace(&current_root)? {
+            return Ok(WorkspaceContext {
+                lock_root,
+                current_root,
+                current_manifest,
+                is_workspace: true,
+                members,
+            });
         }
 
         // Standalone single package.
@@ -1839,6 +1958,111 @@ impl WorkspaceContext {
             avail.join(", ")
         ))
     }
+}
+
+/// Checks whether a raw (possibly otherwise malformed) `Umibudo.toml` under
+/// `ws_dir` declares a `[workspace].members` pattern claiming `rel`, so errors
+/// in an enclosing workspace manifest that owns a package are surfaced instead
+/// of silently ignored.
+fn raw_manifest_workspace_claims_rel(ws_dir: &Path, rel: &Path) -> bool {
+    let Ok(raw) = read_regular_utf8_nofollow_bounded(&ws_dir.join(MANIFEST), MAX_MANIFEST_BYTES)
+    else {
+        return false;
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut in_workspace = false;
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let line_no = idx + 1;
+        let line = strip_toml_comment(lines[idx]).trim();
+        idx += 1;
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_workspace =
+                !line.starts_with("[[") && line[1..line.len() - 1].trim() == "workspace";
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        let Some((raw_key, raw_val)) = line.split_once('=') else {
+            continue;
+        };
+        if raw_key.trim() != "members" {
+            continue;
+        }
+        let mut val_owned = raw_val.trim().to_string();
+        if val_owned.starts_with('[') {
+            let mut delim_state = TomlDelimiterState::default();
+            delim_state.feed(&val_owned);
+            while idx < lines.len() && !delim_state.is_balanced() {
+                let cont = strip_toml_comment(lines[idx]).trim();
+                idx += 1;
+                if !cont.is_empty() {
+                    val_owned.push(' ');
+                    val_owned.push_str(cont);
+                    delim_state.feed(" ");
+                    delim_state.feed(cont);
+                }
+            }
+        }
+        if let Ok(members) = parse_toml_string_array(val_owned.trim(), line_no) {
+            return workspace_patterns_claim_rel(&members, rel);
+        }
+        return false;
+    }
+    false
+}
+
+/// Walks bounded ancestors of `current_root` looking for an enclosing
+/// `[workspace]` manifest that genuinely claims `current_root` as a member.
+fn find_enclosing_workspace(
+    current_root: &Path,
+) -> Result<Option<(PathBuf, Manifest, Vec<WorkspaceMember>)>, String> {
+    let canon_current =
+        fs::canonicalize(current_root).unwrap_or_else(|_| current_root.to_path_buf());
+    let mut ancestor = current_root.parent();
+    for _ in 0..MAX_MANIFEST_ANCESTOR_STEPS {
+        let Some(dir) = ancestor else {
+            break;
+        };
+        if fs::symlink_metadata(dir.join(MANIFEST)).is_ok() {
+            let rel_opt = current_root.strip_prefix(dir).ok();
+            match Manifest::load_from_dir(dir) {
+                Ok(anc_manifest) => {
+                    if let Some(ref ws_cfg) = anc_manifest.workspace {
+                        let claims_current = rel_opt
+                            .is_some_and(|rel| workspace_patterns_claim_rel(&ws_cfg.members, rel));
+                        let members = match expand_workspace_members(dir, &anc_manifest, ws_cfg) {
+                            Ok(m) => m,
+                            Err(err) if claims_current => return Err(err),
+                            Err(_) => {
+                                ancestor = dir.parent();
+                                continue;
+                            }
+                        };
+                        let contains_current = members.iter().any(|m| {
+                            fs::canonicalize(&m.root)
+                                .unwrap_or_else(|_| m.root.clone())
+                                == canon_current
+                        });
+                        if contains_current {
+                            return Ok(Some((dir.to_path_buf(), anc_manifest, members)));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if rel_opt.is_some_and(|rel| raw_manifest_workspace_claims_rel(dir, rel)) {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        ancestor = dir.parent();
+    }
+    Ok(None)
 }
 
 fn expand_workspace_members(
@@ -3138,8 +3362,8 @@ fn parse_dependency_spec(name: &str, val: &str, line_no: usize) -> Result<Depend
 #[cfg(test)]
 mod tests {
     use super::{
-        BinTarget, BuildProfileConfig, DependencySpec, EffectsMetadata, HostMetadata, Manifest,
-        WorkspaceConfig,
+        BinTarget, BuildProfileConfig, DependencySpec, EffectsMetadata, FmtConfig, HostMetadata,
+        Manifest, WorkspaceConfig,
     };
 
     #[test]
@@ -3607,5 +3831,204 @@ allow-clock = false
             trailing_ok.effects.unwrap().requires,
             vec!["Read-Env".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_validates_and_roundtrips_fmt_config_for_package_and_virtual_workspace() {
+        let pkg_src = "\
+[package]
+name = \"demo\"
+version = \"0.1.0\"
+
+[fmt]
+multi-recite-name = true
+";
+        let pkg = Manifest::parse(pkg_src).expect("parse package [fmt]");
+        pkg.validate().expect("validate package [fmt]");
+        assert_eq!(
+            pkg.fmt,
+            Some(FmtConfig {
+                multi_recite_name: true,
+            })
+        );
+        assert!(pkg.format_options().multi_recite_name);
+        let rendered = pkg.to_toml_string();
+        assert!(rendered.contains("[fmt]\nmulti-recite-name = true\n"));
+        assert_eq!(Manifest::parse(&rendered).unwrap(), pkg);
+
+        // Empty `[fmt]` table defaults `multi-recite-name` to `false`.
+        let empty_fmt = Manifest::parse("[package]\nname = \"a\"\nversion = \"0.1.0\"\n[fmt]\n")
+            .expect("empty [fmt] must parse");
+        empty_fmt.validate().expect("empty [fmt] must validate");
+        assert_eq!(
+            empty_fmt.fmt,
+            Some(FmtConfig {
+                multi_recite_name: false,
+            })
+        );
+
+        // Virtual `[workspace]` manifest allows `[fmt]`.
+        let ws_src = "\
+[workspace]
+members = [\"crates/*\"]
+
+[fmt]
+multi-recite-name = true
+";
+        let ws = Manifest::parse(ws_src).expect("parse virtual workspace [fmt]");
+        ws.validate().expect("virtual workspace [fmt] must validate");
+        assert!(ws.is_virtual_workspace());
+        assert_eq!(
+            ws.fmt,
+            Some(FmtConfig {
+                multi_recite_name: true,
+            })
+        );
+        let ws_rendered = ws.to_toml_string();
+        assert_eq!(Manifest::parse(&ws_rendered).unwrap(), ws);
+
+        // Reject unknown keys, non-bool values, duplicate keys, and duplicate `[fmt]`.
+        let unknown_key = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[fmt]\nindent = 2\n";
+        let err = Manifest::parse(unknown_key).unwrap_err();
+        assert!(err.contains("unknown `[fmt]` key"), "got: {err}");
+
+        let non_bool =
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[fmt]\nmulti-recite-name = \"yes\"\n";
+        let err = Manifest::parse(non_bool).unwrap_err();
+        assert!(err.contains("true") && err.contains("false"), "got: {err}");
+
+        let dup_section =
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[fmt]\n[fmt]\nmulti-recite-name = true\n";
+        let err = Manifest::parse(dup_section).unwrap_err();
+        assert!(err.contains("duplicate `[fmt]`"), "got: {err}");
+
+        let dup_key = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[fmt]\nmulti-recite-name = true\nmulti-recite-name = false\n";
+        let err = Manifest::parse(dup_key).unwrap_err();
+        assert!(err.contains("duplicate `[fmt]` key"), "got: {err}");
+    }
+
+    #[test]
+    fn resolve_format_options_normalizes_dotdot_and_enforces_workspace_membership() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use crate::MANIFEST;
+        let tmp_base = std::env::temp_dir().join(format!(
+            "kk-manifest-fmt-resolve-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&tmp_base).expect("create temp root");
+
+        // 1. Lexical `sub/../other.kk` must NOT read `sub/Umibudo.toml`.
+        let sub_dir = tmp_base.join("lex").join("sub");
+        fs::create_dir_all(&sub_dir).expect("create sub dir");
+        fs::write(
+            sub_dir.join(MANIFEST),
+            "[package]\nname = \"sub-pkg\"\nversion = \"0.1.0\"\n[fmt]\nmulti-recite-name = true\n",
+        )
+        .expect("write sub manifest");
+        let other_file = tmp_base.join("lex").join("other.kk");
+        fs::write(&other_file, "x = 1\n").expect("write other.kk");
+
+        let dotdot_path = sub_dir.join("..").join("other.kk");
+        let resolved_dotdot = Manifest::resolve_format_options_for_path(&dotdot_path)
+            .expect("resolve sub/../other.kk");
+        assert!(
+            !resolved_dotdot.multi_recite_name,
+            "sub/../other.kk must not inherit sibling sub/Umibudo.toml [fmt]"
+        );
+
+        // 2. Enclosing `[workspace]` with `[fmt]`: listed member inherits,
+        //    explicit member `[fmt]` overrides, unrelated nested package does NOT inherit.
+        let ws_root = tmp_base.join("ws");
+        let member_inherit = ws_root.join("crates").join("member-a");
+        let member_override = ws_root.join("crates").join("member-b");
+        let unrelated_pkg = ws_root.join("vendor").join("independent");
+        for dir in [&member_inherit, &member_override, &unrelated_pkg] {
+            fs::create_dir_all(dir.join("src")).expect("create pkg src");
+            fs::write(dir.join("src").join("main.kk"), "x = 1\n").expect("write main.kk");
+        }
+        fs::write(
+            ws_root.join(MANIFEST),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[fmt]\nmulti-recite-name = true\n",
+        )
+        .expect("write ws manifest");
+        fs::write(
+            member_inherit.join(MANIFEST),
+            "[package]\nname = \"member-a\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write member-a manifest");
+        fs::write(
+            member_override.join(MANIFEST),
+            "[package]\nname = \"member-b\"\nversion = \"0.1.0\"\n[fmt]\nmulti-recite-name = false\n",
+        )
+        .expect("write member-b manifest");
+        fs::write(
+            unrelated_pkg.join(MANIFEST),
+            "[package]\nname = \"independent\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write independent manifest");
+
+        let opts_member =
+            Manifest::resolve_format_options_for_path(&member_inherit.join("src").join("main.kk"))
+                .expect("resolve listed workspace member");
+        assert!(
+            opts_member.multi_recite_name,
+            "listed workspace member without [fmt] must inherit enclosing workspace [fmt]"
+        );
+
+        let opts_override =
+            Manifest::resolve_format_options_for_path(&member_override.join("src").join("main.kk"))
+                .expect("resolve overriding workspace member");
+        assert!(
+            !opts_override.multi_recite_name,
+            "member with explicit [fmt] must override enclosing workspace [fmt]"
+        );
+
+        let opts_unrelated =
+            Manifest::resolve_format_options_for_path(&unrelated_pkg.join("src").join("main.kk"))
+                .expect("resolve unrelated nested package");
+        assert!(
+            !opts_unrelated.multi_recite_name,
+            "unrelated parent workspace must never hijack independent nested package formatting"
+        );
+
+        // 3. Malformed enclosing workspace manifest that claims a member must
+        //    surface its error, while leaving unrelated nested packages unaffected.
+        let bad_ws = tmp_base.join("bad-ws");
+        let claimed = bad_ws.join("crates").join("claimed");
+        let outsider = bad_ws.join("other").join("outsider");
+        for dir in [&claimed, &outsider] {
+            fs::create_dir_all(dir.join("src")).expect("create bad-ws child");
+            fs::write(dir.join("src").join("main.kk"), "x = 1\n").expect("write child main.kk");
+            fs::write(
+                dir.join(MANIFEST),
+                "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+            )
+            .expect("write child manifest");
+        }
+        fs::write(
+            bad_ws.join(MANIFEST),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[fmt]\nindent = 2\n",
+        )
+        .expect("write malformed workspace manifest");
+
+        let claimed_err =
+            Manifest::resolve_format_options_for_path(&claimed.join("src").join("main.kk"))
+                .expect_err("malformed workspace claiming member must surface error");
+        assert!(
+            claimed_err.contains("unknown `[fmt]` key"),
+            "unexpected error: {claimed_err}"
+        );
+
+        let outsider_opts =
+            Manifest::resolve_format_options_for_path(&outsider.join("src").join("main.kk"))
+                .expect("malformed unrelated parent workspace must not break outsider package");
+        assert!(!outsider_opts.multi_recite_name);
+
+        let _ = fs::remove_dir_all(&tmp_base);
     }
 }

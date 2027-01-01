@@ -37,7 +37,7 @@
         },
         {
           "name": "comment.line.semicolon.kikkoscript",
-          "match": ";.*$"
+          "match": ";;.*$"
         }
       ]
     },
@@ -94,7 +94,7 @@
         { "name": "string.quoted.single.regexp.kikkoscript", "match": "'(?:\\\\.|[^'\\\\])*'" },
         { "name": "string.quoted.double.regexp.kikkoscript", "match": "\"(?:\\\\.|[^\"\\\\])*\"" },
         { "name": "constant.other.character-class.regexp.kikkoscript", "match": "<-?\\[(?:\\\\.|[^\\]\\\\])*\\]>" },
-        { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";.*$" },
+        { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";;.*$" },
         { "name": "keyword.operator.regexp.kikkoscript", "match": "(?:&&|&|\\|\\||\\||~|:::|::|%%|%|<<|>>)" },
         { "name": "constant.other.symbol.regexp.kikkoscript", "match": "(?<!:):!?(?:ignorecase|sigspace|ratchet|ascii|token|rule|[irsa])(?![A-Za-z0-9_])" },
         {
@@ -176,7 +176,7 @@
             { "name": "string.quoted.single.regexp.kikkoscript", "match": "'(?:\\\\.|[^'\\\\])*'" },
             { "name": "string.quoted.double.regexp.kikkoscript", "match": "\"(?:\\\\.|[^\"\\\\])*\"" },
             { "name": "constant.other.character-class.regexp.kikkoscript", "match": "<-?\\[(?:\\\\.|[^\\]\\\\])*\\]>" },
-            { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";[^\\n/]*" },
+            { "name": "comment.line.semicolon.regexp.kikkoscript", "match": ";;[^\\n/]*" },
             { "name": "keyword.operator.regexp.kikkoscript", "match": "(?:&&|&|\\|\\||\\||~|:::|::|%%|%|<<|>>)" },
             { "name": "constant.other.symbol.regexp.kikkoscript", "match": "(?<!:):!?(?:ignorecase|sigspace|ratchet|ascii|token|rule|[irsa])(?![A-Za-z0-9_])" }
           ]
@@ -278,6 +278,14 @@
           "match": "(?<![A-Za-z0-9_-])(?:if|if-let|if-not|else|when|when-match|when-pipe|some-pipe|unless|comment|match|with|handle|handler|restart|on-restart|on-raise|on-warn|on-effect|raise|warn|defer|while|for|in|do|end)(?![A-Za-z0-9_-])"
         },
         {
+          "name": "keyword.control.kikkoscript",
+          "match": "(?<![A-Za-z0-9_.-])(?<!\\bmatch[ \\t])(?<!\\bmatch[ \\t]{2})cond(?=[ \\t]+do(?![A-Za-z0-9_-])[ \\t]+\\|)"
+        },
+        {
+          "name": "keyword.control.kikkoscript",
+          "match": "(?<![A-Za-z0-9_.-])(?<!\\bmatch[ \\t])(?<!\\bmatch[ \\t]{2})(?<!\\bif[ \\t])(?<!\\bif[ \\t]{2})(?<!\\bif-not[ \\t])(?<!\\bwhen[ \\t])(?<!\\bunless[ \\t])(?<!\\bwhile[ \\t])(?<!\\band[ \\t])(?<!\\bor[ \\t])(?<!\\bif[ \\t]not[ \\t])(?<!\\band[ \\t]not[ \\t])(?<!\\bor[ \\t]not[ \\t])cond(?=[ \\t]+do(?![A-Za-z0-9_-])[ \\t]*(?:;;.*)?$)"
+        },
+        {
           "name": "keyword.declaration.kikkoscript",
           "match": "(?<![A-Za-z0-9_-])(?:module|use|as|type|record|opaque|trait|impl|where|effect|can|grammar|actions|proto|multi|token|rule|regex|macro|quote|mut)(?![A-Za-z0-9_-])"
         },
@@ -317,7 +325,7 @@
     },
     "operators": {
       "name": "keyword.operator.kikkoscript",
-      "match": "(?:\\|\\?>|<&>|\\|>|->|=>|:=|==|!=|<=|>=|\\+\\+|\\*\\*|~~|\\.\\.\\$|\\$\\$|\\.\\.|::|[+\\-*/&|^~<>:=$])"
+      "match": "(?:\\|\\?>|\\|>|->|=>|:=|==|!=|<=|>=|\\+\\+|\\*\\*|~~|\\.\\.\\$|\\$\\$|\\.\\.|::|[+\\-*/&|^~<>:=$])"
     },
     "builtins": {
       "patterns": [

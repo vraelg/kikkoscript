@@ -152,14 +152,14 @@ std = module do
             is-sorted = coll -> match coll do
                 | [] -> true
                 | [first-item, ..rest-items] -> do
-                    go = prev remaining -> match remaining do
+                    scan = prev remaining -> match remaining do
                         | [] -> true
                         | [next-item, ..tail] -> match spec.compare prev next-item do
                             | GT -> false
-                            | _ -> go next-item tail
+                            | _ -> scan next-item tail
                         end
                     end
-                    go first-item rest-items
+                    scan first-item rest-items
                 end
             end
 

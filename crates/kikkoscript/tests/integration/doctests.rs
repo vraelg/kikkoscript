@@ -296,18 +296,20 @@ enum KkMultilineState {
     SingleQuote { quote: u8 },
 }
 
-/// Scans a KikkoScript source snippet for standalone line-start single-`;`
-/// comments (`trimmed.starts_with(';') && !trimmed.starts_with(";;")`),
-/// returning `true` when multi-line literal state finishes balanced.
+/// Scans a KikkoScript (`.kk`) or inert data (`.ii`) source snippet for
+/// prohibited single-`;` comments (both line-start `;` and trailing EOL
+/// `; comment`), enforcing uniform `;;`/`;;;`/`;;;;` comments while allowing
+/// inline `;` statement separators (`x = 1; y = 2`) in `.kk` files.
 ///
 /// Tracks multi-quote strings (`"""..."""`, `'''...'''`, arbitrary `N >= 3`),
 /// regular single/double-quoted strings, and Raku `<[...]>` character classes
-/// so `;` lines inside string literals or character classes are never flagged
-/// as false positives.
-fn check_kk_four_tier_comments(
+/// so `;` inside string literals or character classes is never flagged as a
+/// false positive.
+fn check_kk_uniform_semicolon_comments(
     label: &str,
     src: &str,
     base_line: usize,
+    is_ii: bool,
     violations: &mut Vec<String>,
 ) -> bool {
     let mut state: Option<KkMultilineState> = None;
@@ -367,8 +369,27 @@ fn check_kk_four_tier_comments(
                 None => {
                     let b = bytes[i];
                     if b == b';' {
-                        // Trailing end-of-line comment: ignore remainder of line.
-                        break;
+                        if bytes.get(i + 1) == Some(&b';') {
+                            // Uniform `;;` / `;;;` / `;;;;` comment: ignore remainder of line.
+                            break;
+                        }
+                        // Single `;`: strictly forbidden in `.ii`; in `.kk`, allow only
+                        // canonical inline statement separators (`stmt1; stmt2`), never
+                        // space-preceded trailing `; comment` or trailing EOL `;`.
+                        let preceded_by_ws =
+                            i == 0 || matches!(bytes[i - 1], b' ' | b'\t');
+                        let rest_blank = line[i + 1..].trim().is_empty();
+                        if is_ii || preceded_by_ws || rest_blank {
+                            violations.push(format!(
+                                "{}:{}: {}",
+                                label,
+                                base_line + idx,
+                                line.trim()
+                            ));
+                            break;
+                        }
+                        i += 1;
+                        continue;
                     }
                     if b == b'\\' {
                         i += 1;
@@ -377,7 +398,7 @@ fn check_kk_four_tier_comments(
                         }
                         continue;
                     }
-                    if b == b'<' {
+                    if !is_ii && b == b'<' {
                         let rest = &line[i..];
                         let cc_prefix = if rest.starts_with("<[") {
                             Some(2)
@@ -436,11 +457,12 @@ fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut 
             fence_char: u8,
             fence_len: usize,
         },
-        Kk {
+        Code {
             fence_char: u8,
             fence_len: usize,
             block_start_line: usize,
             compile_fail: bool,
+            is_ii: bool,
         },
     }
 
@@ -468,14 +490,16 @@ fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut 
                                 .filter(|s| !s.is_empty());
                             let first_tok = tokens.next();
                             let is_kk = matches!(first_tok, Some("kk" | "kikkoscript"));
-                            if is_kk {
+                            let is_ii = matches!(first_tok, Some("ii"));
+                            if is_kk || is_ii {
                                 let compile_fail = tokens
                                     .any(|t| matches!(t, "compile_fail" | "compile-fail"));
-                                mode = FenceMode::Kk {
+                                mode = FenceMode::Code {
                                     fence_char: first,
                                     fence_len: count,
                                     block_start_line: line_no + 1,
                                     compile_fail,
+                                    is_ii,
                                 };
                                 block_buf.clear();
                             } else {
@@ -500,23 +524,31 @@ fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut 
                     mode = FenceMode::None;
                 }
             }
-            FenceMode::Kk {
+            FenceMode::Code {
                 fence_char,
                 fence_len,
                 block_start_line,
                 compile_fail,
+                is_ii,
             } => {
                 let trimmed_all = line.trim();
                 let is_close = !trimmed_all.is_empty()
                     && trimmed_all.bytes().all(|b| b == fence_char)
                     && trimmed_all.len() >= fence_len;
                 if is_close {
-                    let balanced =
-                        check_kk_four_tier_comments(label, &block_buf, block_start_line, violations);
+                    let balanced = check_kk_uniform_semicolon_comments(
+                        label,
+                        &block_buf,
+                        block_start_line,
+                        is_ii,
+                        violations,
+                    );
                     if !compile_fail && !balanced {
                         violations.push(format!(
-                            "{}:{}: kk fence ended inside an unclosed string literal",
-                            label, block_start_line
+                            "{}:{}: {} fence ended inside an unclosed string literal",
+                            label,
+                            block_start_line,
+                            if is_ii { "ii" } else { "kk" }
                         ));
                     }
                     mode = FenceMode::None;
@@ -529,17 +561,26 @@ fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut 
         }
     }
 
-    if let FenceMode::Kk {
+    if let FenceMode::Code {
         block_start_line,
         compile_fail,
+        is_ii,
         ..
     } = mode
     {
-        let balanced = check_kk_four_tier_comments(label, &block_buf, block_start_line, violations);
+        let balanced = check_kk_uniform_semicolon_comments(
+            label,
+            &block_buf,
+            block_start_line,
+            is_ii,
+            violations,
+        );
         if !compile_fail && !balanced {
             violations.push(format!(
-                "{}:{}: unclosed kk fence ended inside an unclosed string literal",
-                label, block_start_line
+                "{}:{}: unclosed {} fence ended inside an unclosed string literal",
+                label,
+                block_start_line,
+                if is_ii { "ii" } else { "kk" }
             ));
         }
     }
@@ -547,14 +588,16 @@ fn check_markdown_kk_fences_four_tier(label: &str, text: &str, violations: &mut 
 
 #[test]
 fn invariant_clojure_four_tier_semicolon_comments_in_kk_files() {
-    // Self-check scanner edge cases: catches standalone single `;`, ignores
-    // `;;`/`;;;`/`;;;;`, trailing EOL `;`, multi-quote strings (N >= 3),
-    // nested 3-quote inside 4-quote, and Raku `<[...]>` char classes.
+    // Self-check scanner edge cases: enforces uniform `;;`/`;;;`/`;;;;`
+    // comments across `.kk` and `.ii`, bans standalone, indented, and trailing
+    // EOL single-`;` comments, permits inline `;` statement separators in `.kk`,
+    // and tracks multi-quote strings (N >= 3), nested 3-quote inside 4-quote,
+    // and Raku `<[...]>` char classes.
     let mut self_violations = Vec::new();
     let sample_ok = r#";;;; File header
 ;;; Decl doc
 ;; Standalone note
-x = 1 ; trailing note
+x = 1; y = 2 ;; trailing note
 tok = /^ <-[;"]>* ';' $/
 s3 = """
 ; inside triple double quotes
@@ -567,7 +610,7 @@ s4 = ''''
 ''''
 "#;
     assert!(
-        check_kk_four_tier_comments("<self-ok>", sample_ok, 1, &mut self_violations),
+        check_kk_uniform_semicolon_comments("<self-ok>", sample_ok, 1, false, &mut self_violations),
         "scanner must finish balanced on valid multi-line literals"
     );
     assert!(
@@ -576,18 +619,39 @@ s4 = ''''
         self_violations
     );
 
-    let sample_bad = "x = 1\n; bad standalone\n    ; bad indented\n";
+    let sample_bad = "x = 1\n; bad standalone\n    ; bad indented\ny = 2 ; bad trailing\nz = 3;\n";
     let mut bad_hits = Vec::new();
-    check_kk_four_tier_comments("<self-bad>", sample_bad, 1, &mut bad_hits);
+    check_kk_uniform_semicolon_comments("<self-bad>", sample_bad, 1, false, &mut bad_hits);
     assert_eq!(
         bad_hits.len(),
-        2,
-        "scanner must catch both standalone and indented single-semicolon lines"
+        4,
+        "scanner must catch standalone, indented, space-preceded trailing, and EOL single-semicolon lines: {:?}",
+        bad_hits
     );
 
-    // Markdown fence self-checks: outer 4-backtick non-kk fence enclosing a
-    // 3-backtick kk example must NOT toggle `in_kk`, while an unbalanced string
-    // inside a live (non-compile_fail) kk fence MUST record a violation.
+    // Markdown fence self-checks: `.ii` fences must also reject single-`;`
+    // comments (both standalone and inline), outer 4-backtick non-kk fences
+    // enclosing a 3-backtick kk example must NOT toggle scanning, and an
+    // unbalanced string inside a live (non-compile_fail) kk fence MUST fail.
+    let mut ii_bad_hits = Vec::new();
+    let ii_bad_md = "```ii\n; bad ii comment\n{ :a 1 ; bad inline }\n```\n";
+    check_markdown_kk_fences_four_tier("<self-ii-bad>", ii_bad_md, &mut ii_bad_hits);
+    assert_eq!(
+        ii_bad_hits.len(),
+        2,
+        "ii fence scanner must reject all single-semicolon comments: {:?}",
+        ii_bad_hits
+    );
+
+    let mut ii_ok_hits = Vec::new();
+    let ii_ok_md = "```ii\n;; valid ii comment\n{ :a \"; ok in string\" } ;; trailing ok\n```\n";
+    check_markdown_kk_fences_four_tier("<self-ii-ok>", ii_ok_md, &mut ii_ok_hits);
+    assert!(
+        ii_ok_hits.is_empty(),
+        "valid ii fence with ;; comments raised false positives: {:?}",
+        ii_ok_hits
+    );
+
     let mut nested_md_hits = Vec::new();
     let nested_md = "````markdown\n```kk\n; example inside markdown fence\n```\n````\n";
     check_markdown_kk_fences_four_tier("<self-nested-md>", nested_md, &mut nested_md_hits);
@@ -649,10 +713,10 @@ s4 = ''''
             .strip_prefix(workspace_root)
             .unwrap_or(path)
             .to_string_lossy();
-        let balanced = check_kk_four_tier_comments(&rel, &text, 1, &mut violations);
+        let balanced = check_kk_uniform_semicolon_comments(&rel, &text, 1, false, &mut violations);
         assert!(
             balanced,
-            "four-tier comment scanner ended inside unclosed literal in {}",
+            "uniform semicolon comment scanner ended inside unclosed literal in {}",
             rel
         );
     }
@@ -688,7 +752,7 @@ s4 = ''''
 
     assert!(
         violations.is_empty(),
-        "Clojure 4-tier semicolon comment invariant violated in {} location(s) (use `;;`, `;;;`, or `;;;;` for standalone lines; reserve single `;` for trailing EOL comments):\n{}",
+        "Uniform `;;`/`;;;`/`;;;;` semicolon comment invariant violated in {} location(s) (single `;` is a statement separator, never a comment):\n{}",
         violations.len(),
         violations.join("\n")
     );

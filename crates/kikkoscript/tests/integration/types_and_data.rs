@@ -525,33 +525,33 @@ fn inline_type_annotations_records_functions_and_effects() {
     use kikkoscript::{compile_with_prelude_checked, typecheck, typecheck_with_prelude};
 
     let src = r#"
-; Variable, mutable variable, expression ascription, and parameter annotations
+;; Variable, mutable variable, expression ascription, and parameter annotations
 answer :: Int = (40 + 2) :: Int
 mut counter :: Int = 0
 counter := counter + 1
 
-; Parameter + return annotations with polymorphic type variables (`a`, `b`)
+;; Parameter + return annotations with polymorphic type variables (`a`, `b`)
 swap-pair = (x :: a, y :: b) -> (y, x) :: (b, a)
 
 record User-Info = { name :: String, age :: Int, active :: Bool }
 record Point = { x :: Int, y :: Int }
 
-; Open structural record annotation `{ name :: String, .. }` accepts extra fields.
+;; Open structural record annotation `{ name :: String, .. }` accepts extra fields.
 greet = (user :: { name :: String, .. }) -> "Hi, " ~ user.name
 
-; Nominal record annotation `Point` and open record annotation `{ x :: Int, .. }`
+;; Nominal record annotation `Point` and open record annotation `{ x :: Int, .. }`
 origin :: Point = Point { x = 0, y = 0 }
 origin-open :: { x :: Int, .. } = Point { x = 0, y = 0 }
 
-; Higher-order function parameter annotation + effect row annotation
+;; Higher-order function parameter annotation + effect row annotation
 apply-twice = (f :: (Int -> Int), n :: Int) -> f (f n)
 safe-run = (f :: (() -> Int can Condition)) -> with-default 0 f
 
-; Unparenthesized typed parameter (`x :: Int -> ...`) & recursive signature annotation
+;; Unparenthesized typed parameter (`x :: Int -> ...`) & recursive signature annotation
 inc = x :: Int -> x + 1
 fact :: (Int -> Int) = n -> if n <= 1 do 1 else n * fact (n - 1) end
 
-; Block containing a single annotated binding
+;; Block containing a single annotated binding
 from-block = do
     inner :: Int = 7
     inc inner
@@ -670,19 +670,19 @@ record Server-Cfg = { host :: String, port :: Int, tls :: Bool }
 user = User { name = "Ada", age = 36 }
 older = User { ..user, age = user.age + 1 }
 
-; Aliased record update preserves original immutably (CoW copy)
+;; Aliased record update preserves original immutably (CoW copy)
 cfg = Server-Cfg { host = "localhost", port = 8080, tls = false }
 prod = Server-Cfg { ..cfg, port = 443, tls = true }
 
-; Branch liveness: `xs` moved in BOTH branches when dead after `if`,
-; and preserved in BOTH branches when live after `if`.
+;; Branch liveness: `xs` moved in BOTH branches when dead after `if`,
+;; and preserved in BOTH branches when live after `if`.
 pick = (flag, xs) -> if flag do [..xs, 1] else [..xs, 2] end
 keep = (flag, xs) -> do
     next = if flag do [..xs, 1] else [..xs, 2] end
     (xs, next)
 end
 
-; `mut` kill-set Vaporization: each `:=` kills previous `s`, moving `s` in-place.
+;; `mut` kill-set Vaporization: each `:=` kills previous `s`, moving `s` in-place.
 mut s = "kikko"
 s := s ~ "-"
 s := s ~ "script"
@@ -974,7 +974,7 @@ fn immutable_maps_and_sets_vaporized_structural_eq_and_inject() {
     use kikkoscript::{compile_with_prelude_checked, typecheck, Host};
 
     let src = r#"
-; 1. Immutable Maps with inline type annotations & aliasing CoW safety
+;; 1. Immutable Maps with inline type annotations & aliasing CoW safety
 m1 :: Map[String, Int] = map-from [("a", 1), ("b", 2)]
 m2 = map-assoc "c" 3 m1
 m3 = map-dissoc "a" m2
@@ -983,12 +983,12 @@ m5 = m4 |> map-update "b" 0 (n -> n + 5)
 m6 = m5 |> select-keys ["b", "d", "missing"]
 m7 = m5 |> map-filter (_ v -> v >= 10)
 
-; Compound structural keys (tuples & records) with universal structural equality.
+;; Compound structural keys (tuples & records) with universal structural equality.
 coord-a = map-assoc (1, "north") 100 (map-empty ())
 coord-b = map-from [((1, "north"), 100)]
 same-coord-map = coord-a == coord-b
 
-; 2. Immutable Sets with algebraic set operations & structural equality
+;; 2. Immutable Sets with algebraic set operations & structural equality
 s1 :: Set[Int] = set-from [3, 1, 2, 2, 3]
 s2 = set-conj 4 s1
 s3 = set-disj 1 s2
@@ -997,7 +997,7 @@ s-union = s3 |> set-union s-other
 s-inter = set-intersect s3 s-other
 s-diff = s3 |> set-diff s-other
 
-; 3. Vaporized scale test: 5,000-entry Map and 5,000-element Set built via TCO
+;; 3. Vaporized scale test: 5,000-entry Map and 5,000-element Set built via TCO
 build-map = (n, acc) -> if n == 0 do
     acc
 else
@@ -1012,7 +1012,7 @@ else
 end
 big-set = build-set (5000, set-empty ())
 
-; 4. Built-ins are 100% shadowable inside lexical closure scopes
+;; 4. Built-ins are 100% shadowable inside lexical closure scopes
 shadowed = (() -> do
     map-count = n -> n + 100
     map-count 5
@@ -1210,13 +1210,13 @@ fn static_traits_dictionary_elaboration_coherence_lifecycle_and_record_dicts() {
     //    inferred context reduction, self-recursive constrained functions,
     //    nested constrained scopes, higher-order `map`, and lexical `mod`/`use`.
     let src = r#"
-; Option A: explicit plain record-of-functions dictionary (zero magic)
+;; Option A: explicit plain record-of-functions dictionary (zero magic)
 record Int-Renderer = { render :: Int -> String }
 render-with = (dict, x) -> "<" ~ dict.render x ~ ">"
 int-renderer = Int-Renderer { render = n -> "raw:" ~ to-string n }
 opt-a = render-with (int-renderer, 7)
 
-; Option B: static single-parameter traits + constrained impls
+;; Option B: static single-parameter traits + constrained impls
 type Tree[a] =
     | Leaf a
     | Branch List[Tree[a]]
@@ -1240,17 +1240,17 @@ end
 
 use fmt-mod.{Describe, describe, shout-mod}
 
-; Built-in function used directly as trait method implementation
+;; Built-in function used directly as trait method implementation
 impl Describe for Bool = do
     describe = to-string
 end
 
-; Constrained impl for lists
+;; Constrained impl for lists
 impl Describe[a] => Describe for List[a] = do
     describe = xs -> "[" ~ str-join ", " (map describe xs) ~ "]"
 end
 
-; Recursive constrained impl over a parametric ADT
+;; Recursive constrained impl over a parametric ADT
 impl Describe[a] => Describe for Tree[a] = do
     describe = node -> match node do
         | Leaf v -> "Leaf(" ~ describe v ~ ")"
@@ -1258,22 +1258,22 @@ impl Describe[a] => Describe for Tree[a] = do
     end
 end
 
-; Multi-constraint impl over tuples
+;; Multi-constraint impl over tuples
 impl (Describe[a], Describe[b]) => Describe for (a, b) = do
     describe = (x, y) -> "(" ~ describe x ~ ", " ~ describe y ~ ")"
 end
 
-; Explicit constrained type annotation
+;; Explicit constrained type annotation
 banner :: (Describe[a] => a -> String) = x -> "<<" ~ describe x ~ ">>"
 
-; Inferred constrained function with context reduction (`Describe[List[a]]` -> `Describe[a]`)
+;; Inferred constrained function with context reduction (`Describe[List[a]]` -> `Describe[a]`)
 wrap-desc = x -> describe [x]
 
-; Directly self-recursive constrained polymorphic function
+;; Directly self-recursive constrained polymorphic function
 repeat-desc = (n, x) ->
     if n <= 1 do describe x else describe x ~ "|" ~ repeat-desc (n - 1, x) end
 
-; Nested constrained function referencing both outer and inner dictionaries
+;; Nested constrained function referencing both outer and inner dictionaries
 outer-inner = x -> do
     inner = y -> describe x ~ ":" ~ describe y
     inner true
@@ -1462,7 +1462,7 @@ boot ()
 #[test]
 fn math_bitwise_record_map_bridges_and_data_selectors() {
     let src = r#"
-; 1. Core math, conversions & bitwise ops
+;; 1. Core math, conversions & bitwise ops
 a = abs (-42)
 b = min 9 3
 c = max 2.5 7.5
@@ -1486,7 +1486,7 @@ bw = (
     bit-not 0,
 )
 
-; 2. Record <-> Map bridges & Clojure 1.13-style data-driven `std.map.{ select, select-all }`
+;; 2. Record <-> Map bridges & Clojure 1.13-style data-driven `std.map.{ select, select-all }`
 use std.map.{ select, select-all }
 record Cfg-Rec = { host :: String, user :: String }
 cfg-rec = Cfg-Rec { host = "localhost", user = "admin" }
@@ -1582,7 +1582,7 @@ fn exact_rat_bytes_and_dense_f64_arrays() {
     assert!(std::mem::size_of::<Data>() <= 32);
 
     let src = r#"
-; 1. Exact rational arithmetic (`Rat`): Raku-style decimals (`0.1`) and `rat n d` constructor.
+;; 1. Exact rational arithmetic (`Rat`): Raku-style decimals (`0.1`) and `rat n d` constructor.
 a :: Rat = 0.1
 b :: Rat = rat 2 10
 dyn-n = 1
@@ -1597,7 +1597,7 @@ zero-recovered = handle (rat 1 0) with do
     | raise :std/zero-div _ -> rat-from-int 0
 end
 
-; 2. Immutable `Bytes` with binary framing, hex, XOR, UTF-8, and Vaporized `++`
+;; 2. Immutable `Bytes` with binary framing, hex, XOR, UTF-8, and Vaporized `++`
 hdr :: Bytes = bytes-write-u32-be 0x12345678
 body = bytes-from-str "hi"
 frame = hdr ++ body
@@ -1618,7 +1618,7 @@ b-acc := bytes-push 66 b-acc
 b-acc := bytes-set 1 90 b-acc
 b-mut-str = bytes-to-str b-acc
 
-; 3. Dense contiguous `F64Array`
+;; 3. Dense contiguous `F64Array`
 v1 :: F64Array = f64-from-list [1.0, 2.0, 3.0]
 v2 = f64-scale 2.0 v1
 v3 = f64-add v1 v2
@@ -1818,11 +1818,11 @@ base = Server-Cfg {
 }
 final-cfg = base |> with-tls |> with-metrics |> with-firewall
 
-; Projecting fields into a record with a DIFFERENT port type preserves untouched fields
+;; Projecting fields into a record with a DIFFERENT port type preserves untouched fields
 retype-port = r -> Str-Port-Cfg { host = r.host, port = to-string r.port, workers = r.workers }
 str-cfg = retype-port base
 
-; Conditional branch `if flag do Tagged { ..r, tag = "yes" } else r end` requires `r :: Tagged`
+;; Conditional branch `if flag do Tagged { ..r, tag = "yes" } else r end` requires `r :: Tagged`
 maybe-tag = (flag, r) -> if flag do Tagged { ..r, tag = "yes" } else r end
 tagged = maybe-tag (true, Tagged { tag = "init", id = 1 })
 
@@ -2041,7 +2041,7 @@ f5 1
 #[test]
 fn u64_wrapping_arithmetic_and_binary_type_predicates() {
     let src = r#"
-; Wrapping u64 arithmetic over 64-bit bit patterns (e.g. XitDB hashes & offsets)
+;; Wrapping u64 arithmetic over 64-bit bit patterns (e.g. XitDB hashes & offsets)
 max-u64 = -1
 wrapped = u64-add max-u64 1
 underflowed = u64-sub 0 1
@@ -2797,23 +2797,23 @@ matched = Some 7 |> (opt -> match opt do
     | None   -> 0
 end)
 
-; Macro expansion & quote hygiene with pure `|>`
+;; Macro expansion & quote hygiene with pure `|>`
 macro pipe-inc = [expr] -> quote do ($expr) |> inc end
 mac-res = pipe-inc 41
 
-; Castagna literal singleton precision preserved across pure `|>`
+;; Castagna literal singleton precision preserved across pure `|>`
 eq-a :: ("a", "a") -> true
 eq-a :: ("a", String & not "a") -> false
 eq-a = (x, y) -> x == y
 lit-pipe :: true = "a" |> (s -> eq-a (s, "a"))
 
-; Module top-level pipes must not leak synthetic temps as exports
+;; Module top-level pipes must not leak synthetic temps as exports
 m = module do
     @pub { exported }
     exported = [1, 2, 3] |> map inc
 end
 
-; Unparenthesized lambda body containing `|>` chain (including inside tuples)
+;; Unparenthesized lambda body containing `|>` chain (including inside tuples)
 pipe-fn = xs -> xs |> filter is-even |> map inc
 (fn-a, fn-b) = (x -> x |> inc, y -> y |> dec)
 fn-pipe-res = (pipe-fn [1, 2, 3, 4], fn-a 9, fn-b 9)
@@ -2972,7 +2972,7 @@ match-in-else-if = x ->
 mut hit = 0
 if true do hit := 1 end
 
-; Branch-scoped `defer` runs on exit of the taken `if` branch
+;; Branch-scoped `defer` runs on exit of the taken `if` branch
 mut defer-log = []
 _ = if true do
     defer (defer-log := [..defer-log, :then-defer])
@@ -2984,16 +2984,16 @@ else
 end
 defer-log := [..defer-log, :after]
 
-; `then` is an ordinary identifier and record key; `.else` remains a legal field access
+;; `then` is an ordinary identifier and record key; `.else` remains a legal field access
 then = 41
 rec = Kw-Rec { cond = true, then = then, else = 99 }
 rec-cond = if (Ok-Rec { ok = true }).ok do rec.then + 1 else rec.else end
 else-field = if false do rec.then else rec.else end
 
-; Inline macros in `if` condition and branches
+;; Inline macros in `if` condition and branches
 mac-if = (a, b, c, d, e) -> if if-not a false b do if-not c d true else if-not e true false end
 
-; Unary minus, pipes, binary ops, and lambdas directly inside branches
+;; Unary minus, pipes, binary ops, and lambdas directly inside branches
 neg-branch = c -> if c do -1 else -2 end
 pipe-branch = c -> if c do [1, 2] |> map inc else [0] end
 lam-branch = c -> if c do x -> x + 1 else x -> x - 1 end
@@ -3123,29 +3123,29 @@ in-expr = (if true do 10 else 20 end) + 5 + if false do 1 else 2 end
     //    narrowing, short-circuiting, multi-line continuations, record keys &
     //    field accesses, macro quote hygiene, and prefix-usage diagnostics.
     let logic_src = r#"
-; Precedence: `and` binds tighter than `or`, comparisons & `|>` bind tighter than `and`
+;; Precedence: `and` binds tighter than `or`, comparisons & `|>` bind tighter than `and`
 prec-1 = true or false and false
 prec-2 = false and true or true
 prec-3 = [1, 2, 3] |> any is-even and [2, 4] |> all is-even
 prec-4 = not false and not false
 prec-5 = 5 > 0 and -5 < 0
 
-; Contract `where` predicate with zero extra parens
+;; Contract `where` predicate with zero extra parens
 type Port = Int where n -> n >= 1 and n <= 65535
 ok-port :: Port = 443
 
-; Multi-line leading and trailing `and` / `or`
+;; Multi-line leading and trailing `and` / `or`
 ml-lead = n -> n >= 1
     and n <= 65535
     and n != 8080
 ml-trail = n -> n == 80 or
     n == 443
 
-; Short-circuiting (must never evaluate division by zero)
+;; Short-circuiting (must never evaluate division by zero)
 sc-and = false and (1 / 0 == 0)
 sc-or = true or (1 / 0 == 0)
 
-; Chained occurrence narrowing through right-associative `and` and `or`
+;; Chained occurrence narrowing through right-associative `and` and `or`
 narrow-and = (x :: Int | String) ->
     if is-string x and str-len x > 0 and str-starts-with "k" x do
         str-len x
@@ -3155,12 +3155,12 @@ narrow-and = (x :: Int | String) ->
 narrow-or = (x :: Int | String) ->
     not (is-string x) or str-len x == 0 or str-starts-with "k" x
 
-; `and` / `or` remain legal as record keys and field accesses
+;; `and` / `or` remain legal as record keys and field accesses
 record Logic-Flags = { and :: Bool, or :: Bool }
 flags = Logic-Flags { and = true, or = false }
 flag-res = flags.and and not flags.or
 
-; Hygienic `quote` preserves `and` / `or` without alpha-renaming
+;; Hygienic `quote` preserves `and` / `or` without alpha-renaming
 macro both-pos = [a, b] -> quote do $a > 0 and $b > 0 end
 mac-and = both-pos 3 4
 
@@ -3259,18 +3259,18 @@ add-opt-l = (Some x) y -> x + y
 add-opt-r = x (Some y) -> x + y
 unwrap-single = Some x -> x
 
-; First-class partial application of prelude functions AND VM builtins
+;; First-class partial application of prelude functions AND VM builtins
 double-all = map (n -> n * 2)
 split-csv = str-split ','
 with-host = map-assoc 'host' 'kikko.local'
 clamp-pct = clamp 0 100
 mask-digits = regex-replace (/:r <digit>+/) 'X'
 
-; Partial application of a Condition-raising builtin is PURE until saturated
+;; Partial application of a Condition-raising builtin is PURE until saturated
 pure-partial :: (Bytes -> Bytes can Condition) = bytes-set 0 65
 bs-updated = pure-partial (bytes-from-str 'hi')
 
-; Zero-`_` curried data-last pipelines
+;; Zero-`_` curried data-last pipelines
 nums-res = [1, 2, 3, 4, 5, 6]
     |> filter is-even
     |> double-all
@@ -3398,14 +3398,14 @@ redact-secret = Api-Cfg { host, .. } -> Redacted-Api { secret = "REDACTED", host
 cfg = Db-Cfg { secret = "tok-99", host = "db.local", port = 5432, tls = true }
 redacted = redact-secret (Api-Cfg { secret = 12345, host = "api.local" })
 
-; Explicit rename + punning + discard `..` in let binding
+;; Explicit rename + punning + discard `..` in let binding
 Db-Cfg { host = h, port, .. } = cfg
 
-; Open map stripping with `map-dissoc`
+;; Open map stripping with `map-dissoc`
 open-cfg = { :db/secret "tok-99", :db/host "db.local", :db/port "5432" }
 pub-map = map-dissoc :db/secret open-cfg
 
-; Fallible `match` over a Hybrid B union with `Name { field, .. }`
+;; Fallible `match` over a Hybrid B union with `Name { field, .. }`
 type Payload = Int | Tagged-Payload | Raw-Payload
 
 describe :: (Payload -> String) = p -> match p do
@@ -3495,17 +3495,17 @@ record Db-Endpoint = { host :: String, port :: Int }
 record User-Db = { name :: String, active :: Bool, db :: Db-Endpoint }
 record Port-Host = { port :: Int, host :: String }
 
-; 1. Postfix whole-pattern aliases (`pattern as name`) across `=`, `mut`, `:=`, lambdas, and `match`
+;; 1. Postfix whole-pattern aliases (`pattern as name`) across `=`, `mut`, `:=`, lambdas, and `match`
 Db-Cfg { secret, host = cfg-host, .. } as cfg = Db-Cfg { secret = 'tok', host = 'db.local', port = 5432 }
 [head, ..tail] as xs = [10, 20, 30]
 (p0, p1) as pair = ('a', 'b')
 Ok unwrapped as res = Ok 42
 
-; Nested record alias + lambda parameter alias
+;; Nested record alias + lambda parameter alias
 audit = Db-Cfg { host, port, .. } as whole -> "${whole.host}:${port}"
 audit-res = audit cfg
 
-; Hybrid B union match + occurrence narrowing + Maranget exhaustiveness with `as`
+;; Hybrid B union match + occurrence narrowing + Maranget exhaustiveness with `as`
 type Event = Int | Tag-Event | List[Int]
 
 describe-event :: (Event -> String) = ev -> match ev do
@@ -3515,11 +3515,11 @@ describe-event :: (Event -> String) = ev -> match ev do
     | n                              -> "int:${n}"
 end
 
-; `mut` whole-pattern alias + `:=` reassignment
+;; `mut` whole-pattern alias + `:=` reassignment
 mut (lo, hi) as whole-pair = (1, 9)
 (lo, hi) as whole-pair := (hi, lo)
 
-; 2. Field-accessor sections (`.field` and chained `.a.b`) in pipelines and direct calls
+;; 2. Field-accessor sections (`.field` and chained `.a.b`) in pipelines and direct calls
 users = [
     User-Db { name = 'Ada', active = true, db = Db-Endpoint { host = 'db1', port = 5432 } },
     User-Db { name = 'Bob', active = false, db = Db-Endpoint { host = 'db2', port = 5433 } },
@@ -3531,7 +3531,7 @@ direct-host = .db.host (first users)
 standalone = .port
 standalone-res = standalone (Port-Host { port = 8080, host = 'x' })
 
-; 3. Clean `trait Name[a] do ... end` + `impl Trait for Type [where Constraint] do ... end` syntax
+;; 3. Clean `trait Name[a] do ... end` + `impl Trait for Type [where Constraint] do ... end` syntax
 fmt = module do
     @pub { Show, show }
     trait Show[a] do
@@ -3787,16 +3787,16 @@ impl Render for (a, b) can (Audit, ..e) where (Render[a] can e, Render[b] can e)
     end
 end
 
-; Unannotated inferred polymorphic function: infers `Render[a] can e => List[a] -> List[String] can e`
+;; Unannotated inferred polymorphic function: infers `Render[a] can e => List[a] -> List[String] can e`
 render-all = xs -> map render xs
 
-; Explicitly annotated polymorphic function
+;; Explicitly annotated polymorphic function
 render-all-ann :: Render[a] can e => List[a] -> List[String] can e = xs -> map render xs
 
-; Pure-only constrained function (`Render[a]` with no `can` requires pure impls)
+;; Pure-only constrained function (`Render[a]` with no `can` requires pure impls)
 pure-render-all :: Render[a] => List[a] -> List[String] = xs -> map render xs
 
-; Mixed-effect inferred function
+;; Mixed-effect inferred function
 log-render = x -> do
     _ = Audit ()
     render x
@@ -4388,7 +4388,7 @@ impl Check-With for [a -> Bool can e, a] can e do
     check-with = (pred, x) -> pred x
 end
 
-; Type applications: unions inside brackets, wildcards, nested List[List[Token-Tree]], Map, Set
+;; Type applications: unions inside brackets, wildcards, nested List[List[Token-Tree]], Map, Set
 opt-union :: Option[Int | String] = Some 42
 res-wild :: Result[Int, _] = Ok 7
 nested-tokens :: List[List[Token-Tree]] = []
@@ -4401,7 +4401,7 @@ sp :: Secret-Pair[String, Bool] = make-pair ("hi", true)
 flag :: Unit-Flag = Flag-On
 pt :: Plain-Tag = Plain-Tag { name = "t" }
 
-; Stacked overload signatures and union types work seamlessly alongside List[a]
+;; Stacked overload signatures and union types work seamlessly alongside List[a]
 overloaded :: Int -> Int
 overloaded :: String -> Int
 overloaded = x -> match x do
@@ -4534,20 +4534,20 @@ fn wave11a1_prelude_list_verbs_token_tree_contract_and_macro_dedup() {
     // 1. Orthogonal list verbs: `list-last`, `list-get-or`, and `list-update`
     //    (in-bounds, negative, OOB, empty, CoW aliasing, pure, and effect-polymorphic).
     let list_verbs_src = r#"
-; `list-last`
+;; `list-last`
 last-empty = list-last []
 last-one = list-last [42]
 last-many = [10, 20, 30] |> list-last
 last-chained = [[1, 2], [3, 4]] |> list-last |?> list-last |> option-or 0
 
-; `list-get-or`
+;; `list-get-or`
 get-hit = list-get-or 1 99 [10, 20, 30]
 get-neg = list-get-or (-1) 99 [10, 20, 30]
 get-oob = list-get-or 5 99 [10, 20, 30]
 get-empty = list-get-or 0 99 []
 get-curried = [7, 8, 9] |> list-get-or 2 0
 
-; `list-update` pure, bounds, callback skipped on OOB/negative, CoW aliasing safety
+;; `list-update` pure, bounds, callback skipped on OOB/negative, CoW aliasing safety
 orig = [1, 2, 3]
 upd-ok = orig |> list-update 1 (n -> n * 10)
 mut oob-calls = 0
@@ -4561,7 +4561,7 @@ upd-neg = orig |> list-update (-1) (n -> do
 end)
 upd-empty = ([] :: List[Int]) |> list-update 0 inc
 
-; `list-update` effect-polymorphic callback (custom effect + advisory warning)
+;; `list-update` effect-polymorphic callback (custom effect + advisory warning)
 effect Delta
 eff-upd = do
     on-effect k do
@@ -4696,7 +4696,7 @@ end
     // 4. `when-pipe` and `some-pipe` with all 4 `Op*` variants (`Op`, `Op-Tight`, `Op-Prefix`,
     //    `Op-Postfix`), plus `if-let` / `when-match` edge cases (`rec.else` field, guards, errors).
     let macro_ops_src = r#"
-; Surface spacing variants on `when-pipe` and `some-pipe`
+;; Surface spacing variants on `when-pipe` and `some-pipe`
 r-spaced = when-pipe [1, 2, 3, 4] do
     | true -> filter is-even
     | false -> map (x -> x * 100)
@@ -4712,7 +4712,7 @@ r-some = some-pipe (Some 5) do
     | n -> Some (n * 2)
 end
 
-; Macro-generated `when-pipe` exercising all four `Op*` constructors directly
+;; Macro-generated `when-pipe` exercising all four `Op*` constructors directly
 macro emit-all-op-when-pipe = [init] -> Form [
     Iden "when-pipe",
     init,
@@ -4736,7 +4736,7 @@ macro emit-all-op-some-pipe = [init] -> Form [
 r-all-ops-when = emit-all-op-when-pipe [10, 20]
 r-all-ops-some = emit-all-op-some-pipe (Some 1)
 
-; `rec.else` (`Op-Tight "."`) and `.else` (`Op-Prefix "."`) inside `if-let` / `when-match` must not split as `else`
+;; `rec.else` (`Op-Tight "."`) and `.else` (`Op-Prefix "."`) inside `if-let` / `when-match` must not split as `else`
 record Kw-Field = { else :: Int }
 r-dot-if-let = if-let box = Some (Kw-Field { else = 77 }) do box.else else 0 end
 r-prefix-dot-if-let = if-let boxes = Some [Kw-Field { else = 33 }] do map .else boxes else [] end

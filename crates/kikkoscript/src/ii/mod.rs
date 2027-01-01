@@ -1645,7 +1645,7 @@ mod tests {
     #[test]
     fn no_std_core_ii_roundtrip() {
         let doc = r#"
-; Header comment
+;; Header comment
 {
     :db/host "127.0.0.1",
     :db/port 5432,
@@ -1699,11 +1699,17 @@ mod tests {
 
         // Comment-preserving formatter is idempotent and semantically identical.
         let formatted = format(doc).expect("format ii");
-        assert!(formatted.contains("; Header comment"));
+        assert!(formatted.contains(";; Header comment"));
         assert!(formatted.contains("#_"));
         assert!(formatted.contains(":db/host"));
         assert_eq!(format(&formatted).unwrap(), formatted);
         assert_eq!(parse(&formatted).unwrap(), val);
+
+        // Single-semicolon comments are rejected uniformly in `.ii`.
+        assert!(parse("; single semi\n1").is_err());
+        assert!(format("; single semi\n1").is_err());
+        assert!(parse(";; double\n;;; triple\n;;;; quad\n1").is_ok());
+        assert!(format(";; double\n;;; triple\n;;;; quad\n1").is_ok());
 
         // Data round-trip preserves exact structure.
         let data = val.to_ii_data();

@@ -127,7 +127,7 @@ impl<'a> RxParser<'a> {
     }
 
     /// Parses zero or more consecutive inline regex adverbs (`:a`, `:!a`,
-    /// `:a:i`, `:a :!i`, etc., separated by optional whitespace and `;` comments)
+    /// `:a:i`, `:a :!i`, etc., separated by optional whitespace and `;;` comments)
     /// into `flags`. Returns `Ok(true)` if at least one adverb was consumed.
     fn parse_inline_adverbs(&mut self, flags: &mut RegexFlags) -> Result<bool, String> {
         let mut had_any = false;
@@ -1636,8 +1636,8 @@ pub(super) fn skip_ws_and_comments_from(src: &str, mut pos: usize) -> usize {
                 break;
             }
         }
-        if pos < bytes.len() && bytes[pos] == b';' {
-            pos += 1;
+        if pos + 1 < bytes.len() && bytes[pos] == b';' && bytes[pos + 1] == b';' {
+            pos += 2;
             while pos < bytes.len() && bytes[pos] != b'\n' {
                 pos += 1;
             }
@@ -1688,7 +1688,7 @@ pub(super) fn try_parse_one_adverb(
 }
 
 /// Folds zero or more leading inline regex adverbs (`:a`, `:!a`, `:a:i`,
-/// `:a :!i`, etc., skipping leading whitespace and `;` comments) into `base_flags`.
+/// `:a :!i`, etc., skipping leading whitespace and `;;` comments) into `base_flags`.
 ///
 /// When at least one leading adverb is folded, the returned pattern slice starts
 /// after the folded adverbs and any immediately following whitespace/comments;

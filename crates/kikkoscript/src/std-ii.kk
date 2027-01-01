@@ -4,7 +4,7 @@
 ;;;; ADT types). Backed by `#![no_std]` native `.ii` builtins (`ii-parse`,
 ;;;; `ii-stringify`, `ii-stringify-pretty`, `ii-try-stringify`,
 ;;;; `ii-try-stringify-pretty`, `ii-format`) and lossless JSON interop
-;;;; (`from-json`, `to-json`), supporting `;` line comments, `true`/`false`,
+;;;; (`from-json`, `to-json`), supporting `;;` line comments, `true`/`false`,
 ;;;; exact `Rat` decimals (`0.1`), `'raw'` strings, Raku-tier `"""..."""` /
 ;;;; `'''...'''` dedenting heredocs, `:ns/kw` keywords, `[...]` lists,
 ;;;; `{ :k v }` maps, `#{...}` sets, `#_` discard,
@@ -64,7 +64,7 @@ std = module do
         try-stringify-pretty = val -> ii-try-stringify-pretty val
 
         ;;; Formats an inert `.ii` document in canonical 4-space style while
-        ;;; preserving `;` comments, `#_` discards, and
+        ;;; preserving `;;` comments, `#_` discards, and
         ;;; literal spellings.
         format :: String -> Result[String, String]
         format = input -> ii-format input
@@ -293,14 +293,14 @@ std = module do
                 end
                 | _ -> None
             end
-            go = remaining cur -> match remaining do
+            walk = remaining cur -> match remaining do
                 | [] -> Some cur
                 | [k, ..more] -> match step k cur do
-                    | Some next -> go more next
+                    | Some next -> walk more next
                     | None -> None
                 end
             end
-            go path val
+            walk path val
         end
 
         ;;; Extracts a `Bool` from `II-Bool`.

@@ -332,12 +332,22 @@ impl<'a> IIParser<'a> {
                     }
                 }
                 b';' => {
-                    ws_acc += 1;
-                    if ws_acc == 64 {
-                        self.charge_steps(64)?;
-                        ws_acc = 0;
+                    if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b';' {
+                        ws_acc += 1;
+                        if ws_acc == 64 {
+                            self.charge_steps(64)?;
+                            ws_acc = 0;
+                        }
+                        self.pos = self.scan_comment_end(self.pos + 2)?;
+                    } else {
+                        if ws_acc > 0 {
+                            self.charge_steps(ws_acc)?;
+                        }
+                        return Err(self.syntax_at(
+                            self.pos,
+                            "Unexpected `;` in `.ii` document (comments start with `;;`, `;;;`, or `;;;;`)",
+                        ));
                     }
-                    self.pos = self.scan_comment_end(self.pos + 1)?;
                 }
                 _ => break,
             }
@@ -441,12 +451,22 @@ impl<'a> IIParser<'a> {
                     }
                 }
                 b';' => {
-                    ws_acc += 1;
-                    if ws_acc == 64 {
-                        self.charge_steps(64)?;
-                        ws_acc = 0;
+                    if scan + 1 < self.bytes.len() && self.bytes[scan + 1] == b';' {
+                        ws_acc += 1;
+                        if ws_acc == 64 {
+                            self.charge_steps(64)?;
+                            ws_acc = 0;
+                        }
+                        scan = self.scan_comment_end(scan + 2)?;
+                    } else {
+                        if ws_acc > 0 {
+                            self.charge_steps(ws_acc)?;
+                        }
+                        return Err(self.syntax_at(
+                            scan,
+                            "Unexpected `;` in `.ii` document (comments start with `;;`, `;;;`, or `;;;;`)",
+                        ));
                     }
-                    scan = self.scan_comment_end(scan + 1)?;
                 }
                 b'=' => {
                     if ws_acc > 0 {

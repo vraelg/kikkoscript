@@ -477,8 +477,17 @@ std = module do
 
         ;; Pure Howard Hinnant civil-from-days UTC ISO-8601 formatter (zero `mut`).
         pad2 = n -> if n < 10 do "0${n}" else to-string n end
-        pad3 = n -> if n < 10 do "00${n}" else if n < 100 do "0${n}" else to-string n end
-        pad4 = n -> if n < 10 do "000${n}" else if n < 100 do "00${n}" else if n < 1000 do "0${n}" else to-string n end
+        pad3 = n -> cond do
+            | n < 10 -> "00${n}"
+            | n < 100 -> "0${n}"
+            | else -> to-string n
+        end
+        pad4 = n -> cond do
+            | n < 10 -> "000${n}"
+            | n < 100 -> "00${n}"
+            | n < 1000 -> "0${n}"
+            | else -> to-string n
+        end
 
         ;;; Formats Unix epoch milliseconds `epoch-ms` as a UTC RFC 3339 / ISO-8601
         ;;; timestamp (`"YYYY-MM-DDTHH:MM:SS.sssZ"`), purely with zero `mut`.

@@ -486,7 +486,7 @@ impl Unifier {
                 Ok(res)
             }
             TypeExpr::InferIntersection => Err(Syntax::error(
-                "`<&>` is only allowed as a standalone function signature above pattern-matching equations (e.g. `f :: <&>`)",
+                "`multi` is only allowed as a standalone function declaration header above `| pat -> body` clauses (e.g. `f :: multi`)",
                 &te.span,
             )),
             TypeExpr::Constrained {

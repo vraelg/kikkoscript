@@ -189,7 +189,7 @@ b = f (true, 2, 3)
 #[test]
 fn tuple_index_constraint_backtracking_in_traits_and_unions() {
     let src = r#"
-; Union / intersection resolution with speculative rollback + deferred tuple projection
+;; Union / intersection resolution with speculative rollback + deferred tuple projection
 tag-of :: (Int, String) -> Int
 tag-of :: (String, Int) -> String
 tag-of = p -> p.0
@@ -197,7 +197,7 @@ tag-of = p -> p.0
 a = tag-of (7, "hi")
 b = tag-of ("ok", 9)
 
-; Chained inside generic higher-order combinator + independent `.0` sections on distinct tuple shapes
+;; Chained inside generic higher-order combinator + independent `.0` sections on distinct tuple shapes
 apply-to = f x -> f x
 c = apply-to .1 ("left", 42)
 d = apply-to .0.1 ((1, 88), 3)
@@ -298,7 +298,7 @@ alias-val = x -> match x do
     | _ -> 0
 end
 
-; Arm body with inline union type annotation followed on next line by another or-pattern arm
+;; Arm body with inline union type annotation followed on next line by another or-pattern arm
 body-union :: Int -> Int | String
 body-union = n -> match n do
     | 0 -> 10 :: Int | String
@@ -334,38 +334,38 @@ end
 #[test]
 fn or_patterns_shared_binder_type_joining_and_hybrid_b_typed() {
     let src = r#"
-; Shared binder across distinct concrete payload types joins to Int | String
+;; Shared binder across distinct concrete payload types joins to Int | String
 extract :: Result[Int, String] -> Int | String
 extract = r -> match r do
     | Ok x | Err x -> x
 end
 
-; Parenthesized typed or-pattern covering union Int | String
+;; Parenthesized typed or-pattern covering union Int | String
 id-union :: Int | String -> Int | String
 id-union = v -> match v do
     | (x :: Int) | (x :: String) -> x
 end
 
-; Unparenthesized `x :: Int | String` remains a single pattern with union type
+;; Unparenthesized `x :: Int | String` remains a single pattern with union type
 id-single :: Int | String -> Int | String
 id-single = v -> match v do
     | x :: Int | String -> x
 end
 
-; Exhaustiveness on finite 2-variant ADT via single or-pattern arm
+;; Exhaustiveness on finite 2-variant ADT via single or-pattern arm
 type Color = | Red | Blue
 is-color = c -> match c do
     | Red | Blue -> true
 end
 
-; Union narrowing subtraction with literal or-pattern
+;; Union narrowing subtraction with literal or-pattern
 narrow-union :: 1 | 2 | "done" -> String
 narrow-union = v -> match v do
     | 1 | 2 -> "num"
     | s -> s
 end
 
-; Intersection function with or-pattern
+;; Intersection function with or-pattern
 inter-fn :: Int -> Int
 inter-fn :: String -> String
 inter-fn = v -> match v do
@@ -395,27 +395,27 @@ end
 #[test]
 fn or_patterns_fn_clauses_when_match_handle_and_restart() {
     let src = r#"
-; Multi-clause function equation with parenthesized or-pattern
+;; Multi-clause function equation with parenthesized or-pattern
 classify (1 | 2) = :small
 classify (3 | 4) = :med
 classify _ = :other
 
-; Single-clause function equation with exhaustive or-pattern
+;; Single-clause function equation with exhaustive or-pattern
 type Bit = | B0 | B1
 always-one (B0 | B1) = 1
 
-; Multi-clause nested or-pattern
+;; Multi-clause nested or-pattern
 opt-tag (Some (10 | 20)) = :hit
 opt-tag _ = :miss
 
-; when-match with or-pattern
+;; when-match with or-pattern
 check-wm = r -> when-match (Ok 1 | Ok 2) = r do
     :matched
 else
     :missed
 end
 
-; handle effect payload or-pattern + condition raise/warn payload or-patterns
+;; handle effect payload or-pattern + condition raise/warn payload or-patterns
 effect Ask
 h1 = handle (Ask 2) with k do
     | Ask (1 | 2) -> k.resume 100
@@ -434,7 +434,7 @@ end) with k do
     | warn (:w1 | :w2) -> k.resume ()
 end
 
-; restart payload or-pattern
+;; restart payload or-pattern
 r1 = restart do
     handle (raise :go) with k do
         | raise :go -> k.restart :pick 2
@@ -444,7 +444,7 @@ end with do
     | :pick _ -> 0
 end
 
-; Block phasers (`on-effect`, `on-raise`, `on-warn`, `on-restart`) with payload or-patterns
+;; Block phasers (`on-effect`, `on-raise`, `on-warn`, `on-restart`) with payload or-patterns
 p1 = do
     on-effect k do
         | Ask (1 | 2) -> k.resume 500
@@ -481,7 +481,7 @@ p4 = do
     raise :go
 end
 
-; when-match with guarded shared binder across or-pattern
+;; when-match with guarded shared binder across or-pattern
 wm-bind = res -> when-match (Ok x | Err x) if x > 0 = res do
     x + 1
 else
@@ -523,7 +523,7 @@ step = p -> match p do
     | _ -> []
 end
 
-; Nested or-pattern inside tuple where outer second slot fails after inner or succeeds
+;; Nested or-pattern inside tuple where outer second slot fails after inner or succeeds
 step2 = p -> match p do
     | ((x, 1) | (x, 2), :ok) -> [..x, 7]
     | ((x, _), _) -> [..x, 8]
@@ -1347,8 +1347,8 @@ f = x -> match x do | 1 -> 10 :: Int | String | 2 -> "two" :: Int | String | _ -
 
 #[test]
 fn r2_b_h1_point_free_match_do_bar_in_conditionals_pipelines_and_balancer() {
-    // Repro 1: else-if chain with piped point-free `match do | ... end`
-    let repro1 = "if a do 1 else if x |> match do | 1 -> true | _ -> false end do 2 else 3 end";
+    // Repro 1: else-if chain with piped `#(match % do | ... end)`
+    let repro1 = "if a do 1 else if x |> #(match % do | 1 -> true | _ -> false end) do 2 else 3 end";
     assert!(
         is_balanced_input(repro1),
         "R2-B-H1 repro 1 must report balanced"
@@ -1360,8 +1360,8 @@ fn r2_b_h1_point_free_match_do_bar_in_conditionals_pipelines_and_balancer() {
     let fmt1 = format_source(repro1).expect("format R2-B-H1 repro 1");
     assert_eq!(fmt1, format_source(&fmt1).expect("reformat R2-B-H1 repro 1"));
 
-    // Repro 2: plain `if` with piped point-free `match do | ... end`
-    let repro2 = "if x |> match do | 1 -> true | _ -> false end do 10 else 20 end";
+    // Repro 2: plain `if` with piped `#(match % do | ... end)`
+    let repro2 = "if x |> #(match % do | 1 -> true | _ -> false end) do 10 else 20 end";
     assert!(
         is_balanced_input(repro2),
         "R2-B-H1 repro 2 must report balanced"
@@ -1371,16 +1371,16 @@ fn r2_b_h1_point_free_match_do_bar_in_conditionals_pipelines_and_balancer() {
         "R2-B-H1 repro 2 without final end must report unbalanced"
     );
 
-    // Eval all 4 runtime forms + existing `match do 1 end do | 1 -> :one | _ -> :other end`
+    // Eval all runtime forms + `match do 1 end do | 1 -> :one | _ -> :other end`
     let eval_src = r#"
-r1 = a -> x -> if a do 1 else if x |> match do | 1 -> true | _ -> false end do 2 else 3 end
-r2 = x -> if x |> match do | 1 -> true | _ -> false end do 10 else 20 end
-r3a = x -> match x |> match do | 1 -> 10 | _ -> 20 end do | 10 -> :ten | _ -> :other end
+r1 = a -> x -> if a do 1 else if x |> #(match % do | 1 -> true | _ -> false end) do 2 else 3 end
+r2 = x -> if x |> #(match % do | 1 -> true | _ -> false end) do 10 else 20 end
+r3a = x -> match x |> #(match % do | 1 -> 10 | _ -> 20 end) do | 10 -> :ten | _ -> :other end
 apply = v -> f -> f v
-r3b = match do | 1 -> 10 | _ -> 20 end |> apply do 1 end
+r3b = #(match % do | 1 -> 10 | _ -> 20 end) |> apply do 1 end
 r5 = match do 1 end do | 1 -> :one | _ -> :other end
-r6 = x -> if-let y = x |> match do | 1 -> Some 42 | _ -> None end do y else 0 end
-r7 = x -> when-match Some y = x |> match do | 1 -> Some 99 | _ -> None end do y else 0 end
+r6 = x -> if-let y = x |> #(match % do | 1 -> Some 42 | _ -> None end) do y else 0 end
+r7 = x -> when-match Some y = x |> #(match % do | 1 -> Some 99 | _ -> None end) do y else 0 end
 
 (r1 true 0, r1 false 1, r1 false 2, r2 1, r2 2, r3a 1, r3a 2, r3b, r5, r6 1, r6 2, r7 1, r7 2)
 "#;
@@ -2000,9 +2000,9 @@ k :: Bool -> Int\n\
 
 #[test]
 fn r4_a_m1_parse_match_chained_barless_point_free_linear_and_with_unwinding() {
-    // 1. 1,200 chained barless point-free `match do 1 -> 1 end |> ...` expressions must parse
+    // 1. 1,200 chained explicit `match % do 1 -> 1 end` lambdas must parse
     //    and format linearly and rapidly (no O(N^2) lookahead rescanning).
-    let chain = vec!["match do 1 -> 1 end"; 1_200].join(" |> ");
+    let chain = vec!["(x -> match x do 1 -> 1 end)"; 1_200].join(" |> ");
     let src_chain = format!("f = () -> {chain}\n0\n");
 
     let t0 = Instant::now();
@@ -2033,11 +2033,11 @@ fn r4_a_m1_parse_match_chained_barless_point_free_linear_and_with_unwinding() {
     assert!(!formatted.is_empty());
 
     // 2. `"with"` unwinding inside `Parser::parse_match` and `find_if_body_block`:
-    //    intermediate barless `match` owners inside `handle ... with do ... end` must unwind
+    //    intermediate `match` owners inside `handle ... with do ... end` must unwind
     //    back to `HandleBeforeWith` so the outer `match` / `if` finds its own `do ... end`.
     let unwind_src = r#"
-a = match do 1 end |> handle match do 1 -> 10, _ -> 20 end with do | raise _ -> (_ -> 0) end do | 10 -> 42 | _ -> 0 end
-b = if 1 |> handle match do 1 -> true, _ -> false end with do | raise _ -> (_ -> false) end do 300 else 400 end
+a = match do 1 end |> handle (v -> match v do 1 -> 10, _ -> 20 end) with do | raise _ -> (_ -> 0) end do | 10 -> 42 | _ -> 0 end
+b = if 1 |> handle (v -> match v do 1 -> true, _ -> false end) with do | raise _ -> (_ -> false) end do 300 else 400 end
 (a, b)
 "#;
     assert_eq!(format!("{}", eval(unwind_src)), "(42, 300)");
@@ -2478,7 +2478,7 @@ f (R2 { x = "boom" })
 #[test]
 fn r5_a_m1_b_m1_with_unwinding_lockstep_else_if_and_if_let() {
     let repro_else_if =
-        "if false do 0 else if 1 |> handle match do 1 -> true, _ -> false end with do | raise _ -> (_ -> false) end do 300 else 400 end";
+        "if false do 0 else if 1 |> handle (v -> match v do 1 -> true, _ -> false end) with do | raise _ -> (_ -> false) end do 300 else 400 end";
     assert!(
         is_balanced_input(repro_else_if),
         "else-if with-unwinding reproducer must balance cleanly"
@@ -2491,7 +2491,7 @@ fn r5_a_m1_b_m1_with_unwinding_lockstep_else_if_and_if_let() {
 
     // `if-let` wraps the binder in `Some`, while `when-match` matches the full pattern.
     let repro_if_let =
-        "if-let x = 1 |> handle match do 1 -> Some 42, _ -> None end with do | raise _ -> (_ -> None) end do x else 0 end";
+        "if-let x = 1 |> handle (v -> match v do 1 -> Some 42, _ -> None end) with do | raise _ -> (_ -> None) end do x else 0 end";
     assert!(
         is_balanced_input(repro_if_let),
         "if-let with-unwinding reproducer must balance cleanly"
@@ -2503,7 +2503,7 @@ fn r5_a_m1_b_m1_with_unwinding_lockstep_else_if_and_if_let() {
     assert_eq!(eval(&g1), Data::Integer(42));
 
     let repro_when_match =
-        "when-match Some x = 1 |> handle match do 1 -> Some 42, _ -> None end with do | raise _ -> (_ -> None) end do x else 0 end";
+        "when-match Some x = 1 |> handle (v -> match v do 1 -> Some 42, _ -> None end) with do | raise _ -> (_ -> None) end do x else 0 end";
     assert!(
         is_balanced_input(repro_when_match),
         "when-match with-unwinding reproducer must balance cleanly"
@@ -2514,9 +2514,9 @@ fn r5_a_m1_b_m1_with_unwinding_lockstep_else_if_and_if_let() {
     assert_eq!(w1, w2, "when-match with-unwinding formatting must be idempotent");
     assert_eq!(eval(&w1), Data::Integer(42));
 
-    // Also verify chained `else if-let` with the same embedded `handle match ... with ...`.
+    // Also verify chained `else if-let` with the same embedded `handle ... with ...`.
     let repro_else_if_let =
-        "if false do 0 else if-let x = 1 |> handle match do 1 -> Some 77, _ -> None end with do | raise _ -> (_ -> None) end do x else 0 end";
+        "if false do 0 else if-let x = 1 |> handle (v -> match v do 1 -> Some 77, _ -> None end) with do | raise _ -> (_ -> None) end do x else 0 end";
     assert!(is_balanced_input(repro_else_if_let));
     assert_eq!(eval(repro_else_if_let), Data::Integer(77));
     let h1 = format_source(repro_else_if_let).expect("format else if-let with-unwinding");

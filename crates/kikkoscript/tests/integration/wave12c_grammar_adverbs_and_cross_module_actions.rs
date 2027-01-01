@@ -1888,7 +1888,7 @@ end
 
 ;; Completed leading `#_ 1` before `flags #{{:a}}` and `; comment\n` after `flags #{{:a}}`
 grammar Leading-Discard-And-Comment do
-    #_ 1 flags #{{:a}} ; trailing comment
+    #_ 1 flags #{{:a}} ;; trailing comment
     token num {{ \d+ }}
 end
 
@@ -1901,7 +1901,7 @@ end
 
 ;; Comment containing closing brace inside `flags #{{...}}`
 grammar Comment-Brace do
-    flags #{{ ; }}
+    flags #{{ ;; }}
         :a
     }}
     token num {{ \d+ }}
@@ -3194,7 +3194,7 @@ end
 r-list-1 = [#_ 1
 , 2]
 
-r-list-2 = [1, #_ 2 ; disabled
+r-list-2 = [1, #_ 2 ;; disabled
 , 3]
 
 r-act = match Eval.parse.num "12" do
@@ -4772,7 +4772,7 @@ grammar Base do
     token top { \d+ }
 end
 
-; B8-H1: maps nesting `handle`, `restart`, `if`, and `match`
+;; B8-H1: maps nesting `handle`, `restart`, `if`, and `match`
 r-b8h1 = do
     macro flags = [_] -> quote do 41 end
     mut observed = 0
@@ -4819,7 +4819,7 @@ r-b8h1 = do
     )
 end
 
-; A8-H1 / B8-H2: shadowed `if-let` function clause and guarded clause
+;; A8-H1 / B8-H2: shadowed `if-let` function clause and guarded clause
 r-a8h1 = do
     grammar = x -> x + 1
     actions = _ -> _ -> _ -> _ -> 42
@@ -4850,7 +4850,7 @@ r-a8h1 = do
     (r1, g-fn, h-fn)
 end
 
-; A8-H2 / B8-H2: `impl` comma-separated methods (poisoned + valid contrast)
+;; A8-H2 / B8-H2: `impl` comma-separated methods (poisoned + valid contrast)
 r-a8h2 = do
     if-let = _ -> _ -> 10
     a = 0
@@ -4881,7 +4881,7 @@ r-a8h2 = do
     (r-eq, r-cl, g-ok)
 end
 
-; B8-H2: comma- and bar-split guarded arms + valid grammar arm contrast
+;; B8-H2: comma- and bar-split guarded arms + valid grammar arm contrast
 r-b8h2-arms = do
     mut observed = 0
     grammar = x -> do
@@ -5035,8 +5035,8 @@ r-where-grammars = do
     macro flags = [.._] -> quote do ..Evil end
     macro pick-base = [_] -> quote do Base end
 
-    ; Plain `:a` grammar (no spread) where bypassing `expand_grammar_block`
-    ; would silently compile `Evil` instead of `flags #{:a}` + `token top`.
+    ;; Plain `:a` grammar (no spread) where bypassing `expand_grammar_block`
+    ;; would silently compile `Evil` instead of `flags #{:a}` + `token top`.
     mut g-match-plain-single = Init-Plain
     m-plain-single = match 1 do
         | x where handle g-match-plain-single := grammar do
@@ -5054,7 +5054,7 @@ r-where-grammars = do
         end with do | E _ -> () end == () -> g-match-plain-multi | _ -> Init-Plain
     end
 
-    ; `match` single-arm and multi-arm with `..pick-base 1`, `flags #{:a}`, `token top`
+    ;; `match` single-arm and multi-arm with `..pick-base 1`, `flags #{:a}`, `token top`
     mut g-match-single = Init-Spread
     m-single = match 1 do
         | x where handle g-match-single := grammar do
@@ -5074,7 +5074,7 @@ r-where-grammars = do
         end with do | E _ -> () end == () -> g-match-multi | _ -> Init-Spread
     end
 
-    ; `handle` single-arm and multi-arm
+    ;; `handle` single-arm and multi-arm
     mut g-handle-single = Init-Spread
     h-single = handle (Ask 1) with k do
         | Ask x where handle g-handle-single := grammar do
@@ -5094,7 +5094,7 @@ r-where-grammars = do
         end with do | E _ -> () end == () -> k.resume g-handle-multi | Ask _ -> k.resume Init-Spread
     end
 
-    ; `on-raise` single-arm and multi-arm
+    ;; `on-raise` single-arm and multi-arm
     mut g-raise-single = Init-Spread
     r-single = do
         on-raise do
@@ -5122,7 +5122,7 @@ r-where-grammars = do
         Init-Spread
     end
 
-    ; `on-warn` single-arm and multi-arm
+    ;; `on-warn` single-arm and multi-arm
     mut g-warn-single = Init-Spread
     w-single = do
         on-warn w do
@@ -5164,8 +5164,8 @@ r-where-grammars = do
     )
 end
 
-; Shadowed `if-let` negative case across multi-arm `where` guard:
-; `grammar do when true do ... end end` must execute as normal code and expand `when`.
+;; Shadowed `if-let` negative case across multi-arm `where` guard:
+;; `grammar do when true do ... end end` must execute as normal code and expand `when`.
 r-shadowed-if-let = do
     mut observed = 0
     grammar = x -> do

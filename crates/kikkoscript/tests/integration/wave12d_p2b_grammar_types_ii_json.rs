@@ -719,7 +719,7 @@ fn kk2_p1_05_and_kk2_p2_04_ii_control_byte_parity() {
 
     // Valid comments with TAB, CRLF, and UTF-8 parse and format cleanly.
     let valid_comment_doc =
-        "; header\twith tab\r\nRec { #_ old ; note\twith tab\r\n = 1, x = 2 } ; trailing\r\n";
+        ";; header\twith tab\r\nRec { #_ old ;; note\twith tab\r\n = 1, x = 2 } ;; trailing\r\n";
     assert!(
         ii::parse(valid_comment_doc).is_ok(),
         "valid comment with TAB and CRLF must parse"
@@ -743,9 +743,9 @@ end
     is-err (parse "'a\nb'"),
     is-err (parse "'''hello\r'''"),
     is-err (parse "#_'''hello\u{001B}''' 1"),
-    is-err (parse "; bad\u{007F}\n1"),
-    is-err (parse "; bad\rcomment\n1"),
-    match parse "; ok\tcomment\r\n'''\r\n    hi\tthere\r\n    '''" do
+    is-err (parse ";; bad\u{007F}\n1"),
+    is-err (parse ";; bad\rcomment\n1"),
+    match parse ";; ok\tcomment\r\n'''\r\n    hi\tthere\r\n    '''" do
         | Ok (II-Str s) -> s == "hi\tthere"
         | _ -> false
     end,
@@ -1142,8 +1142,8 @@ fn ii_comment_metered_fail_fast_and_del_rejected_in_strings() {
     //    (verified by placing a NUL byte deep past `max_steps` and asserting
     //    `StepLimit` fires before the NUL syntax error is ever reached).
     let long_tail = format!("{}a\0b", "x".repeat(200_000));
-    let leading_comment = format!("; {}\n1", long_tail);
-    let record_discard_comment = format!("Rec {{ #_ a ; {}\n = 1, b = 2 }}", long_tail);
+    let leading_comment = format!(";; {}\n1", long_tail);
+    let record_discard_comment = format!("Rec {{ #_ a ;; {}\n = 1, b = 2 }}", long_tail);
 
     let tight_opts = ii::ParseOptions {
         max_steps: 1_000,

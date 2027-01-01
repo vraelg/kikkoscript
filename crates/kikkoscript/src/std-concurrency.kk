@@ -142,7 +142,7 @@ std = module do
         ;;; Cooperatively waits for `task` to finish and returns its typed value.
         await :: { wait :: id -> r can (Condition, ..e), .. } -> { id :: id, read :: () -> Task-State[a, err] can (Condition, ..e), .. } -> a can (Condition, ..e)
         await = s task -> do
-            go = -> match task.read () do
+            poll = -> match task.read () do
                 | Task-Done val -> val
                 | Task-Failed err -> raise err
                 | Task-Cancelled-State () -> raise :std/task-cancelled
@@ -150,11 +150,11 @@ std = module do
                     s.wait task.id
                     match task.read () do
                         | Task-Pending () -> raise :std/task-cancelled
-                        | _ -> go ()
+                        | _ -> poll ()
                     end
                 end
             end
-            go ()
+            poll ()
         end
 
         ;;; Awaits a list of homogeneous task handles in order and returns their values.
@@ -253,57 +253,63 @@ std = module do
                     ()
                 end
             end) with k do
-                | protocol.Coop-Check probe -> if (match probe do
-                    | Scope-Token p -> do
-                        scope-marker := 0
-                        p 1
-                        a = scope-marker
-                        p 2
-                        b = scope-marker
-                        scope-marker := 0
-                        a == 1 and b == 2
+                | protocol.Coop-Check probe -> cond do
+                    | (match probe do
+                        | Scope-Token p -> do
+                            scope-marker := 0
+                            p 1
+                            a = scope-marker
+                            p 2
+                            b = scope-marker
+                            scope-marker := 0
+                            a == 1 and b == 2
+                        end
+                    end) -> k.resume coop-continue
+                    | is-sub -> do
+                        res = protocol.Coop-Check probe
+                        note-parent-abort res
+                        k.resume res
                     end
-                end) do
-                    k.resume coop-continue
-                else if is-sub do
-                    res = protocol.Coop-Check probe
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume coop-foreign
+                    | else -> k.resume coop-foreign
                 end
-                | protocol.Coop-Park (probe, key) -> if is-my-scope probe do
-                    step-slot := Coop-Step-Park (key, sig -> k.resume sig)
-                    ()
-                else if is-sub do
-                    res = protocol.Coop-Park (probe, key)
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume coop-foreign
+                | protocol.Coop-Park (probe, key) -> cond do
+                    | is-my-scope probe -> do
+                        step-slot := Coop-Step-Park (key, sig -> k.resume sig)
+                        ()
+                    end
+                    | is-sub -> do
+                        res = protocol.Coop-Park (probe, key)
+                        note-parent-abort res
+                        k.resume res
+                    end
+                    | else -> k.resume coop-foreign
                 end
-                | protocol.Coop-Wake (probe, key, all) -> if is-my-scope probe do
-                    step-slot := Coop-Step-Wake (key, all, sig -> k.resume sig)
-                    ()
-                else if is-sub do
-                    res = protocol.Coop-Wake (probe, key, all)
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume coop-foreign
+                | protocol.Coop-Wake (probe, key, all) -> cond do
+                    | is-my-scope probe -> do
+                        step-slot := Coop-Step-Wake (key, all, sig -> k.resume sig)
+                        ()
+                    end
+                    | is-sub -> do
+                        res = protocol.Coop-Wake (probe, key, all)
+                        note-parent-abort res
+                        k.resume res
+                    end
+                    | else -> k.resume coop-foreign
                 end
-                | protocol.Coop-Yield probe -> if is-my-scope probe do
-                    step-slot := Coop-Step-Yield (sig -> k.resume sig)
-                    ()
-                else if is-sub do
-                    res = protocol.Coop-Yield probe
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume coop-foreign
+                | protocol.Coop-Yield probe -> cond do
+                    | is-my-scope probe -> do
+                        step-slot := Coop-Step-Yield (sig -> k.resume sig)
+                        ()
+                    end
+                    | is-sub -> do
+                        res = protocol.Coop-Yield probe
+                        note-parent-abort res
+                        k.resume res
+                    end
+                    | else -> k.resume coop-foreign
                 end
-                | protocol.Coop-Fork probe -> if is-my-scope probe do
-                    match pending-fork do
+                | protocol.Coop-Fork probe -> cond do
+                    | is-my-scope probe -> match pending-fork do
                         | Some child -> do
                             pending-fork := None
                             step-slot := Coop-Step-Fork (child, res -> k.resume res)
@@ -311,37 +317,41 @@ std = module do
                         end
                         | None -> k.resume coop-fork-foreign
                     end
-                else if is-sub do
-                    res = protocol.Coop-Fork probe
-                    when (match res do
-                        | Coop-Fork-Abort -> true
-                        | _ -> false
-                    end) do
-                        root-cancelled := true
+                    | is-sub -> do
+                        res = protocol.Coop-Fork probe
+                        when (match res do
+                            | Coop-Fork-Abort -> true
+                            | _ -> false
+                        end) do
+                            root-cancelled := true
+                        end
+                        k.resume res
                     end
-                    k.resume res
-                else
-                    k.resume coop-fork-foreign
+                    | else -> k.resume coop-fork-foreign
                 end
-                | protocol.Coop-Wait (probe, tid) -> if is-my-scope probe do
-                    step-slot := Coop-Step-Wait (tid, sig -> k.resume sig)
-                    ()
-                else if is-sub do
-                    res = protocol.Coop-Wait (probe, tid)
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume coop-foreign
+                | protocol.Coop-Wait (probe, tid) -> cond do
+                    | is-my-scope probe -> do
+                        step-slot := Coop-Step-Wait (tid, sig -> k.resume sig)
+                        ()
+                    end
+                    | is-sub -> do
+                        res = protocol.Coop-Wait (probe, tid)
+                        note-parent-abort res
+                        k.resume res
+                    end
+                    | else -> k.resume coop-foreign
                 end
-                | protocol.Coop-Cancel (probe, tid) -> if is-my-scope probe do
-                    step-slot := Coop-Step-Cancel (tid, sig -> k.resume sig)
-                    ()
-                else if is-sub do
-                    res = protocol.Coop-Cancel (probe, tid)
-                    note-parent-abort res
-                    k.resume res
-                else
-                    k.resume coop-foreign
+                | protocol.Coop-Cancel (probe, tid) -> cond do
+                    | is-my-scope probe -> do
+                        step-slot := Coop-Step-Cancel (tid, sig -> k.resume sig)
+                        ()
+                    end
+                    | is-sub -> do
+                        res = protocol.Coop-Cancel (probe, tid)
+                        note-parent-abort res
+                        k.resume res
+                    end
+                    | else -> k.resume coop-foreign
                 end
             end
 

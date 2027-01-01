@@ -1,8 +1,12 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use kikkoscript::format_source;
+use kikkoscript::{format_source_with_options, FormatOptions};
 
-use crate::fs_walk::{collect_target_files, WalkOptions, DEFAULT_SKIP_DIRS};
+use crate::{
+    fs_walk::{collect_target_files, WalkOptions, DEFAULT_SKIP_DIRS},
+    manifest::Manifest,
+};
 
 /// Collects `.kk` and `.ii` source files from `target` (either a single file or
 /// a directory tree, skipping symlinks, `.git`, `.umibudo`, `target`, and `result` directories).
@@ -38,6 +42,7 @@ pub fn fmt(path: PathBuf, check: bool) -> Result<(), String> {
 
     let mut unformatted = Vec::new();
     let mut changed_count = 0usize;
+    let mut fmt_opts_cache: HashMap<PathBuf, FormatOptions> = HashMap::new();
 
     for file in &files {
         let original = crate::manifest::read_regular_utf8_nofollow_bounded(
@@ -50,7 +55,25 @@ pub fn fmt(path: PathBuf, check: bool) -> Result<(), String> {
             kikkoscript::ii::format(&original)
                 .map_err(|e| format!("Failed to format '{}':\n{}", file.display(), e))?
         } else {
-            format_source(&original)
+            let parent_key = file
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            let opts = match fmt_opts_cache.get(&parent_key) {
+                Some(&cached) => cached,
+                None => {
+                    let resolved = Manifest::resolve_format_options_for_path(file).map_err(|e| {
+                        format!(
+                            "Invalid `Umibudo.toml` while formatting '{}': {}",
+                            file.display(),
+                            e
+                        )
+                    })?;
+                    fmt_opts_cache.insert(parent_key, resolved);
+                    resolved
+                }
+            };
+            format_source_with_options(&original, opts)
                 .map_err(|e| format!("Failed to format '{}':\n{}", file.display(), e))?
         };
 
@@ -131,7 +154,7 @@ mod tests {
         let ii_file = dir.join("config.ii");
         fs::write(
             &ii_file,
-            "; config\n{\n:db/host \"127.0.0.1\",\n:db/cfg Server-Cfg {port=5432}\n}\n",
+            ";; config\n{\n:db/host \"127.0.0.1\",\n:db/cfg Server-Cfg {port=5432}\n}\n",
         )
         .unwrap();
         assert!(fmt(ii_file.clone(), true).is_err());
@@ -139,9 +162,51 @@ mod tests {
         let ii_after = fs::read_to_string(&ii_file).unwrap();
         assert_eq!(
             ii_after,
-            "; config\n{\n    :db/host \"127.0.0.1\",\n    :db/cfg Server-Cfg { port = 5432 }\n}\n"
+            ";; config\n{\n    :db/host \"127.0.0.1\",\n    :db/cfg Server-Cfg { port = 5432 }\n}\n"
         );
         fmt(dir.clone(), true).unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fmt_respects_manifest_multi_recite_name_option_and_surfaces_invalid_manifest() {
+        let dir = unique_temp_dir("manifest-fmt");
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            dir.join("Umibudo.toml"),
+            "[package]\nname = \"recite-demo\"\nversion = \"0.1.0\"\n\n[fmt]\nmulti-recite-name = true\n",
+        )
+        .unwrap();
+
+        let file = src_dir.join("main.kk");
+        fs::write(
+            &file,
+            "tier-port :: multi\n    | :http\n    | :dev -> 80\n    | :prod -> 443\n",
+        )
+        .unwrap();
+
+        // --check flags omitted-name layout when `[fmt].multi-recite-name = true`.
+        assert!(fmt(file.clone(), true).is_err());
+
+        // write mode converts to recited style and passes --check.
+        fmt(dir.clone(), false).unwrap();
+        let after = fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            after,
+            "tier-port :: multi\ntier-port | :http\n    | :dev -> 80\ntier-port | :prod -> 443\n"
+        );
+        fmt(dir.clone(), true).unwrap();
+
+        // Invalid `[fmt]` key in `Umibudo.toml` surfaces a clear error.
+        fs::write(
+            dir.join("Umibudo.toml"),
+            "[package]\nname = \"recite-demo\"\nversion = \"0.1.0\"\n\n[fmt]\nbogus = true\n",
+        )
+        .unwrap();
+        let err = fmt(file.clone(), true).unwrap_err();
+        assert!(err.contains("unknown `[fmt]` key"), "got: {err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

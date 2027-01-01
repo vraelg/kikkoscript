@@ -150,11 +150,11 @@ r4 = do
     x + 32
 end
 
-; Over-applied tail recursion loop (1,500 iterations in O(1) stack).
+;; Over-applied tail recursion loop (1,500 iterations in O(1) stack).
 loop-over = n acc -> if n == 0 do acc else id loop-over (n - 1) (acc + n) end
 r5 = loop-over 1500 0
 
-; Over-applied `resume`: `handle` body returns a closure, handler calls `(k.resume 10) 32`.
+;; Over-applied `resume`: `handle` body returns a closure, handler calls `(k.resume 10) 32`.
 effect Ask
 r6-fn = do
     on-effect k do
@@ -168,7 +168,7 @@ r6-fn = do
 end
 r6 = r6-fn 0
 
-; Over-applied call aborted by a restart must still execute `defer` cleanups LIFO.
+;; Over-applied call aborted by a restart must still execute `defer` cleanups LIFO.
 mut log = []
 effect Boom
 r7 = do

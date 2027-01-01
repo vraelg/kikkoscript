@@ -121,30 +121,30 @@ std = module do
         find-subcmd = name subs -> find (sub -> match sub do | Cmd-Spec s -> s.name == name end) subs
 
         dedup-by-name = get-name xs -> do
-            go = remaining seen acc -> match remaining do
+            iter = remaining seen acc -> match remaining do
                 | [] -> acc
                 | [x, ..tail] -> do
                     nm = get-name x
                     if set-has nm seen do
-                        go tail seen acc
+                        iter tail seen acc
                     else
-                        go tail (set-conj nm seen) [..acc, x]
+                        iter tail (set-conj nm seen) [..acc, x]
                     end
                 end
             end
-            go xs #{} []
+            iter xs #{} []
         end
 
         split-at-n = n xs -> do
-            go = k remaining acc -> if k <= 0 do
+            step = k remaining acc -> if k <= 0 do
                 (acc, remaining)
             else
                 match remaining do
                     | [] -> (acc, [])
-                    | [x, ..rest] -> go (k - 1) rest [..acc, x]
+                    | [x, ..rest] -> step (k - 1) rest [..acc, x]
                 end
             end
-            go n xs []
+            step n xs []
         end
 
         pad-col = width text -> do
@@ -253,39 +253,36 @@ std = module do
             | None -> Ok (map-assoc o.name [val] opt-map)
         end
 
-        is-known-flag-or-opt = tok info all-flags all-opts -> if tok == "--" do
-            true
-        else if tok == "--help" or tok == "-h" do
-            true
-        else if (tok == "--version" or tok == "-V") and not (str-is-empty info.version) do
-            true
-        else if str-starts-with "--" tok and str-len tok > 2 do
-            raw = str-slice 2 (str-len tok) tok
-            key = match str-index-of "=" raw do
-                | Some eq-idx -> str-slice 0 eq-idx raw
-                | None -> raw
+        is-known-flag-or-opt = tok info all-flags all-opts -> cond do
+            | tok == "--" -> true
+            | tok == "--help" or tok == "-h" -> true
+            | (tok == "--version" or tok == "-V") and not (str-is-empty info.version) -> true
+            | str-starts-with "--" tok and str-len tok > 2 -> do
+                raw = str-slice 2 (str-len tok) tok
+                key = match str-index-of "=" raw do
+                    | Some eq-idx -> str-slice 0 eq-idx raw
+                    | None -> raw
+                end
+                is-some (find-flag-long key all-flags) or is-some (find-opt-long key all-opts)
             end
-            is-some (find-flag-long key all-flags) or is-some (find-opt-long key all-opts)
-        else if str-starts-with "-" tok and not (str-starts-with "--" tok) and str-len tok > 1 do
-            chars = str-graphemes (str-slice 1 (str-len tok) tok)
-            check-short = cs -> match cs do
-                | [] -> true
-                | [ch, ..rest-cs] -> do
-                    is-flag = is-some (find-flag-short ch all-flags)
-                        or ch == "h"
-                        or (ch == "V" and not (str-is-empty info.version))
-                    if is-flag do
-                        check-short rest-cs
-                    else if is-some (find-opt-short ch all-opts) do
-                        true
-                    else
-                        false
+            | str-starts-with "-" tok and not (str-starts-with "--" tok) and str-len tok > 1 -> do
+                chars = str-graphemes (str-slice 1 (str-len tok) tok)
+                check-short = cs -> match cs do
+                    | [] -> true
+                    | [ch, ..rest-cs] -> do
+                        is-flag = is-some (find-flag-short ch all-flags)
+                            or ch == "h"
+                            or (ch == "V" and not (str-is-empty info.version))
+                        cond do
+                            | is-flag -> check-short rest-cs
+                            | is-some (find-opt-short ch all-opts) -> true
+                            | else -> false
+                        end
                     end
                 end
+                check-short chars
             end
-            check-short chars
-        else
-            false
+            | else -> false
         end
 
         finalize-parsed = info all-opts cmd-path flags-set opt-map pos-args rest-args -> do
@@ -309,22 +306,24 @@ std = module do
                 | Ok final-opts -> do
                     req-count = count (filter (a -> a.required) info.args)
                     has-variadic = any (a -> a.variadic) info.args
-                    if not (is-empty info.subcommands) and info.subcommand-required and is-empty pos-args do
-                        Cli-Err ("Expected a subcommand for `" ~ info.name ~ "` (run with `--help` for usage)")
-                    else if count pos-args < req-count do
-                        missing-name = match list-get (count pos-args) info.args do
-                            | Some a -> a.name
-                            | None -> "ARG"
+                    cond do
+                        | not (is-empty info.subcommands) and info.subcommand-required and is-empty pos-args ->
+                            Cli-Err ("Expected a subcommand for `" ~ info.name ~ "` (run with `--help` for usage)")
+                        | count pos-args < req-count -> do
+                            missing-name = match list-get (count pos-args) info.args do
+                                | Some a -> a.name
+                                | None -> "ARG"
+                            end
+                            Cli-Err ("Missing required argument `<" ~ missing-name ~ ">`")
                         end
-                        Cli-Err ("Missing required argument `<" ~ missing-name ~ ">`")
-                    else if not has-variadic and count pos-args > count info.args do
-                        extra = match list-get (count info.args) pos-args do
-                            | Some s -> s
-                            | None -> ""
+                        | not has-variadic and count pos-args > count info.args -> do
+                            extra = match list-get (count info.args) pos-args do
+                                | Some s -> s
+                                | None -> ""
+                            end
+                            Cli-Err ("Unexpected argument: " ~ extra)
                         end
-                        Cli-Err ("Unexpected argument: " ~ extra)
-                    else
-                        Cli-Ok (Parsed-Cli {
+                        | else -> Cli-Ok (Parsed-Cli {
                             command = cmd-path,
                             flags = flags-set,
                             opts = final-opts,

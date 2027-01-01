@@ -217,7 +217,17 @@ impl PlaceholderFnCtx {
 }
 
 type StandaloneSigRunKey = (usize, usize, SpanKey);
-type StandaloneSigRunState = (usize, usize, Option<Option<usize>>);
+type LastBlockIdxKey = (SpanKey, SpanKey, usize);
+type MatchOwnerCacheKey = (SpanKey, SpanKey, usize, usize);
+
+#[derive(Debug, Clone)]
+struct StandaloneSigRunState {
+    run_start: usize,
+    run_end: usize,
+    scanned_last_invalid: Option<Option<usize>>,
+    first_multi: Option<(usize, Span)>,
+    has_semi_after_run: bool,
+}
 
 #[derive(Debug)]
 pub struct Parser {
@@ -261,20 +271,23 @@ pub struct Parser {
     last_expr_schema: Option<(SpanKey, ParsedExprSchema)>,
     /// Remaining schema-cloning budget guarding against alias/re-export blowup.
     schema_budget: usize,
-    /// Per-slice memoization for barless `match do ... end` lookahead in
-    /// `parse_match`, keyed by `(slice_ptr, slice_len, first_span_key, last_span_key, scrut_start)`
-    /// so distinct token slices never collide even across temporary slice allocations,
-    /// while keeping `Cursor` at 24 bytes for deep 2 MiB debug-stack recursion.
-    barless_match_cache: HashMap<(usize, usize, SpanKey, SpanKey, usize), Option<usize>>,
     /// Per-block memoization for `Self::is_valid_standalone_sig_type` in
     /// `parse_block_try_sig_line`, keyed by `(lines_ptr, lines_len, line_span_key, line_idx)`
     /// so each line's standalone signature validity is parsed at most once.
     standalone_sig_valid_cache: HashMap<(usize, usize, SpanKey, usize), bool>,
     /// Per-block cache of the active maximal contiguous standalone-signature run
-    /// `(run_start, run_end, scanned_last_invalid)` keyed by
-    /// `(lines_ptr, lines_len, first_span_key)`, keeping consecutive `name :: ...`
-    /// lookahead O(N) total across the block even when nested blocks are parsed.
+    /// keyed by `(lines_ptr, lines_len, first_span_key)`, keeping consecutive
+    /// `name :: ...` lookahead, `multi` conflict checks, and trailing-`;` probes
+    /// O(N) total across the block even when nested blocks are parsed.
     standalone_sig_run_cache: HashMap<StandaloneSigRunKey, StandaloneSigRunState>,
+    /// Lazy memoized index of the last `TokenTree::Block` in an expression slice,
+    /// keyed by `(first_span_key, last_span_key, slice_len)` with zero raw pointers,
+    /// populated only when `grammar` appears inside an `if` / `match` header.
+    last_block_idx_cache: HashMap<LastBlockIdxKey, Option<usize>>,
+    /// Memoized `match` arms block resolution for non-synthetic expression slices,
+    /// keyed by `(first_span_key, last_span_key, slice_len, scrut_start)` with
+    /// zero raw pointers so chained `match cond do | ... end + ...` parses in O(N).
+    match_owner_cache: HashMap<MatchOwnerCacheKey, Option<usize>>,
 }
 
 impl Parser {
@@ -438,9 +451,10 @@ impl Parser {
             schema_undo: Vec::new(),
             last_expr_schema: None,
             schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
-            barless_match_cache: HashMap::new(),
             standalone_sig_valid_cache: HashMap::new(),
             standalone_sig_run_cache: HashMap::new(),
+            last_block_idx_cache: HashMap::new(),
+            match_owner_cache: HashMap::new(),
         };
 
         let result = match &token_tree.item {
@@ -1115,15 +1129,20 @@ impl Parser {
         Ok(())
     }
 
-    fn is_infer_intersection_tokens(ty_tokens: &[Spanned<TokenTree>]) -> bool {
-        ty_tokens.len() == 1
-            && matches!(&ty_tokens[0].item, TokenTree::Op(op, _) if op == "<&>")
+    fn has_semi_between_spans(prev: &Span, curr: &Span) -> bool {
+        if !Arc::ptr_eq(prev.source(), curr.source()) {
+            return false;
+        }
+        if prev.macro_origin() != curr.macro_origin() {
+            return false;
+        }
+        crate::compiler::lex::has_top_level_semi_in_range(prev.source(), prev.end(), curr.start())
     }
 
     pub(super) fn reject_top_level_fn_intersection(ty: &Spanned<TypeExpr>) -> Result<(), Syntax> {
         if ty.item.is_top_level_fn_intersection() {
             return Err(Syntax::error(
-                "Bare infix `&` on function declarations is not allowed; write stacked `name :: ...` overload signatures or `name :: <&>` with pattern equations",
+                "Bare infix `&` on function declarations is not allowed; write stacked `name :: ...` overload signatures or `name :: multi` with `| pat -> body` clauses",
                 &ty.span,
             ));
         }
@@ -1368,12 +1387,14 @@ impl Parser {
         sig_end_i: usize,
     ) -> bool {
         let run_key = (lines.as_ptr() as usize, lines.len(), lines[0].span.key());
-        if let Some(&(rs, re, Some(last_invalid))) = self.standalone_sig_run_cache.get(&run_key) {
-            if rs <= line_i && sig_end_i == re {
-                return match last_invalid {
-                    None => true,
-                    Some(bad_k) => line_i > bad_k,
-                };
+        if let Some(state) = self.standalone_sig_run_cache.get(&run_key) {
+            if state.run_start <= line_i && sig_end_i == state.run_end {
+                if let Some(last_invalid) = state.scanned_last_invalid {
+                    return match last_invalid {
+                        None => true,
+                        Some(bad_k) => line_i > bad_k,
+                    };
+                }
             }
         }
         let mut found_bad = None;
@@ -1383,16 +1404,355 @@ impl Parser {
                 break;
             }
         }
-        if let Some((rs, re, scanned)) = self.standalone_sig_run_cache.get_mut(&run_key) {
-            if *rs <= line_i && sig_end_i == *re {
+        if let Some(state) = self.standalone_sig_run_cache.get_mut(&run_key) {
+            if state.run_start <= line_i && sig_end_i == state.run_end {
                 match found_bad {
-                    Some(bad_k) => *scanned = Some(Some(bad_k)),
-                    None if line_i == *rs => *scanned = Some(None),
+                    Some(bad_k) => state.scanned_last_invalid = Some(Some(bad_k)),
+                    None if line_i == state.run_start => state.scanned_last_invalid = Some(None),
                     None => {}
                 }
             }
         }
         found_bad.is_none()
+    }
+
+    #[inline(never)]
+    fn parse_multi_decl(
+        &mut self,
+        lines: &[Spanned<Vec<Spanned<TokenTree>>>],
+        line_i: usize,
+        sig_name: &str,
+        multi_span: &Span,
+        inline_clauses: &[Spanned<TokenTree>],
+    ) -> Result<(Spanned<AST>, usize), Syntax> {
+        let first_line = &lines[line_i];
+        let name_span = &first_line.item[0].span;
+
+        // Collect `(full_slice, arm_start, arm_end, clause_span)` tuples.
+        let mut raw_arms: Vec<(&[Spanned<TokenTree>], usize, usize, Span)> = Vec::new();
+        let next_i = if !inline_clauses.is_empty() {
+            // Omitted-name form (`name :: multi | pat -> body ...`).
+            // Reject mixed omitted-name + recited-name lines in the same block.
+            if let Some(next_line) = lines.get(line_i + 1) {
+                if !Self::has_semi_between_spans(&first_line.span, &next_line.span) {
+                    if let Some((other_name, other_sp, _)) =
+                        Self::as_recited_multi_clause_line(&next_line.item)
+                    {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot mix omitted-name `| ...` and recited-name `{} | ...` clauses in `{} :: multi`",
+                                other_name, sig_name
+                            ),
+                            other_sp,
+                        ));
+                    }
+                }
+            }
+            let ranges = control::split_arm_ranges(inline_clauses);
+            if ranges.is_empty() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Declaration `{0} :: multi` must be followed by one or more `| pat -> body` clauses",
+                        sig_name
+                    ),
+                    multi_span,
+                ));
+            }
+            for (raw_start, arm_end) in ranges {
+                if !matches!(&inline_clauses[raw_start].item, TokenTree::Op(op, _) if op == "|") {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected leading `|` to start clause in `{} :: multi`",
+                            sig_name
+                        ),
+                        &inline_clauses[raw_start].span,
+                    ));
+                }
+                let arm_start = raw_start + 1;
+                if arm_start >= arm_end {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Unexpected trailing `|` with empty clause in `{} :: multi`",
+                            sig_name
+                        ),
+                        &inline_clauses[raw_start].span,
+                    ));
+                }
+                let arm_sp = Spanned::build(&inline_clauses[arm_start..arm_end])
+                    .unwrap_or_else(|| first_line.span.clone());
+                raw_arms.push((inline_clauses, arm_start, arm_end, arm_sp));
+            }
+            line_i + 1
+        } else {
+            // Header `name :: multi` alone on line; expect 1+ contiguous recited-name
+            // clauses `name | pat -> body` on immediately following lines (not across `;`).
+            let Some(next_line) = lines.get(line_i + 1) else {
+                return Err(Syntax::error(
+                    &format!(
+                        "Declaration `{0} :: multi` must be followed by one or more `| pat -> body` clauses",
+                        sig_name
+                    ),
+                    multi_span,
+                ));
+            };
+            if Self::has_semi_between_spans(&first_line.span, &next_line.span) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Declaration `{0} :: multi` must be followed by one or more `| pat -> body` clauses",
+                        sig_name
+                    ),
+                    multi_span,
+                ));
+            }
+            if Self::as_standalone_sig_line(&next_line.item)
+                .is_some_and(|(n, _)| n == sig_name)
+                || Self::as_multi_header_line(&next_line.item)
+                    .is_some_and(|(n, _, _)| n == sig_name)
+            {
+                return Err(Syntax::error(
+                    &format!(
+                        "Cannot combine `multi` with stacked overload signatures for `{}`",
+                        sig_name
+                    ),
+                    multi_span,
+                ));
+            }
+            if Self::as_fn_clause_line(&next_line.item)
+                .is_some_and(|(cn, _, _, _)| cn == sig_name)
+                || Self::line_binds_name(&next_line.item, sig_name)
+            {
+                return Err(Syntax::error(
+                    &format!(
+                        "Declaration `{0} :: multi` requires `| pat -> body` clauses, not `=` equations or bindings",
+                        sig_name
+                    ),
+                    multi_span,
+                ));
+            }
+            let Some((first_rec_name, first_rec_sp, _)) =
+                Self::as_recited_multi_clause_line(&next_line.item)
+            else {
+                return Err(Syntax::error(
+                    &format!(
+                        "Declaration `{0} :: multi` must be followed by one or more `| pat -> body` clauses",
+                        sig_name
+                    ),
+                    multi_span,
+                ));
+            };
+            if first_rec_name != sig_name {
+                return Err(Syntax::error(
+                    &format!(
+                        "Recited clause name `{}` does not match `{} :: multi`",
+                        first_rec_name, sig_name
+                    ),
+                    first_rec_sp,
+                ));
+            }
+
+            let mut end_i = line_i + 2;
+            while end_i < lines.len()
+                && !Self::has_semi_between_spans(&lines[end_i - 1].span, &lines[end_i].span)
+            {
+                match Self::as_recited_multi_clause_line(&lines[end_i].item) {
+                    Some((cn, _, _)) if cn == sig_name => end_i += 1,
+                    Some((other_name, other_sp, _)) => {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Recited clause name `{}` does not match `{} :: multi`",
+                                other_name, sig_name
+                            ),
+                            other_sp,
+                        ));
+                    }
+                    None => break,
+                }
+            }
+
+            for rec_line in &lines[line_i + 1..end_i] {
+                let clause_slice = &rec_line.item[1..];
+                let ranges = control::split_arm_ranges(clause_slice);
+                if ranges.is_empty() {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Expected a `| pat -> body` clause after `{} |`",
+                            sig_name
+                        ),
+                        &rec_line.span,
+                    ));
+                }
+                for &(raw_start, arm_end) in &ranges {
+                    if !matches!(&clause_slice[raw_start].item, TokenTree::Op(op, _) if op == "|") {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Expected leading `|` to start clause in `{} :: multi`",
+                                sig_name
+                            ),
+                            &clause_slice[raw_start].span,
+                        ));
+                    }
+                    if raw_start + 1 >= arm_end {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Unexpected trailing `|` with empty clause in `{} :: multi`",
+                                sig_name
+                            ),
+                            &clause_slice[raw_start].span,
+                        ));
+                    }
+                }
+                if ranges.len() > 1 {
+                    return Err(Syntax::error(
+                        &format!(
+                            "Cannot mix recited-name `{0} | ...` and omitted-name `| ...` clauses in `{0} :: multi`",
+                            sig_name
+                        ),
+                        &clause_slice[ranges[1].0].span,
+                    ));
+                }
+                let (raw_start, arm_end) = ranges[0];
+                raw_arms.push((clause_slice, raw_start + 1, arm_end, rec_line.span.clone()));
+            }
+            end_i
+        };
+
+        type MultiClauseTuple = (
+            Vec<Spanned<Pattern<SharedSymbol>>>,
+            Option<Spanned<AST>>,
+            Spanned<AST>,
+            Span,
+        );
+        let mut parsed_clauses: Vec<MultiClauseTuple> = Vec::with_capacity(raw_arms.len());
+        let mut expected_arity: Option<usize> = None;
+
+        for (full_slice, arm_start, arm_end, clause_span) in raw_arms {
+            let slice = &full_slice[arm_start..arm_end];
+            let Some(arrow_rel) = slice
+                .iter()
+                .position(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+            else {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a `| pat -> body` clause in `{} :: multi`",
+                        sig_name
+                    ),
+                    &clause_span,
+                ));
+            };
+            if arrow_rel == 0 || arrow_rel + 1 >= slice.len() {
+                return Err(Syntax::error(
+                    &format!(
+                        "Expected a `| pat -> body` clause in `{} :: multi`",
+                        sig_name
+                    ),
+                    &clause_span,
+                ));
+            }
+            let arrow_abs = arm_start + arrow_rel;
+            if let Some(guard_tok) = slice[..arrow_rel]
+                .iter()
+                .find(|t| matches!(&t.item, TokenTree::Iden(s) if s == "if" || s == "where"))
+            {
+                return Err(Syntax::error(
+                    &format!(
+                        "Pattern guards (`if` / `where`) are not supported under `{0} :: multi`; use stacked `{0} :: ...` overload signatures with `match` instead",
+                        sig_name
+                    ),
+                    &guard_tok.span,
+                ));
+            }
+
+            let pat_slice = &full_slice[arm_start..arrow_abs];
+            let mut pat_cur = Cursor::new(pat_slice);
+            let pat_ast = self.parse_refutable_pattern_expr(&mut pat_cur)?;
+            if !pat_cur.is_eof() {
+                return Err(Syntax::error(
+                    &format!("Unexpected token in parameter pattern of `{}`", sig_name),
+                    &pat_slice[pat_cur.idx].span,
+                ));
+            }
+            let pats = self.extract_fn_clause_params(pat_ast)?;
+            if self.depth + pats.len() >= MAX_PARSE_DEPTH {
+                return Err(Syntax::error(
+                    &format!(
+                        "Maximum expression nesting depth ({}) exceeded",
+                        MAX_PARSE_DEPTH
+                    ),
+                    &clause_span,
+                ));
+            }
+            match expected_arity {
+                None => expected_arity = Some(pats.len()),
+                Some(arity) if arity != pats.len() => {
+                    let absorbed_ctor = pats
+                        .iter()
+                        .chain(parsed_clauses.iter().flat_map(|(ps, _, _, _)| ps.iter()))
+                        .find_map(|p| match &p.item {
+                            Pattern::Label(tag, inner)
+                                if !matches!(inner.item, Pattern::Lit(Lit::Unit))
+                                    || inner.span != p.span =>
+                            {
+                                Some(tag.as_str())
+                            }
+                            _ => None,
+                        });
+                    let hint = match absorbed_ctor {
+                        Some(tag) => format!(
+                            " (hint: bare constructor `{0}` absorbs the following parameter in a multi-argument clause; parenthesize nullary constructors as `({0})`)",
+                            tag
+                        ),
+                        None => String::new(),
+                    };
+                    return Err(Syntax::error(
+                        &format!(
+                            "All clauses of `{}` must have the same number of parameters (expected {}, found {}){}",
+                            sig_name,
+                            arity,
+                            pats.len(),
+                            hint
+                        ),
+                        &clause_span,
+                    ));
+                }
+                _ => {}
+            }
+
+            let body = self.with_lexical_schema_scope(|p| {
+                for pat in &pats {
+                    p.shadow_pattern_symbols(&pat.item);
+                }
+                let mut rhs_cur = Cursor::at(&full_slice[..arm_end], arrow_abs + 1);
+                let body = p.expr(&mut rhs_cur, Prec::None)?;
+                if rhs_cur.idx < arm_end {
+                    return Err(Syntax::error(
+                        &format!("Unexpected trailing token in body of `{}`", sig_name),
+                        &full_slice[rhs_cur.idx].span,
+                    ));
+                }
+                Ok(body)
+            })?;
+            parsed_clauses.push((pats, None, body, clause_span));
+        }
+
+        let arity = expected_arity.unwrap_or(1);
+        let end_span = &lines[next_i - 1].span;
+        let full_span = Span::combine(&first_line.span, end_span);
+        let fn_body =
+            self.lower_fn_clauses_body(name_span, &full_span, arity, parsed_clauses, true);
+        let fn_sym = self.intern_user_symbol(sig_name, name_span)?;
+        let base_pat = Spanned::new(Pattern::Symbol(fn_sym), name_span.clone());
+        let ty_expr = Spanned::new(TypeExpr::InferIntersection, multi_span.clone());
+        let pat_span = Span::combine(name_span, multi_span);
+        let lhs_pat = Spanned::new(
+            Pattern::Typed(Box::new(base_pat), Box::new(ty_expr)),
+            pat_span,
+        );
+        self.shadow_local_value(sig_name);
+        let assign = Spanned::new(
+            AST::Base(Base::Assign(Box::new(lhs_pat), Box::new(fn_body))),
+            full_span,
+        );
+        Ok((assign, next_i))
     }
 
     #[inline(never)]
@@ -1405,84 +1765,110 @@ impl Parser {
     ) -> Result<Option<(Spanned<AST>, usize)>, Syntax> {
         let first_line = &lines[line_i];
         let run_key = (lines.as_ptr() as usize, lines.len(), lines[0].span.key());
-        let sig_end_i = if let Some(&(rs, re, _)) = self.standalone_sig_run_cache.get(&run_key) {
-            if rs <= line_i && line_i < re {
-                re
+        let (sig_end_i, first_multi, has_semi_after_run) =
+            if let Some(state) = self.standalone_sig_run_cache.get(&run_key) {
+                if state.run_start <= line_i && line_i < state.run_end {
+                    (
+                        state.run_end,
+                        state.first_multi.clone(),
+                        state.has_semi_after_run,
+                    )
+                } else {
+                    let mut end = line_i + 1;
+                    let mut first_multi: Option<(usize, Span)> = None;
+                    let mut has_semi_after_run = false;
+                    while end < lines.len() {
+                        if Self::has_semi_between_spans(&lines[end - 1].span, &lines[end].span) {
+                            has_semi_after_run = true;
+                            break;
+                        }
+                        if let Some((n, multi_sp, _)) = Self::as_multi_header_line(&lines[end].item)
+                        {
+                            if n == sig_name {
+                                first_multi = Some((end, multi_sp.clone()));
+                                end += 1;
+                                break;
+                            }
+                        }
+                        if Self::as_standalone_sig_line(&lines[end].item)
+                            .is_some_and(|(n, _)| n == sig_name)
+                        {
+                            end += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    self.standalone_sig_run_cache.insert(
+                        run_key,
+                        StandaloneSigRunState {
+                            run_start: line_i,
+                            run_end: end,
+                            scanned_last_invalid: None,
+                            first_multi: first_multi.clone(),
+                            has_semi_after_run,
+                        },
+                    );
+                    (end, first_multi, has_semi_after_run)
+                }
             } else {
                 let mut end = line_i + 1;
-                while end < lines.len()
-                    && Self::as_standalone_sig_line(&lines[end].item)
+                let mut first_multi: Option<(usize, Span)> = None;
+                let mut has_semi_after_run = false;
+                while end < lines.len() {
+                    if Self::has_semi_between_spans(&lines[end - 1].span, &lines[end].span) {
+                        has_semi_after_run = true;
+                        break;
+                    }
+                    if let Some((n, multi_sp, _)) = Self::as_multi_header_line(&lines[end].item) {
+                        if n == sig_name {
+                            first_multi = Some((end, multi_sp.clone()));
+                            end += 1;
+                            break;
+                        }
+                    }
+                    if Self::as_standalone_sig_line(&lines[end].item)
                         .is_some_and(|(n, _)| n == sig_name)
-                {
-                    end += 1;
+                    {
+                        end += 1;
+                        continue;
+                    }
+                    break;
                 }
-                self.standalone_sig_run_cache
-                    .insert(run_key, (line_i, end, None));
-                end
-            }
-        } else {
-            let mut end = line_i + 1;
-            while end < lines.len()
-                && Self::as_standalone_sig_line(&lines[end].item)
-                    .is_some_and(|(n, _)| n == sig_name)
-            {
-                end += 1;
-            }
-            self.standalone_sig_run_cache
-                .insert(run_key, (line_i, end, None));
-            end
-        };
+                self.standalone_sig_run_cache.insert(
+                    run_key,
+                    StandaloneSigRunState {
+                        run_start: line_i,
+                        run_end: end,
+                        scanned_last_invalid: None,
+                        first_multi: first_multi.clone(),
+                        has_semi_after_run,
+                    },
+                );
+                (end, first_multi, has_semi_after_run)
+            };
         let is_stacked = sig_end_i > line_i + 1;
 
-        // Single `<&>` umbrella signature: `name :: <&>` followed immediately by 1+ clauses.
-        if !is_stacked && Self::is_infer_intersection_tokens(ty_tokens) {
-            let Some(next_line) = lines.get(sig_end_i) else {
-                return Err(Syntax::error(
-                    &format!(
-                        "Signature `{0} :: <&>` must be immediately followed by one or more pattern-matching equations (`{0} pat = body`)",
-                        sig_name
-                    ),
-                    &ty_tokens[0].span,
-                ));
-            };
-            if Self::as_fn_clause_line(&next_line.item)
-                .is_some_and(|(clause_name, _, _, _)| clause_name == sig_name)
-            {
-                let mut end_i = sig_end_i + 1;
-                while end_i < lines.len()
-                    && Self::as_fn_clause_line(&lines[end_i].item)
-                        .is_some_and(|(cn, _, _, _)| cn == sig_name)
-                {
-                    end_i += 1;
+        if is_stacked {
+            if let Some((m_idx, multi_sp)) = first_multi {
+                if m_idx >= line_i {
+                    if !self.cached_is_valid_standalone_sig_line(lines, line_i) {
+                        return Ok(None);
+                    }
+                    let all_before_multi_valid = (line_i..m_idx)
+                        .rev()
+                        .all(|k| self.cached_is_valid_standalone_sig_line(lines, k));
+                    if all_before_multi_valid {
+                        return Err(Syntax::error(
+                            &format!(
+                                "Cannot combine `multi` with stacked overload signatures for `{}`",
+                                sig_name
+                            ),
+                            &multi_sp,
+                        ));
+                    }
+                    return Ok(None);
                 }
-                let ty_expr = Spanned::new(TypeExpr::InferIntersection, ty_tokens[0].span.clone());
-                let merged = self.build_fn_clauses_with_mode(
-                    sig_name,
-                    &first_line.span,
-                    Some(&first_line.item[0].span),
-                    &next_line.item[0].span,
-                    Some(ty_expr),
-                    &lines[sig_end_i..end_i],
-                    true,
-                )?;
-                return Ok(Some((merged, end_i)));
             }
-            if Self::line_binds_name(&next_line.item, sig_name) {
-                return Err(Syntax::error(
-                    &format!(
-                        "Signature `{0} :: <&>` requires one or more pattern-matching equations (`{0} pat = body`), not a plain `=` or `mut` binding",
-                        sig_name
-                    ),
-                    &ty_tokens[0].span,
-                ));
-            }
-            return Err(Syntax::error(
-                &format!(
-                    "Signature `{0} :: <&>` must be immediately followed by one or more pattern-matching equations (`{0} pat = body`)",
-                    sig_name
-                ),
-                &ty_tokens[0].span,
-            ));
         }
 
         let Some(next_line) = lines.get(sig_end_i) else {
@@ -1497,6 +1883,19 @@ impl Parser {
             }
             return Ok(None);
         };
+
+        if has_semi_after_run {
+            if is_stacked && self.all_stacked_sigs_valid(lines, line_i, sig_end_i) {
+                return Err(Syntax::error(
+                    &format!(
+                        "Stacked type signatures for `{}` must be immediately followed by a definition of `{}`",
+                        sig_name, sig_name
+                    ),
+                    &first_line.span,
+                ));
+            }
+            return Ok(None);
+        }
 
         let is_clauses = Self::as_fn_clause_line(&next_line.item)
             .is_some_and(|(clause_name, _, _, _)| clause_name == sig_name);
@@ -1520,15 +1919,6 @@ impl Parser {
             for sig_line in &lines[line_i..sig_end_i] {
                 let (_, arm_tokens) = Self::as_standalone_sig_line(&sig_line.item)
                     .expect("checked in stacked signature loop");
-                if Self::is_infer_intersection_tokens(arm_tokens) {
-                    return Err(Syntax::error(
-                        &format!(
-                            "Cannot combine `<&>` with stacked overload signatures for `{}`",
-                            sig_name
-                        ),
-                        &arm_tokens[0].span,
-                    ));
-                }
                 arms.push(self.parse_single_sig_type(sig_name, arm_tokens)?);
             }
             let full_sig_span =
@@ -1541,6 +1931,7 @@ impl Parser {
         if is_clauses {
             let mut end_i = sig_end_i + 1;
             while end_i < lines.len()
+                && !Self::has_semi_between_spans(&lines[end_i - 1].span, &lines[end_i].span)
                 && Self::as_fn_clause_line(&lines[end_i].item)
                     .is_some_and(|(cn, _, _, _)| cn == sig_name)
             {
@@ -1691,6 +2082,20 @@ impl Parser {
                     &line.item[0].span,
                 ));
             }
+            if let Some((sig_name, multi_span, inline_clauses)) =
+                Self::as_multi_header_line(&line.item)
+            {
+                let (merged, next_i) = self.parse_multi_decl(
+                    lines,
+                    line_i,
+                    sig_name,
+                    multi_span,
+                    inline_clauses,
+                )?;
+                expressions.push(merged);
+                line_i = next_i;
+                continue;
+            }
             if let Some((sig_name, ty_tokens)) = Self::as_standalone_sig_line(&line.item) {
                 if let Some((merged, next_i)) =
                     self.parse_block_try_sig_line(lines, line_i, sig_name, ty_tokens)?
@@ -1703,6 +2108,7 @@ impl Parser {
             if let Some((clause_name, _, _, _)) = Self::as_fn_clause_line(&line.item) {
                 let mut end_i = line_i + 1;
                 while end_i < lines.len()
+                    && !Self::has_semi_between_spans(&lines[end_i - 1].span, &lines[end_i].span)
                     && Self::as_fn_clause_line(&lines[end_i].item)
                         .is_some_and(|(cn, _, _, _)| cn == clause_name)
                 {
@@ -1729,6 +2135,51 @@ impl Parser {
         Self::wrap_block_phasers(phasers, expressions, span)
     }
 
+    pub(crate) fn as_multi_header_line(
+        tokens: &[Spanned<TokenTree>],
+    ) -> Option<(&str, &Span, &[Spanned<TokenTree>])> {
+        if tokens.len() < 3 {
+            return None;
+        }
+        let TokenTree::Iden(name) = &tokens[0].item else {
+            return None;
+        };
+        if !crate::construct::token::is_valid_sig_binding_name(name) {
+            return None;
+        }
+        if !matches!(&tokens[1].item, TokenTree::Op(op, _) if op == "::") {
+            return None;
+        }
+        if !matches!(&tokens[2].item, TokenTree::Iden(kw) if kw == "multi") {
+            return None;
+        }
+        if tokens.len() == 3 {
+            return Some((name.as_str(), &tokens[2].span, &tokens[3..]));
+        }
+        if matches!(&tokens[3].item, TokenTree::Op(op, _) if op == "|") {
+            return Some((name.as_str(), &tokens[2].span, &tokens[3..]));
+        }
+        None
+    }
+
+    pub(crate) fn as_recited_multi_clause_line(
+        tokens: &[Spanned<TokenTree>],
+    ) -> Option<(&str, &Span, &[Spanned<TokenTree>])> {
+        if tokens.len() < 2 {
+            return None;
+        }
+        let TokenTree::Iden(name) = &tokens[0].item else {
+            return None;
+        };
+        if !crate::construct::token::is_valid_sig_binding_name(name) {
+            return None;
+        }
+        if !matches!(&tokens[1].item, TokenTree::Op(op, _) if op == "|") {
+            return None;
+        }
+        Some((name.as_str(), &tokens[0].span, &tokens[1..]))
+    }
+
     pub(crate) fn as_standalone_sig_line(
         tokens: &[Spanned<TokenTree>],
     ) -> Option<(&str, &[Spanned<TokenTree>])> {
@@ -1738,13 +2189,7 @@ impl Parser {
         let TokenTree::Iden(name) = &tokens[0].item else {
             return None;
         };
-        if name == "_"
-            || ResIden::try_new(name).is_some()
-            || matches!(
-                name.as_str(),
-                "else" | "and" | "or" | "mod" | "rem" | "with" | "do" | "end" | "as"
-            )
-        {
+        if !crate::construct::token::is_valid_sig_binding_name(name) {
             return None;
         }
         if !matches!(&tokens[1].item, TokenTree::Op(op, _) if op == "::") {
@@ -1777,9 +2222,6 @@ impl Parser {
         if ty_tokens.is_empty() {
             return false;
         }
-        if Self::is_infer_intersection_tokens(ty_tokens) {
-            return true;
-        }
         if start_depth >= MAX_PARSE_DEPTH {
             return false;
         }
@@ -1799,9 +2241,10 @@ impl Parser {
             schema_undo: Vec::new(),
             last_expr_schema: None,
             schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
-            barless_match_cache: HashMap::new(),
             standalone_sig_valid_cache: HashMap::new(),
             standalone_sig_run_cache: HashMap::new(),
+            last_block_idx_cache: HashMap::new(),
+            match_owner_cache: HashMap::new(),
         };
         let mut cur = Cursor::at(ty_tokens, 0);
         let Ok(ty_ast) = parser.expr_in_type_mode(&mut cur, Prec::None) else {
@@ -2072,8 +2515,8 @@ impl Parser {
                         if force_match {
                             return Err(Syntax::error(
                                 &format!(
-                                    "Pattern guards (`if ...`) are not supported under `{} :: <&>`; use stacked `{} :: ...` overload signatures with `match` instead",
-                                    fn_name, fn_name
+                                    "Pattern guards (`if` / `where`) are not supported under `{0} :: multi`; use stacked `{0} :: ...` overload signatures with `match` instead",
+                                    fn_name
                                 ),
                                 &g.span,
                             ));
@@ -2098,7 +2541,26 @@ impl Parser {
         let arity = expected_arity.unwrap_or(1);
         let end_span = clause_entries.last().unwrap().span.clone();
         let full_span = Span::combine(start_span, &end_span);
-        let fn_body = if !force_match
+        let fn_body =
+            self.lower_fn_clauses_body(name_span, &full_span, arity, parsed_clauses, force_match);
+        Ok((fn_body, full_span))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn lower_fn_clauses_body(
+        &mut self,
+        name_span: &Span,
+        full_span: &Span,
+        arity: usize,
+        mut parsed_clauses: Vec<(
+            Vec<Spanned<Pattern<SharedSymbol>>>,
+            Option<Spanned<AST>>,
+            Spanned<AST>,
+            Span,
+        )>,
+        force_match: bool,
+    ) -> Spanned<AST> {
+        if !force_match
             && parsed_clauses.len() == 1
             && parsed_clauses[0].1.is_none()
             && !parsed_clauses[0].0.iter().any(|p| p.item.contains_or())
@@ -2156,8 +2618,7 @@ impl Parser {
                 acc = Spanned::new(AST::Lambda(Lambda::new(param_pat, acc)), full_span.clone());
             }
             acc
-        };
-        Ok((fn_body, full_span))
+        }
     }
 
     /// Lowers one or more contiguous function clauses (`f pat... [if g] = body`)
@@ -3161,12 +3622,45 @@ impl Parser {
         }
         let mut inner = if trees.is_empty() {
             Spanned::new(AST::Base(Base::Lit(Lit::Unit)), cur_span)
+        } else if matches!(trees.last().map(|t| &t.item), Some(TokenTree::Op(op, _)) if op == ",") {
+            if trees.len() == 1 {
+                return Err(Syntax::error(
+                    "Expected an expression before `,` inside parentheses",
+                    &trees[0].span,
+                ));
+            }
+            let head = &trees[..trees.len() - 1];
+            let prev_depth = self.depth;
+            self.depth = self.depth.saturating_add(outer_spans.len());
+            let mut cur = Cursor::new(head);
+            let parsed_res = self.expr(&mut cur, Prec::Pair);
+            self.depth = prev_depth;
+            let parsed = parsed_res?;
+            if !cur.is_eof() {
+                return Err(Syntax::error(
+                    "Unexpected token before `,` inside parentheses",
+                    &head[cur.idx].span,
+                ));
+            }
+            let tuple_ast = if matches!(parsed.item, AST::Base(Base::Tuple(_))) {
+                parsed
+            } else {
+                Spanned::new(AST::Base(Base::Tuple(vec![parsed])), cur_span.clone())
+            };
+            Spanned::new(AST::Sugar(Sugar::Group(Box::new(tuple_ast))), cur_span)
         } else {
             let prev_depth = self.depth;
             self.depth = self.depth.saturating_add(outer_spans.len());
-            let parsed_res = self.expr(&mut Cursor::new(trees), Prec::None);
+            let mut cur = Cursor::new(trees);
+            let parsed_res = self.expr(&mut cur, Prec::None);
             self.depth = prev_depth;
             let parsed = parsed_res?;
+            if !cur.is_eof() {
+                return Err(Syntax::error(
+                    "Unexpected token inside parentheses",
+                    &trees[cur.idx].span,
+                ));
+            }
             if matches!(
                 parsed.item,
                 AST::Base(Base::Tuple(_)) | AST::Base(Base::Label(_, _))
@@ -3475,6 +3969,16 @@ impl Parser {
         // and non-recursive keywords delegate to dedicated non-recursive helpers.
         match iden {
             "if" if !self.in_type_expr => self.parse_if(cur),
+            "cond"
+                if !self.in_type_expr
+                    && !self.in_pattern
+                    && cur
+                        .trees
+                        .get(cur.idx + 1)
+                        .is_some_and(|t| control::block_is_cond_arms(&t.item)) =>
+            {
+                self.parse_cond(cur)
+            }
             "match" if !self.in_type_expr => self.parse_match(cur),
             "handle" if !self.in_type_expr => self.parse_handle(cur),
             "handler" if !self.in_type_expr => self.parse_handler(cur),
@@ -3707,11 +4211,6 @@ impl Parser {
                 ));
             }
             self.expr(cur, Prec::Union.left().unwrap_or(Prec::End))
-        } else if name == "<&>" {
-            Err(Syntax::error(
-                "`<&>` is only valid as a standalone function signature above pattern-matching equations (e.g. `f :: <&>`)",
-                &cur.trees[cur.idx].span,
-            ))
         } else if name == "~" {
             Err(Syntax::error(
                 "KikkoScript has no unary `~`; use `to-string x` for string conversion or `a ~ b` for string concatenation",
@@ -4228,11 +4727,11 @@ impl Parser {
                     Lambda => self.lambda(left, cur),
                     Is => self.parse_infix_is(left, cur),
                     Pair => {
-                        // no expressions left to build
-                        // handle the trailing comma
                         if cur.trees.len() == cur.idx + 1 {
-                            cur.idx += 1;
-                            return Ok(left);
+                            return Err(Syntax::error(
+                                "Unexpected trailing `,` (wrap 1-element tuples in parentheses like `(x,)`)",
+                                &tree.span,
+                            ));
                         }
 
                         self.binop(left, cur, true, Pair, |l, r| {
@@ -5135,6 +5634,9 @@ impl core::fmt::Display for SetLitKey {
                     }
                     write!(f, "{}", e)?;
                 }
+                if elems.len() == 1 {
+                    f.write_str(",")?;
+                }
                 f.write_str(")")
             }
             SetLitKey::List(elems) => {
@@ -5159,11 +5661,14 @@ mod tests {
         compiler::{lex::Lexer, read::Reader},
     };
 
+    fn parse_source(source: &str) -> Result<Spanned<AST>, Syntax> {
+        let tokens = Lexer::lex(Source::source(source))?;
+        let token_tree = Reader::read(tokens)?;
+        Parser::parse(token_tree).map(|(ast, _)| ast)
+    }
+
     fn test_source(source: &str) {
-        let tokens = Lexer::lex(Source::source(source)).unwrap();
-        let token_tree = Reader::read(tokens).unwrap();
-        let result = Parser::parse(token_tree);
-        if let Err(e) = result {
+        if let Err(e) = parse_source(source) {
             panic!("parser unit test failed for `{}`:\n{}", source, e);
         }
     }
@@ -5210,7 +5715,19 @@ mod tests {
 
     #[test]
     fn test_trailing_comma() {
-        test_source("((),)")
+        let ast = parse_source("((),)").expect("((),) must parse as a 1-tuple containing Unit");
+        let AST::Base(Base::Block(ref stmts)) = ast.item else {
+            panic!("expected top-level block, got {:?}", ast.item);
+        };
+        assert_eq!(stmts.len(), 1);
+        let AST::Sugar(Sugar::Group(ref inner)) = stmts[0].item else {
+            panic!("expected grouped 1-tuple, got {:?}", stmts[0].item);
+        };
+        let AST::Base(Base::Tuple(ref elems)) = inner.item else {
+            panic!("expected Tuple, got {:?}", inner.item);
+        };
+        assert_eq!(elems.len(), 1);
+        assert_eq!(elems[0].item, AST::Base(Base::Lit(Lit::Unit)));
     }
 
     #[test]
@@ -6193,6 +6710,269 @@ mod tests {
                 .any(|n| n.starts_with("__kikko_p1_") || n.starts_with("__kikko_p2_")),
             "placeholder lambda must not use underscore-only `__kikko_pN_id` names: {:?}",
             symbols.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wave13b15_multi_match_tuples_and_cond_parser_matrix() {
+        // 1. Point-free `match do` is retired; `match do 1 end do ... end` still works.
+        assert!(parse_source("match do | 1 -> :a | _ -> :b end").is_err());
+        assert!(parse_source("match do 1 -> :a end").is_err());
+        assert!(parse_source("match do 1 end").is_err());
+        assert!(parse_source("match do 1 end do | 1 -> :one | _ -> :other end").is_ok());
+
+        // 2. `<&>` is retired; `name :: multi` supports omitted-name, recited-name, and one-line forms.
+        assert!(parse_source("f :: <&>\nf :a = 1").is_err());
+        assert!(parse_source("f :: multi\n    | :dev -> 8080\n    | :prod -> 443").is_ok());
+        assert!(parse_source("f :: multi | :dev -> 8080 | :prod -> 443; f :prod").is_ok());
+        assert!(parse_source("f :: multi\nf | :dev -> 8080\nf | :prod -> 443").is_ok());
+        assert!(parse_source("f :: multi\nf | :http\n  | :dev -> 80\nf | :prod -> 443").is_ok());
+        // Polymorphic type variable named `multi` still parses cleanly.
+        assert!(parse_source("f :: multi -> multi\nf = x -> x").is_ok());
+
+        // Strict `multi` rejections: 0-clause, mixed forms, mismatched recited names, old `=`, guards, stacked.
+        for bad_multi in [
+            "f :: multi",
+            "f :: multi\nx = 1",
+            "f :: multi; f | :a -> 1",
+            "f :: multi\n    | :a -> 1\nf | :b -> 2",
+            "f :: multi\nf | :a -> 1\n    | :b -> 2",
+            "f :: multi\nbar | :a -> 1",
+            "f :: multi\nf | :a -> 1\nbar | :b -> 2",
+            "f :: multi\nf :a = 1",
+            "f :: multi\nf = x -> x",
+            "f :: multi\n    | (n :: Int) if n > 0 -> 1",
+            "f :: multi\n    | (n :: Int) where n > 0 -> 1",
+            "f :: Int -> Int\nf :: multi\n    | :a -> 1",
+            "f :: multi\nf :: Int -> Int\nf x = x",
+        ] {
+            assert!(
+                parse_source(bad_multi).is_err(),
+                "expected parse rejection for invalid multi declaration:\n{}",
+                bad_multi
+            );
+        }
+
+        // 3. Parenthesized 1-element tuples `(e1,)` and trailing-comma guardrails.
+        for good_tup in [
+            "(1,)",
+            "(1, 2,)",
+            "((1, 2),)",
+            "((1,), 2)",
+            "((1,),)",
+            "f :: (Int,) -> Int\nf (x,) = x",
+        ] {
+            assert!(
+                parse_source(good_tup).is_ok(),
+                "expected valid tuple syntax for `{good_tup}`"
+            );
+        }
+        for bad_tup in ["(,)", "(1,,)", "(, 1)", "x = 1,", "1,"] {
+            assert!(
+                parse_source(bad_tup).is_err(),
+                "expected parse rejection for `{bad_tup}`"
+            );
+        }
+
+        // 4. Context-sensitive `cond do` and `cond` as a live variable.
+        for good_cond in [
+            "cond = 1; cond + 2",
+            "f = cond -> cond",
+            "if cond do 1 else 2 end",
+            "if not cond do 1 else 2 end",
+            "match cond do | true -> 1 | false -> 2 end",
+            "match cond do | true -> 1 | false -> 2 end + do 99 end",
+            "match cond do | a -> 1 | else -> 2 end do | 1 -> :one | _ -> :other end",
+            "if cond do | a -> true | else -> false end do 1 else 2 end",
+            "if flag do cond do | a -> 1 | else -> 2 end else 3 end",
+            "if a do 1 else if cond do | b -> true | else -> false end do 2 else 3 end",
+            "cond do | a -> 1 | b -> 2 end",
+            "cond do | a -> 1 | else -> 2 end",
+            "#(cond do | % >= 90 -> \"A\" | else -> \"F\" end)",
+        ] {
+            assert!(
+                parse_source(good_cond).is_ok(),
+                "expected valid parse for `{good_cond}`"
+            );
+        }
+        for bad_cond in [
+            "cond do end",
+            "cond do | else -> 1 | a -> 2 end",
+            "cond do | a -> 1 | else -> 2 | else -> 3 end",
+            "cond do | a end",
+            "cond do | -> 1 end",
+            "cond do | a -> end",
+        ] {
+            assert!(
+                parse_source(bad_cond).is_err(),
+                "expected parse rejection for `{bad_cond}`"
+            );
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r1_parser_regressions() {
+        // R1-A-HIGH-1: large run of typed lambdas (`x :: Int -> x + 1`) followed by a
+        // large comment gap and `; y = 1` parses in linear time without quadratic
+        // `as_multi_header_line` or `has_semi_between_spans` rescans.
+        let mut sig_dos = String::with_capacity(128 * 1024);
+        for _ in 0..3000 {
+            sig_dos.push_str("x :: Int -> x + 1\n");
+        }
+        sig_dos.push_str(";; ");
+        for _ in 0..4096 {
+            sig_dos.push('a');
+        }
+        sig_dos.push_str("\n; y = 1\n");
+        assert!(
+            parse_source(&sig_dos).is_ok(),
+            "long run of typed lambdas must parse cleanly in linear time"
+        );
+        // Combining stacked signatures with `multi` is still rejected cleanly.
+        assert!(parse_source("f :: Int -> Int\nf :: multi\n    | :a -> 1\n").is_err());
+
+        // R1-A-HIGH-2: long list of `if` expressions in a single token slice
+        // (both with and without `grammar`) parses in linear time without
+        // unconditional `rposition` scans per `if`.
+        let mut if_chain = String::from("[");
+        for i in 0..1500 {
+            if i > 0 {
+                if_chain.push_str(", ");
+            }
+            if_chain.push_str("if true do 1 else 2 end");
+        }
+        if_chain.push(']');
+        assert!(
+            parse_source(&if_chain).is_ok(),
+            "1500-element `if` list must parse cleanly in linear time"
+        );
+        let mut grammar_if_chain = String::from("[");
+        for i in 0..500 {
+            if i > 0 {
+                grammar_if_chain.push_str(", ");
+            }
+            grammar_if_chain.push_str(
+                "if handle b = grammar do token a { 'x' } end with do | E _ -> true end do 1 else 2 end",
+            );
+        }
+        grammar_if_chain.push(']');
+        assert!(
+            parse_source(&grammar_if_chain).is_ok(),
+            "500-element `if handle ... grammar ...` list must parse cleanly in linear time"
+        );
+
+        // R1-A-HIGH-3: `parse_cond` checks nesting depth BEFORE parsing each arm
+        // and raises `self.depth` across arm tests, arm bodies, and `else` arms.
+        let mut huge_cond = String::from("cond do\n");
+        for _ in 0..5000 {
+            huge_cond.push_str("    | true -> 1\n");
+        }
+        huge_cond.push_str("end\n");
+        let huge_err = parse_source(&huge_cond)
+            .expect_err("5000-arm `cond` must fail closed at MAX_PARSE_DEPTH")
+            .to_string();
+        assert!(
+            huge_err.contains("Maximum expression nesting depth"),
+            "expected nesting depth error for huge `cond`, got: {huge_err}"
+        );
+
+        let mut nested_cond = String::new();
+        for _ in 0..120 {
+            nested_cond.push_str("cond do | true -> 1 | false -> 2 | else -> ");
+        }
+        nested_cond.push('0');
+        for _ in 0..120 {
+            nested_cond.push_str(" end");
+        }
+        let nested_err = parse_source(&nested_cond)
+            .expect_err("120-level nested `cond` must fail closed at MAX_PARSE_DEPTH")
+            .to_string();
+        assert!(
+            nested_err.contains("Maximum expression nesting depth"),
+            "expected nesting depth error for 120-level nested `cond`, got: {nested_err}"
+        );
+
+        // R1-B-LOW-2: SetLitKey::Display renders 1-element tuples with trailing comma `(1,)`.
+        let dup_err = parse_source("#{(1,), (1,)}")
+            .expect_err("duplicate 1-element tuple in set literal must be rejected")
+            .to_string();
+        assert!(
+            dup_err.contains("(1,)"),
+            "duplicate 1-element tuple set error must render `(1,)`, got: {dup_err}"
+        );
+
+        // R1-B-LOW-4: `cond` called as a user function with a plain value block
+        // parses as a normal function call, while `cond do end` and `cond do true -> 1 end`
+        // still dispatch to `parse_cond`.
+        assert!(
+            parse_source("cond = x -> x + 1\ncond do a = 10; a + 5 end").is_ok(),
+            "user function `cond` applied to plain value block must parse"
+        );
+        let empty_cond_err = parse_source("cond do end")
+            .expect_err("`cond do end` must still dispatch to `parse_cond`")
+            .to_string();
+        assert!(
+            empty_cond_err.contains("must contain at least one arm"),
+            "expected cond empty-arm diagnostic, got: {empty_cond_err}"
+        );
+        let nobar_cond_err = parse_source("cond do true -> 1 end")
+            .expect_err("`cond do true -> 1 end` must still dispatch to `parse_cond`")
+            .to_string();
+        assert!(
+            nobar_cond_err.contains("Expected leading `|`"),
+            "expected cond missing-bar diagnostic, got: {nobar_cond_err}"
+        );
+
+        // R1-B-LOW-5: `has_semi_between_spans` returns false across distinct macro origins
+        // even when raw source bytes between the two offsets contain `;`.
+        let src = Source::source("a = 1; b = 2");
+        let origin_a = Arc::new(crate::common::MacroOrigin {
+            macro_name: "m1".to_string(),
+            call_site: Span::new(&src, 0, 1),
+        });
+        let origin_b = Arc::new(crate::common::MacroOrigin {
+            macro_name: "m2".to_string(),
+            call_site: Span::new(&src, 7, 1),
+        });
+        let sp_plain_1 = Span::new(&src, 0, 5);
+        let sp_plain_2 = Span::new(&src, 7, 5);
+        assert!(Parser::has_semi_between_spans(&sp_plain_1, &sp_plain_2));
+        let sp_mac_1 = sp_plain_1.with_shared_macro_origin(&origin_a);
+        let sp_mac_2 = sp_plain_2.with_shared_macro_origin(&origin_b);
+        assert!(!Parser::has_semi_between_spans(&sp_mac_1, &sp_mac_2));
+        assert!(!Parser::has_semi_between_spans(&sp_plain_1, &sp_mac_2));
+    }
+
+    #[test]
+    fn wave13b15_audit_r2_match_owner_cache_and_sig_multi_validation() {
+        // R2-A-HIGH-1: 3,000 `match cond do | true -> 1 end` items sharing one
+        // slice must parse in linear time via `match_owner_cache`.
+        let mut list_3k = String::with_capacity(110_000);
+        list_3k.push_str("cond = true\n[");
+        for i in 0..3000 {
+            if i > 0 {
+                list_3k.push_str(", ");
+            }
+            list_3k.push_str("match cond do | true -> 1 end");
+        }
+        list_3k.push_str("]\n");
+        assert!(
+            parse_source(&list_3k).is_ok(),
+            "3,000 match cond expressions in a list must parse cleanly"
+        );
+
+        // R2-B-MED-2: non-signature lines directly above `x :: multi` must parse.
+        assert!(
+            parse_source("x :: Int -> x + 1\nx :: multi\n    | 0 -> 1\n    | (n :: Int) -> n\n")
+                .is_ok()
+        );
+        assert!(
+            parse_source("x :: Int + 1\nx :: multi\n    | 0 -> 1\n    | (n :: Int) -> n\n")
+                .is_ok()
+        );
+        assert!(
+            parse_source("x :: Int -> Int\nx :: multi\n    | 0 -> 1\n    | (n :: Int) -> n\n")
+                .is_err()
         );
     }
 }

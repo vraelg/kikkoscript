@@ -2832,7 +2832,11 @@ where
                         format_witness(a, sub_ty, resolve_adt_ctors)
                     })
                     .collect();
-                format!("({})", parts.join(", "))
+                if parts.len() == 1 {
+                    format!("({},)", parts[0])
+                } else {
+                    format!("({})", parts.join(", "))
+                }
             }
             Ctor::ListNil => "[]".to_string(),
             Ctor::ListCons => format_list_witness(pat, ty, resolve_adt_ctors),
@@ -3693,5 +3697,26 @@ mod tests {
             _ => panic!("expected MemberRowInfo::Variant"),
         }
         assert_eq!(var_steps, 3);
+    }
+
+    #[test]
+    fn wave13b15_format_witness_renders_one_tuple_with_trailing_comma() {
+        let mut resolve = |_: &str, _: &[Ty]| None;
+        let one_pat = Pat::ctor(Ctor::Tuple(1), vec![Pat::ctor(Ctor::Bool(false), Vec::new())]);
+        let one_ty = Ty::Tuple(vec![Ty::Bool]);
+        assert_eq!(format_witness(&one_pat, &one_ty, &mut resolve), "(false,)");
+
+        let two_pat = Pat::ctor(
+            Ctor::Tuple(2),
+            vec![
+                Pat::ctor(Ctor::Bool(false), Vec::new()),
+                Pat::ctor(Ctor::Bool(true), Vec::new()),
+            ],
+        );
+        let two_ty = Ty::Tuple(vec![Ty::Bool, Ty::Bool]);
+        assert_eq!(
+            format_witness(&two_pat, &two_ty, &mut resolve),
+            "(false, true)"
+        );
     }
 }

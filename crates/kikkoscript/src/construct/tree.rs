@@ -89,8 +89,8 @@ pub enum TypeExpr {
     /// Explicit set-theoretic intersection type annotation (`String & not "a"`,
     /// or combined from adjacent stacked `name :: ...` overload declarations).
     Intersection(Vec<Spanned<TypeExpr>>),
-    /// Synthesized Castagna multi-dispatch umbrella (`name :: <&>`) above
-    /// pattern-matching function equations. Rejected fail-closed anywhere else.
+    /// Synthesized Castagna multi-dispatch umbrella (`name :: multi`) above
+    /// `| pat -> body` clauses. Rejected fail-closed anywhere else.
     InferIntersection,
     /// Qualified trait and/or record-field constraint annotation
     /// (`Describe[a] => a -> String`, `r has { val :: a } => r -> r`,
@@ -1436,7 +1436,7 @@ impl TypeExpr {
     /// Returns `true` when this type expression (after unwrapping `Constrained`)
     /// is a top-level `TypeExpr::Intersection` containing at least one function
     /// arm (`A -> B`), which is disallowed on top-level function declarations in
-    /// favor of adjacent stacked `name :: ...` signatures or `name :: <&>`.
+    /// favor of adjacent stacked `name :: ...` signatures or `name :: multi`.
     pub fn is_top_level_fn_intersection(&self) -> bool {
         match self.peel_constrained() {
             TypeExpr::Intersection(arms) => arms.iter().any(|a| a.item.has_top_level_fn_arm()),

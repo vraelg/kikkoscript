@@ -587,6 +587,7 @@ fn finish_document_analysis(
         true,
         None,
         source,
+        Some(&raw_tokens.item),
         &pipeline.meta.symbol_names,
         &pipeline.env_schemes,
         &mut index,

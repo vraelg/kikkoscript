@@ -362,7 +362,7 @@ evaluate-fleet-manifest = manifest-ii extra-verify-flags -> do
 end
 
 sample-manifest = ''''
-    ; Kikko NixOS production fleet policy in inert `.ii` format
+    ;; Kikko NixOS production fleet policy in inert `.ii` format
     {
         :kikko/fleet "tokyo-core"
         :kikko/updated #inst "2026-12-18T12:00:00Z"

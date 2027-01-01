@@ -432,7 +432,7 @@ end
 
 ;;; Short-circuiting `Option` pipeline macro (Clojure `some->>`), lowering each
 ;;; step in `do ... end` to left-to-right `|?>` optional chaining:
-;;; `some-pipe (map-get :db cfg) do :host ; step 1 ... end`
+;;; `some-pipe (map-get :db cfg) do :host ;; step 1 ... end`
 macro some-pipe = [..args] -> do
     is-op = target tok -> match tok.item do
         | Op s | Op-Tight s | Op-Prefix s | Op-Postfix s -> s == target
@@ -583,12 +583,12 @@ end
 
 impl Eq for List[a] where Eq[a] do
     eq = xs ys -> do
-        go = a b -> match (a, b) do
+        iter = a b -> match (a, b) do
             | ([], []) -> true
-            | ([hx, ..tx], [hy, ..ty]) -> if eq hx hy do go tx ty else false end
+            | ([hx, ..tx], [hy, ..ty]) -> if eq hx hy do iter tx ty else false end
             | _ -> false
         end
-        if list-len xs != list-len ys do false else go xs ys end
+        if list-len xs != list-len ys do false else iter xs ys end
     end
 end
 
@@ -699,11 +699,11 @@ count = list-len
 
 ;;; Tail-recursive left fold over `coll` starting from `init`.
 reduce = step init coll -> do
-    go = acc remaining -> match remaining do
+    iter = acc remaining -> match remaining do
         | [] -> acc
-        | [item, ..tail-items] -> go (step acc item) tail-items
+        | [item, ..tail-items] -> iter (step acc item) tail-items
     end
-    go init coll
+    iter init coll
 end
 
 ;;; Tail-recursive right fold over `coll` starting from `init` (zero stack growth).
@@ -711,48 +711,48 @@ reduce-right = step init coll -> reduce (acc item -> step item acc) init (list-r
 
 ;;; Short-circuiting tail-recursive left fold over `coll` returning `Result[acc, e]`.
 try-reduce = step init coll -> do
-    go = acc remaining -> match remaining do
+    iter = acc remaining -> match remaining do
         | [] -> Ok acc
         | [item, ..tail-items] -> match step acc item do
-            | Ok next-acc -> go next-acc tail-items
+            | Ok next-acc -> iter next-acc tail-items
             | Err err -> Err err
         end
     end
-    go init coll
+    iter init coll
 end
 
 ;;; Invokes `action` on every element of `coll` in order for its effects, returning `()`.
 for-each = action coll -> do
-    go = remaining -> match remaining do
+    iter = remaining -> match remaining do
         | [] -> ()
         | [item, ..tail-items] -> do
             _ = action item
-            go tail-items
+            iter tail-items
         end
     end
-    go coll
+    iter coll
 end
 
 ;;; Maps `transform` over every element of `coll` in O(N) time.
 map = transform coll -> do
-    go = acc remaining -> match remaining do
+    iter = acc remaining -> match remaining do
         | [] -> acc
-        | [item, ..tail-items] -> go [..acc, transform item] tail-items
+        | [item, ..tail-items] -> iter [..acc, transform item] tail-items
     end
-    go [] coll
+    iter [] coll
 end
 
 ;;; Keeps only elements of `coll` satisfying `pred`.
 filter = pred coll -> do
-    go = acc remaining -> match remaining do
+    iter = acc remaining -> match remaining do
         | [] -> acc
         | [item, ..tail-items] -> if pred item do
-            go [..acc, item] tail-items
+            iter [..acc, item] tail-items
         else
-            go acc tail-items
+            iter acc tail-items
         end
     end
-    go [] coll
+    iter [] coll
 end
 
 ;;; Removes elements of `coll` satisfying `pred`.
@@ -760,23 +760,23 @@ remove = pred coll -> filter (complement pred) coll
 
 ;;; Maps `transform :: a -> Option[b]` over `coll`, keeping `Some` payloads.
 keep = transform coll -> do
-    go = acc remaining -> match remaining do
+    iter = acc remaining -> match remaining do
         | [] -> acc
         | [item, ..tail-items] -> match transform item do
-            | Some kept -> go [..acc, kept] tail-items
-            | None -> go acc tail-items
+            | Some kept -> iter [..acc, kept] tail-items
+            | None -> iter acc tail-items
         end
     end
-    go [] coll
+    iter [] coll
 end
 
 ;;; Maps `transform :: a -> List[b]` over `coll` and concatenates results.
 flat-map = transform coll -> do
-    go = acc remaining -> match remaining do
+    iter = acc remaining -> match remaining do
         | [] -> acc
-        | [item, ..tail-items] -> go (acc ++ transform item) tail-items
+        | [item, ..tail-items] -> iter (acc ++ transform item) tail-items
     end
-    go [] coll
+    iter [] coll
 end
 
 ;;; Concatenates a list of lists into a single list.
@@ -786,126 +786,126 @@ concat = colls -> reduce (acc coll -> acc ++ coll) [] colls
 interpose = sep coll -> match coll do
     | [] -> []
     | [first-item, ..rest-items] -> do
-        go = acc remaining -> match remaining do
+        iter = acc remaining -> match remaining do
             | [] -> acc
-            | [item, ..tail-items] -> go [..acc, sep, item] tail-items
+            | [item, ..tail-items] -> iter [..acc, sep, item] tail-items
         end
-        go [first-item] rest-items
+        iter [first-item] rest-items
     end
 end
 
 ;;; Returns `true` if any element of `coll` satisfies `pred` (short-circuiting).
 any = pred coll -> do
-    go = remaining -> match remaining do
+    scan = remaining -> match remaining do
         | [] -> false
-        | [item, ..tail-items] -> if pred item do true else go tail-items end
+        | [item, ..tail-items] -> if pred item do true else scan tail-items end
     end
-    go coll
+    scan coll
 end
 
 ;;; Returns `true` if every element of `coll` satisfies `pred` (short-circuiting).
 all = pred coll -> do
-    go = remaining -> match remaining do
+    scan = remaining -> match remaining do
         | [] -> true
-        | [item, ..tail-items] -> if pred item do go tail-items else false end
+        | [item, ..tail-items] -> if pred item do scan tail-items else false end
     end
-    go coll
+    scan coll
 end
 
 ;;; Returns `Some item` for the first element matching `pred`, or `None`.
 find = pred coll -> do
-    go = remaining -> match remaining do
+    scan = remaining -> match remaining do
         | [] -> None
-        | [item, ..tail-items] -> if pred item do Some item else go tail-items end
+        | [item, ..tail-items] -> if pred item do Some item else scan tail-items end
     end
-    go coll
+    scan coll
 end
 
 ;;; Returns the 0-based index of the first element matching `pred`, or `None`.
 find-index = pred coll -> do
-    go = idx remaining -> match remaining do
+    scan = idx remaining -> match remaining do
         | [] -> None
-        | [item, ..tail-items] -> if pred item do Some idx else go (idx + 1) tail-items end
+        | [item, ..tail-items] -> if pred item do Some idx else scan (idx + 1) tail-items end
     end
-    go 0 coll
+    scan 0 coll
 end
 
 ;;; Returns the first `limit` elements of `coll`.
 take = limit coll -> do
-    go = left acc remaining -> if left <= 0 do
+    step = left acc remaining -> if left <= 0 do
         acc
     else
         match remaining do
             | [] -> acc
-            | [item, ..tail-items] -> go (left - 1) [..acc, item] tail-items
+            | [item, ..tail-items] -> step (left - 1) [..acc, item] tail-items
         end
     end
-    go limit [] coll
+    step limit [] coll
 end
 
 ;;; Returns the longest prefix of `coll` whose elements satisfy `pred`.
 take-while = pred coll -> do
-    go = acc remaining -> match remaining do
+    step = acc remaining -> match remaining do
         | [] -> acc
-        | [item, ..tail-items] -> if pred item do go [..acc, item] tail-items else acc end
+        | [item, ..tail-items] -> if pred item do step [..acc, item] tail-items else acc end
     end
-    go [] coll
+    step [] coll
 end
 
 ;;; Drops the first `limit` elements of `coll`.
 drop = limit coll -> do
-    go = left remaining -> if left <= 0 do
+    step = left remaining -> if left <= 0 do
         remaining
     else
         match remaining do
             | [] -> []
-            | [_, ..tail-items] -> go (left - 1) tail-items
+            | [_, ..tail-items] -> step (left - 1) tail-items
         end
     end
-    go limit coll
+    step limit coll
 end
 
 ;;; Drops the longest prefix of `coll` whose elements satisfy `pred`, returning the remaining tail.
 drop-while = pred coll -> do
-    go = remaining -> match remaining do
+    step = remaining -> match remaining do
         | [] -> []
-        | [item, ..tail-items] -> if pred item do go tail-items else remaining end
+        | [item, ..tail-items] -> if pred item do step tail-items else remaining end
     end
-    go coll
+    step coll
 end
 
 ;;; Partitions `coll` in a single pass into `(matching, non-matching)` preserving order.
 split-by = pred coll -> do
-    go = yes no remaining -> match remaining do
+    step = yes no remaining -> match remaining do
         | [] -> (yes, no)
         | [item, ..tail-items] -> if pred item do
-            go [..yes, item] no tail-items
+            step [..yes, item] no tail-items
         else
-            go yes [..no, item] tail-items
+            step yes [..no, item] tail-items
         end
     end
-    go [] [] coll
+    step [] [] coll
 end
 
 ;;; Generates the half-open integer list `[start, start + 1, ..., stop - 1]`.
 range = start stop -> do
-    go = current acc -> if current >= stop do
+    step = current acc -> if current >= stop do
         acc
     else
-        go (current + 1) [..acc, current]
+        step (current + 1) [..acc, current]
     end
-    go start []
+    step start []
 end
 
 ;;; Pairs each element of `coll` with its integer index starting from `start`
 ;;; (`enumerate-from 1 ["a", "b"] == [(1, "a"), (2, "b")]`) in a single O(N) pass.
 enumerate-from = start coll -> do
-    go = idx acc remaining -> match remaining do
+    iter = idx acc remaining -> match remaining do
         | [] -> acc
         | [item] -> [..acc, (idx, item)]
-        | [item, ..tail-items] -> go (idx + 1) [..acc, (idx, item)] tail-items
+        | [item, ..tail-items] -> iter (idx + 1) [..acc, (idx, item)] tail-items
     end
-    go start [] coll
+    iter start [] coll
 end
 
 ;;; Pairs each element of `coll` with its 0-based integer index
@@ -916,24 +916,24 @@ enumerate = coll -> enumerate-from 0 coll
 ;;; Takes arguments in positional `(left, right)` order; in `|>` pipelines where the
 ;;; piped value is the left list, write `xs |> flip zip ys`.
 zip = left right -> do
-    go = acc left-rem right-rem -> match (left-rem, right-rem) do
+    iter = acc left-rem right-rem -> match (left-rem, right-rem) do
         | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
-            go [..acc, (left-item, right-item)] left-tail right-tail
+            iter [..acc, (left-item, right-item)] left-tail right-tail
         | _ -> acc
     end
-    go [] left right
+    iter [] left right
 end
 
 ;;; Combines corresponding elements of `left` and `right` with `combine`,
 ;;; stopping at the shorter list. Takes lists in positional `(left, right)` order;
 ;;; when piping the left list into `|>`, write `xs |> flip (zip-with combine) ys`.
 zip-with = combine left right -> do
-    go = acc left-rem right-rem -> match (left-rem, right-rem) do
+    iter = acc left-rem right-rem -> match (left-rem, right-rem) do
         | ([left-item, ..left-tail], [right-item, ..right-tail]) ->
-            go [..acc, combine left-item right-item] left-tail right-tail
+            iter [..acc, combine left-item right-item] left-tail right-tail
         | _ -> acc
     end
-    go [] left right
+    iter [] left right
 end
 
 ;;; Transposes a list of rows into columns, stopping at the shortest row
@@ -947,11 +947,11 @@ transpose = rows -> match rows do
             | [[head, ..tail-items], ..more] ->
                 peel [..heads, head] [..tails, tail-items] more
         end
-        go = acc cur -> match peel [] [] cur do
-            | Some (col, next-rows) -> go [..acc, col] next-rows
+        step = acc cur -> match peel [] [] cur do
+            | Some (col, next-rows) -> step [..acc, col] next-rows
             | None -> acc
         end
-        go [] rows
+        step [] rows
     end
 end
 
@@ -965,18 +965,18 @@ map-zip = keys vals -> map-from (zip keys vals)
 partition = size coll -> if size <= 0 do
     []
 else
-    go = acc cur n remaining -> match remaining do
+    step = acc cur n remaining -> match remaining do
         | [] -> acc
         | [item, ..tail-items] -> do
             next-cur = [..cur, item]
             if n + 1 == size do
-                go [..acc, next-cur] [] 0 tail-items
+                step [..acc, next-cur] [] 0 tail-items
             else
-                go acc next-cur (n + 1) tail-items
+                step acc next-cur (n + 1) tail-items
             end
         end
     end
-    go [] [] 0 coll
+    step [] [] 0 coll
 end
 
 ;;; Splits `coll` into consecutive chunks of length `size`, preserving any trailing
@@ -985,58 +985,58 @@ end
 partition-all = size coll -> if size <= 0 do
     []
 else
-    go = acc cur n remaining -> match remaining do
+    step = acc cur n remaining -> match remaining do
         | [] -> if n == 0 do acc else [..acc, cur] end
         | [item, ..tail-items] -> do
             next-cur = [..cur, item]
             if n + 1 == size do
-                go [..acc, next-cur] [] 0 tail-items
+                step [..acc, next-cur] [] 0 tail-items
             else
-                go acc next-cur (n + 1) tail-items
+                step acc next-cur (n + 1) tail-items
             end
         end
     end
-    go [] [] 0 coll
+    step [] [] 0 coll
 end
 
 ;;; Removes consecutive duplicate elements from `coll` in O(N) time
 ;;; (`dedupe [1, 1, 2, 2, 1] == [1, 2, 1]`).
 dedupe = coll -> do
-    go = prev acc remaining -> match remaining do
+    step = prev acc remaining -> match remaining do
         | [] -> acc
         | [item, ..tail-items] -> match prev do
-            | Some p if p == item -> go prev acc tail-items
-            | _ -> go (Some item) [..acc, item] tail-items
+            | Some p if p == item -> step prev acc tail-items
+            | _ -> step (Some item) [..acc, item] tail-items
         end
     end
-    go None [] coll
+    step None [] coll
 end
 
 ;;; Removes duplicate elements from `coll`, preserving first-occurrence order
 ;;; (`distinct [3, 1, 2, 1, 3] == [3, 1, 2]`).
 distinct = coll -> do
-    go = seen acc remaining -> match remaining do
+    step = seen acc remaining -> match remaining do
         | [] -> acc
         | [item, ..tail-items] -> if set-has item seen do
-            go seen acc tail-items
+            step seen acc tail-items
         else
-            go (set-conj item seen) [..acc, item] tail-items
+            step (set-conj item seen) [..acc, item] tail-items
         end
     end
-    go #{} [] coll
+    step #{} [] coll
 end
 
 ;;; Returns the first `Some` value produced by applying `probe` across `coll`
 ;;; (short-circuiting), or `None` if every element yields `None`.
 some = probe coll -> do
-    go = remaining -> match remaining do
+    scan = remaining -> match remaining do
         | [] -> None
         | [item, ..tail-items] -> match probe item do
             | Some found -> Some found
-            | None -> go tail-items
+            | None -> scan tail-items
         end
     end
-    go coll
+    scan coll
 end
 
 ;;; Sums all elements of `nums` (`Arith[a] => List[a] -> a`, returning `zero` on `[]`).
@@ -1295,7 +1295,7 @@ impl Ord for Bytes do
         la = bytes-len a
         lb = bytes-len b
         n = if la < lb do la else lb end
-        go = idx -> if idx >= n do
+        scan = idx -> if idx >= n do
             if la < lb do LT else if la > lb do GT else EQ end
         else
             match (bytes-get idx a, bytes-get idx b) do
@@ -1304,12 +1304,12 @@ impl Ord for Bytes do
                 else if ba > bb do
                     GT
                 else
-                    go (idx + 1)
+                    scan (idx + 1)
                 end
                 | _ -> EQ
             end
         end
-        go 0
+        scan 0
     end
 end
 
@@ -1332,6 +1332,10 @@ impl Ord for List[a] where Ord[a] do
             | ord -> ord
         end
     end
+end
+
+impl Ord for (a,) where Ord[a] do
+    compare = (a1,) (b1,) -> compare a1 b1
 end
 
 impl Ord for (a, b) where (Ord[a], Ord[b]) do
@@ -1611,20 +1615,20 @@ str-scrub-ansi = text -> regex-replace /\e '[' <[\x30..\x3F]>* <[\x20..\x2F]>* <
 ;;; Formats a signed 64-bit integer as lowercase hexadecimal (overflow-safe for `i64::MIN`).
 int-to-hex = n -> do
     hex-digit = d -> option-or "" (str-byte-slice-opt d (d + 1) "0123456789abcdef")
-    go = v acc ->
-        if v == 0 do str-concat acc else go (v / 16) [hex-digit (v mod 16), ..acc] end
+    step = v acc ->
+        if v == 0 do str-concat acc else step (v / 16) [hex-digit (v mod 16), ..acc] end
     if n == 0 do
         "0"
     else if n < 0 do
         u = 0 - (n + 1)
         lo = (u mod 16) + 1
         if lo == 16 do
-            "-" ~ go (u / 16 + 1) ["0"]
+            "-" ~ step (u / 16 + 1) ["0"]
         else
-            "-" ~ go (u / 16) [hex-digit lo]
+            "-" ~ step (u / 16) [hex-digit lo]
         end
     else
-        go n []
+        step n []
     end
 end
 
@@ -1638,17 +1642,17 @@ regex-replace-with = rx transform text -> match regex-find-all rx text do
     | [] -> text
     | matches -> do
         len = str-byte-len text
-        go = cursor acc rest-matches -> match rest-matches do
+        scan = cursor acc rest-matches -> match rest-matches do
             | [] -> str-concat [..acc, option-or "" (str-byte-slice-opt cursor len text)]
             | [m, ..more] -> do
                 seg-start = max cursor m.start
                 next-cursor = max seg-start m.end
                 prefix = option-or "" (str-byte-slice-opt cursor seg-start text)
                 repl = transform m
-                go next-cursor [..acc, prefix, repl] more
+                scan next-cursor [..acc, prefix, repl] more
             end
         end
-        go 0 [] matches
+        scan 0 [] matches
     end
 end
 
@@ -1736,6 +1740,10 @@ impl To-String for Map[k, v] where (To-String[k], To-String[v]) do
             "{ " ~ str-join ", " (map ((k, v) -> to-string k ~ " " ~ to-string v) entries) ~ " }"
         end
     end
+end
+
+impl To-String for (a,) where To-String[a] do
+    to-string = (x,) -> "(" ~ to-string x ~ ",)"
 end
 
 impl To-String for (a, b) where (To-String[a], To-String[b]) do

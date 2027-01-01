@@ -39,7 +39,7 @@ kikkoscript = { version = "0.1", optional = true }
 
 ## 2. Typed Values Across the Boundary (`#[derive(Inject)]`)
 
-`Inject` handles bidirectional serialization (`Data <-> T`), depth-bounded deserialization (`MAX_INJECT_DEPTH = 128`), and static KikkoScript type inference (`Inject::ty()`).
+`Inject` handles bidirectional serialization (`Data <-> T`, including 1-element tuples `(A,)` through 4-tuples for both `Inject` and `HostReturn`), depth-bounded deserialization (`MAX_INJECT_DEPTH = 128`), and static KikkoScript type inference (`Inject::ty()`).
 
 - Named Rust struct fields automatically map from `snake_case` to KikkoScript `kebab-case` (`max_retries` <-> `max-retries`), with `#[inject(rename = "...")]` overrides.
 - Rust enums map to nominal KikkoScript `Title-Kebab` labels (`#[inject(name = "Rate-Limited")]`) and bridge automatically into declared non-opaque KikkoScript `type` ADTs with exact constructor-set verification.

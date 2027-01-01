@@ -322,7 +322,8 @@ mod tests {
         assert!(is_balanced("node.end"));
         assert!(is_balanced("Span-Node { start = 0, end = 5 }"));
         assert!(is_balanced("\"unclosed { inside string\""));
-        assert!(is_balanced("1 ; do in comment\n"));
+        assert!(is_balanced("1 ;; do in comment\n"));
+        assert!(is_balanced("x = 1; y = 2; x + y"));
         // Nested string interpolation quotes & braces
         assert!(is_balanced("\"hello ${\"world\"}\""));
         assert!(!is_balanced("\"hello ${\"world\""));
@@ -348,11 +349,14 @@ mod tests {
         assert!(is_balanced("s = 'don\\'t close { brace'"));
         assert!(is_balanced("s = 'trailing backslash \\\\'"));
         assert!(is_balanced("s = \"interp=${ 'a}b' }\""));
-        // v2.1 set literals, qualified keywords, `@pub`, and point-free `match do`
+        // v2.1 set literals, qualified keywords, `@pub`, explicit `match`, and `cond do`
         assert!(!is_balanced("envs = #{:env/dev,\n"));
         assert!(is_balanced("envs = #{:env/dev,\n :env/prod}"));
-        assert!(!is_balanced("f = match do\n  | :ok -> 1\n"));
-        assert!(is_balanced("f = match do\n  | :ok -> 1\nend"));
+        assert!(!is_balanced("f = x -> match x do\n  | :ok -> 1\n"));
+        assert!(is_balanced("f = x -> match x do\n  | :ok -> 1\nend"));
+        assert!(!is_balanced("cond do\n  | a -> 1\n"));
+        assert!(is_balanced("cond do\n  | a -> 1\n  | else -> 2\nend"));
+        assert!(is_balanced("if cond do 1 else 2 end"));
         assert!(is_balanced("@pub { foo, bar as baz }"));
 
         // Option I pure `do ... [else ...] end` balance checks.
@@ -741,5 +745,21 @@ mod tests {
             );
             buffer.clear();
         }
+
+        // 8. `name :: multi` buffers across the header until clause lines arrive.
+        assert_eq!(
+            push_repl_line(&mut buffer, "tier-port :: multi\n", &repl.session),
+            BufferStatus::Continue
+        );
+        assert_eq!(
+            push_repl_line(&mut buffer, "    | :dev -> 8080\n", &repl.session),
+            BufferStatus::Ready
+        );
+        assert_eq!(repl.eval(&buffer, &mut out).unwrap(), None);
+        buffer.clear();
+        assert_eq!(
+            repl.eval("tier-port :dev", &mut out).unwrap(),
+            Some(Data::Integer(8080))
+        );
     }
 }

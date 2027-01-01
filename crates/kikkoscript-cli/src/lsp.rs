@@ -26,7 +26,7 @@
 //!   nested members), types, traits (with methods), effects, and macros
 //! - `textDocument/completion` suggesting local symbols, prelude functions,
 //!   built-in primitives, conditions, restarts, and keywords
-//! - `textDocument/formatting` via `kikkoscript::format_source`
+//! - `textDocument/formatting` via `kikkoscript::format_source_with_options`
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -37,7 +37,7 @@ use std::{
 };
 
 use kikkoscript::{
-    format_source,
+    format_source_with_options, FormatOptions,
     inspect::{
         analyze_document_with_options, analyze_module_document_with_options,
         byte_to_utf16_line_col, encode_semantic_tokens, highlight_doc_line_count_within_cap,
@@ -792,7 +792,13 @@ impl LspServer {
         let Some(doc) = self.docs.get(&uri) else {
             return Json::Array(Vec::new());
         };
-        let Ok(formatted) = format_source(&doc.text) else {
+        let opts = if self.allow_disk_reads && uri.starts_with("file://") {
+            let path = PathBuf::from(uri_to_display_path(&uri));
+            Manifest::resolve_format_options_for_path(&path).unwrap_or_default()
+        } else {
+            FormatOptions::default()
+        };
+        let Ok(formatted) = format_source_with_options(&doc.text, opts) else {
             return Json::Array(Vec::new());
         };
         if formatted == doc.text {
@@ -4736,5 +4742,50 @@ mod tests {
                 .is_empty()
         );
         assert!(server.docs.get(uri).unwrap().highlighter.is_none());
+    }
+
+    #[test]
+    fn lsp_formatting_respects_nearest_umibudo_fmt_multi_recite_name() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kikkoscript-lsp-fmt-{}", nanos));
+        let src_dir = dir.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(
+            dir.join("Umibudo.toml"),
+            "[package]\nname = \"lsp-fmt\"\nversion = \"0.1.0\"\n\n[fmt]\nmulti-recite-name = true\n",
+        )
+        .unwrap();
+        let kk_path = src_dir.join("main.kk");
+        let uri = path_to_file_uri(&kk_path.to_string_lossy());
+
+        let mut server = LspServer::new();
+        let mut sink = Vec::new();
+        server
+            .update_document(
+                &uri,
+                "tier-port :: multi\n    | :dev -> 8080\n    | :prod -> 443\n".to_string(),
+                &mut sink,
+            )
+            .unwrap();
+
+        let fmt_params = json_obj(vec![(
+            "textDocument",
+            json_obj(vec![("uri", Json::Str(uri.clone()))]),
+        )]);
+        let edits = server.handle_formatting(Some(&fmt_params));
+        let arr = edits.as_array().expect("expected formatting edit array");
+        assert_eq!(arr.len(), 1);
+        let new_text = arr[0].get("newText").and_then(Json::as_str).unwrap();
+        assert_eq!(
+            new_text,
+            "tier-port :: multi\ntier-port | :dev -> 8080\ntier-port | :prod -> 443\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

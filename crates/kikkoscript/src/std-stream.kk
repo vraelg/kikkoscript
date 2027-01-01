@@ -95,14 +95,14 @@ std = module do
         flat-mapping = f downstream -> Sink {
             init = downstream.init,
             step = acc item -> do
-                go = cur remaining -> match remaining do
+                iter = cur remaining -> match remaining do
                     | [] -> Continue cur
                     | [sub, ..rest] -> match downstream.step cur sub do
-                        | Continue next -> go next rest
+                        | Continue next -> iter next rest
                         | Reduced done -> Reduced done
                     end
                 end
-                go acc (f item)
+                iter acc (f item)
             end,
             complete = downstream.complete,
         }
@@ -357,14 +357,14 @@ std = module do
         collect :: s -> (s -> { init :: () -> acc can e, step :: acc -> a -> Stream-Step[acc] can e, complete :: acc -> out can e, .. } can e) -> List[a] -> out can e
         collect = sink xform coll -> do
             s = xform sink
-            go = acc remaining -> match remaining do
+            step = acc remaining -> match remaining do
                 | [] -> s.complete acc
                 | [item, ..rest] -> match s.step acc item do
-                    | Continue next -> go next rest
+                    | Continue next -> step next rest
                     | Reduced done -> s.complete done
                 end
             end
-            go (s.init ()) coll
+            step (s.init ()) coll
         end
 
         ;;; Drives a list directly into `sink` with no intermediate transform.
@@ -404,14 +404,14 @@ std = module do
         collect-queue :: s -> (s -> { init :: () -> acc can e, step :: acc -> a -> Stream-Step[acc] can e, complete :: acc -> out can e, .. } can e) -> { recv :: () -> Option[a] can e, .. } -> out can e
         collect-queue = sink xform queue -> do
             s = xform sink
-            go = acc -> match queue.recv () do
+            drain = acc -> match queue.recv () do
                 | None -> s.complete acc
                 | Some item -> match s.step acc item do
-                    | Continue next -> go next
+                    | Continue next -> drain next
                     | Reduced done -> s.complete done
                 end
             end
-            go (s.init ())
+            drain (s.init ())
         end
     end
 end

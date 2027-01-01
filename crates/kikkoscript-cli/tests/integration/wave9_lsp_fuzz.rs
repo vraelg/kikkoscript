@@ -485,7 +485,7 @@ fn wave9_reaudit_r1_s2_hmac_authenticated_cache_rejects_unauthenticated_kkb_and_
     let check_ii_path = find_first_check_ii(&victim_xdg);
     let orig_ii = fs::read_to_string(&check_ii_path).unwrap();
     assert!(
-        orig_ii.starts_with("; kk-cache-mac-v1:"),
+        orig_ii.starts_with(";; kk-cache-mac-v1:"),
         "check cache must carry HMAC header"
     );
     let tampered_ii = orig_ii.replace("\"Int\"", "\"FORGED-TYPE\"");

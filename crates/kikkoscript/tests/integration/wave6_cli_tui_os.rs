@@ -440,7 +440,7 @@ c-pid = pid () > 0
 c-cwd = is-ok (cwd ())
 c-which = is-some (which "sh")
 
-; Per-call Proc-Req.timeout-ms fires Proc-Timeout and rejects non-positive values.
+;; Per-call Proc-Req.timeout-ms fires Proc-Timeout and rejects non-positive values.
 c-timeout = match exec-proc (Proc-Req { ..default-proc, argv = [sleep-bin, "5"], timeout-ms = Some 50 }) do
     | Err (Proc-Timeout _) -> true
     | _ -> false
@@ -450,8 +450,8 @@ c-bad-timeout = match exec-proc (Proc-Req { ..default-proc, argv = [sleep-bin, "
     | _ -> false
 end
 
-; Extended Dir-Cap ops: dir-path, dir-mkdir-all, dir-write-file, dir-lstat (uid/gid),
-; dir-symlink, dir-readlink, dir-rename, dir-remove-all, and ro-dir write refusal.
+;; Extended Dir-Cap ops: dir-path, dir-mkdir-all, dir-write-file, dir-lstat (uid/gid),
+;; dir-symlink, dir-readlink, dir-rename, dir-remove-all, and ro-dir write refusal.
 c-path = is-ok (dir-path rw)
 c-mkdir = is-ok (dir-mkdir-all 493 rw "deep/nested/tree")
 c-write = is-ok (dir-write-file rw "deep/nested/tree/a.txt" "payload-1")

@@ -5,7 +5,9 @@
 use crate::{
     common::{Lit, Source, Spanned},
     compat::*,
-    construct::token::{Delim, DoEndElseTracker, Token, Tokens},
+    construct::token::{
+        next_non_sep_is_bar_cached, Delim, DoEndElseTracker, Token, TokenLookaheadCache, Tokens,
+    },
 };
 
 use super::{OccurrenceRole, SymbolKindTag, SymbolOccurrence};
@@ -313,7 +315,7 @@ enum TypeStopMode {
 }
 
 fn is_type_var_ident(name: &str) -> bool {
-    name != "_" && name != "has" && !is_keyword_ident(name)
+    name != "_" && name != "has" && (name == "multi" || !is_keyword_ident(name))
 }
 
 fn is_module_path_seg(tokens: &[Spanned<Token>], idx: usize) -> bool {
@@ -470,7 +472,7 @@ fn scan_type_expr_region(
                         i
                     };
                 }
-                Token::Close(_) => return i,
+                Token::Close(_) | Token::Semi => return i,
                 Token::Open(Delim::DoEnd) => return i,
                 Token::Iden(s) if s == "do" => return i,
                 Token::Op(op, _) if op == "=" || op == ":=" => return i,
@@ -697,7 +699,7 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
         let prev_is_dot = i > 0
             && matches!(&tokens[i - 1].item, Token::Op(op, _) if op == ".");
         match &tokens[i].item {
-            Token::Sep => {
+            Token::Sep | Token::Semi => {
                 bar_depth = None;
                 i += 1;
                 continue;
@@ -863,6 +865,18 @@ fn classify_type_context(tokens: &[Spanned<Token>], source: &Arc<Source>) -> Typ
                 continue;
             }
             Token::Op(op, _) if op == "::" => {
+                let is_multi_decl = matches!(
+                    tokens.get(i + 1).map(|t| &t.item),
+                    Some(Token::Iden(w)) if w == "multi"
+                ) && match tokens.get(i + 2).map(|t| &t.item) {
+                    None | Some(Token::Sep | Token::Semi) => true,
+                    Some(Token::Op(op, _)) if op == "|" => true,
+                    _ => false,
+                };
+                if is_multi_decl {
+                    i += 2;
+                    continue;
+                }
                 i = scan_type_expr_region(
                     tokens,
                     i + 1,
@@ -916,6 +930,7 @@ pub(super) fn build_semantic_tokens(
         Other,
     }
     let mut delim_stack: Vec<DelimFrame> = Vec::new();
+    let mut lookahead_cache = TokenLookaheadCache::default();
 
     // 1. Classify lexed tokens, preferring resolved SST/symbol occurrences when available.
     for (idx, tok) in tokens.item.iter().enumerate() {
@@ -941,7 +956,9 @@ pub(super) fn build_semantic_tokens(
         match &tok.item {
             Token::Open(Delim::DoEnd) => {
                 let is_chain = match delim_stack.last_mut() {
-                    Some(DelimFrame::DoEnd(tracker)) => tracker.on_do(),
+                    Some(DelimFrame::DoEnd(tracker)) => {
+                        tracker.resolve_do_in_tokens(&tokens.item, idx + 1, 0, &mut lookahead_cache)
+                    }
                     _ => false,
                 };
                 if !is_chain {
@@ -951,12 +968,9 @@ pub(super) fn build_semantic_tokens(
             }
             Token::Close(Delim::DoEnd) => {
                 if matches!(delim_stack.last(), Some(DelimFrame::DoEnd(_))) {
-                    let started_with_bar = match delim_stack.pop() {
-                        Some(DelimFrame::DoEnd(closed)) => closed.started_with_bar(),
-                        _ => false,
-                    };
+                    delim_stack.pop();
                     if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                        tracker.on_nested_do_end_complete(started_with_bar);
+                        tracker.on_nested_group_complete();
                     }
                 }
                 line_idx.push_byte_range_tokens(b_start, b_end, TOK_KEYWORD, 0, &mut raw);
@@ -995,6 +1009,11 @@ pub(super) fn build_semantic_tokens(
             Token::Sep => {
                 if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
                     tracker.on_sep();
+                }
+            }
+            Token::Semi => {
+                if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
+                    tracker.on_semi();
                 }
             }
             Token::Lit(lit) => {
@@ -1058,29 +1077,43 @@ pub(super) fn build_semantic_tokens(
                     && !prev_is_dot
                     && !occ_by_start.contains_key(&b_start)
                     && matches!(next_tok, Some(Token::Open(Delim::Set)));
+                let is_contextual_cond = name == "cond"
+                    && !prev_is_dot
+                    && !occ_by_start.contains_key(&b_start)
+                    && matches!(next_tok, Some(Token::Iden(s)) if s == "do")
+                    && next_non_sep_is_bar_cached(&tokens.item, idx + 1, &mut lookahead_cache);
                 let is_do_or_end_field_or_var = (name == "do" || name == "end")
                     && !prev_is_dot
                     && (occ_by_start.contains_key(&b_start)
                         || matches!(next_tok, Some(Token::Op(op, _)) if op == "=" || (op == "::" && in_curly)));
+                let is_contextual_multi_var_or_tp = name == "multi"
+                    && (occ_by_start.contains_key(&b_start)
+                        || type_ctx.type_params.contains_key(&b_start));
                 if is_contextual_has
                     || is_contextual_flags
-                    || (is_keyword_ident(name) && !prev_is_dot && !is_do_or_end_field_or_var)
+                    || is_contextual_cond
+                    || (is_keyword_ident(name)
+                        && !prev_is_dot
+                        && !is_do_or_end_field_or_var
+                        && !is_contextual_multi_var_or_tp)
                 {
                     if name == "do" {
                         let is_chain = match delim_stack.last_mut() {
-                            Some(DelimFrame::DoEnd(tracker)) => tracker.on_do(),
+                            Some(DelimFrame::DoEnd(tracker)) => tracker.resolve_do_in_tokens(
+                                &tokens.item,
+                                idx + 1,
+                                0,
+                                &mut lookahead_cache,
+                            ),
                             _ => false,
                         };
                         if !is_chain {
                             delim_stack.push(DelimFrame::DoEnd(DoEndElseTracker::default()));
                         }
                     } else if name == "end" && matches!(delim_stack.last(), Some(DelimFrame::DoEnd(_))) {
-                        let started_with_bar = match delim_stack.pop() {
-                            Some(DelimFrame::DoEnd(closed)) => closed.started_with_bar(),
-                            _ => false,
-                        };
+                        delim_stack.pop();
                         if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                            tracker.on_nested_do_end_complete(started_with_bar);
+                            tracker.on_nested_group_complete();
                         }
                     } else if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
                         let next_is_field_op = matches!(
@@ -1174,8 +1207,8 @@ pub(super) fn build_semantic_tokens(
         }
     }
 
-    // 2. Scan line comments (`;` and `#!` shebang) strictly in byte gaps outside
-    //    lexed tokens so `;` inside strings or regexes is never misclassified.
+    // 2. Scan line comments (`;;` and `#!` shebang) strictly in byte gaps outside
+    //    lexed tokens so `;;` inside strings or regexes is never misclassified.
     occupied_ranges.sort_by_key(|&(s, e)| (s, e));
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(occupied_ranges.len());
     for (s, e) in occupied_ranges {
@@ -1203,7 +1236,7 @@ pub(super) fn build_semantic_tokens(
             let line_clean = line_raw.strip_suffix('\r').unwrap_or(line_raw);
             let trimmed_start = line_clean.len() - line_clean.trim_start().len();
             let rest = &line_clean[trimmed_start..];
-            if rest.starts_with(';') {
+            if rest.starts_with(";;") {
                 let c_start = gap_start + off + trimmed_start;
                 let c_end = gap_start + off + line_clean.len();
                 let mods = if rest.starts_with(";;;") {
@@ -1310,6 +1343,137 @@ pub fn encode_semantic_tokens_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inspect::{analyze_document, DocumentSymbolKind};
+
+    #[test]
+    fn wave13b15_semantic_tokens_and_symbols_cover_multi_cond_semi_and_comments() {
+        let src = "\
+;; leading note
+tier-port :: multi
+    | :dev -> 8080
+    | :prod -> 443
+
+x = 1; y = 2
+cond = true
+v1 = if cond do 1 else 2 end
+v2 = cond do
+    | cond -> 10
+    | else -> 20
+end
+";
+        let analysis = analyze_document(Source::named(src, "wave13b15.kk"));
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            analysis.diagnostics
+        );
+        assert!(
+            analysis
+                .symbols
+                .iter()
+                .any(|s| s.name == "tier-port" && s.kind == DocumentSymbolKind::Function),
+            "tier-port :: multi must appear as a Function document symbol: {:?}",
+            analysis.symbols
+        );
+
+        let lines: Vec<&str> = src.lines().collect();
+        let tok_slice = |t: &SemanticTokenInfo| -> &str {
+            let line = lines[t.line as usize];
+            &line[t.start_char as usize..(t.start_char + t.length) as usize]
+        };
+
+        // Line 0: `;; leading note` is TOK_COMMENT.
+        assert!(analysis
+            .semantic_tokens
+            .iter()
+            .any(|t| t.line == 0 && t.token_type == TOK_COMMENT && tok_slice(t) == ";; leading note"));
+
+        // Line 5: `x = 1; y = 2` has NO TOK_COMMENT (single `;` is a statement separator).
+        assert!(
+            !analysis
+                .semantic_tokens
+                .iter()
+                .any(|t| t.line == 5 && t.token_type == TOK_COMMENT),
+            "single `;` must not emit TOK_COMMENT"
+        );
+
+        // Line 1: `multi` is TOK_KEYWORD; `tier-port` is declared.
+        assert!(analysis
+            .semantic_tokens
+            .iter()
+            .any(|t| t.line == 1 && t.token_type == TOK_KEYWORD && tok_slice(t) == "multi"));
+
+        // Line 7: `cond` in `if cond do` is a variable, NOT TOK_KEYWORD.
+        assert!(analysis
+            .semantic_tokens
+            .iter()
+            .any(|t| t.line == 7 && t.token_type == TOK_VARIABLE && tok_slice(t) == "cond"));
+
+        // Line 8: `cond` in `cond do` is TOK_KEYWORD.
+        assert!(analysis
+            .semantic_tokens
+            .iter()
+            .any(|t| t.line == 8 && t.token_type == TOK_KEYWORD && tok_slice(t) == "cond"));
+
+        // Line 9: `cond` inside `| cond -> 10` is a variable, NOT TOK_KEYWORD.
+        assert!(analysis
+            .semantic_tokens
+            .iter()
+            .any(|t| t.line == 9 && t.token_type == TOK_VARIABLE && tok_slice(t) == "cond"));
+
+        // `multi` as polymorphic type variable (`f :: multi -> multi`) and value
+        // binding (`multi = 1`) must NOT be hijacked as TOK_KEYWORD.
+        let poly_src = "\
+f :: multi -> multi
+f = x -> x
+multi = 1
+used = multi + 2
+";
+        let poly = analyze_document(Source::named(poly_src, "multi_poly.kk"));
+        assert!(
+            poly.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            poly.diagnostics
+        );
+        let poly_lines: Vec<&str> = poly_src.lines().collect();
+        let poly_slice = |t: &SemanticTokenInfo| -> &str {
+            let line = poly_lines[t.line as usize];
+            &line[t.start_char as usize..(t.start_char + t.length) as usize]
+        };
+        let line0_multis: Vec<u32> = poly
+            .semantic_tokens
+            .iter()
+            .filter(|t| t.line == 0 && poly_slice(t) == "multi")
+            .map(|t| t.token_type)
+            .collect();
+        assert_eq!(
+            line0_multis,
+            vec![TOK_TYPE_PARAMETER, TOK_TYPE_PARAMETER],
+            "f :: multi -> multi must classify both `multi` tokens as TOK_TYPE_PARAMETER"
+        );
+        let line2_multi: Vec<u32> = poly
+            .semantic_tokens
+            .iter()
+            .filter(|t| t.line == 2 && poly_slice(t) == "multi")
+            .map(|t| t.token_type)
+            .collect();
+        assert_eq!(
+            line2_multi,
+            vec![TOK_VARIABLE],
+            "multi = 1 must classify `multi` as TOK_VARIABLE"
+        );
+        let line3_multi: Vec<u32> = poly
+            .semantic_tokens
+            .iter()
+            .filter(|t| t.line == 3 && poly_slice(t) == "multi")
+            .map(|t| t.token_type)
+            .collect();
+        assert_eq!(
+            line3_multi,
+            vec![TOK_VARIABLE],
+            "multi + 2 must classify `multi` as TOK_VARIABLE"
+        );
+    }
 
     #[test]
     fn secret_bytes_is_classified_as_builtin_type_token() {
@@ -1323,5 +1487,104 @@ mod tests {
             .expect("expected semantic token for Secret-Bytes annotation");
         assert_eq!(tok.token_type, TOK_TYPE);
         assert_eq!(tok.modifiers & MOD_DEFAULT_LIBRARY, MOD_DEFAULT_LIBRARY);
+    }
+
+    #[test]
+    fn wave13b15_audit_r1_recited_multi_lsp_and_else_if_cond_regressions() {
+        // R1-B-MED-2: recited `name | pat -> body` clause heads emit SymbolOccurrence
+        // references bound to the same symbol key, TOK_FUNCTION semantic tokens,
+        // hover entries, and go-to-definition links, while ignoring comments,
+        // strings, `#_` discards, and nested blocks.
+        let src = "\
+tier-port :: multi
+;; tier-port | :fake -> 0
+#_ (tier-port | :discarded -> 0)
+tier-port | :dev -> do
+    s = \"tier-port | :str -> 0\"
+    8080
+end
+tier-port | :prod -> 443
+p = tier-port :dev
+";
+        let analysis = analyze_document(Source::named(src, "recited_multi.kk"));
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            analysis.diagnostics
+        );
+
+        let decl_occ = analysis
+            .occurrences
+            .iter()
+            .find(|o| o.name == "tier-port" && o.range.start_line == 0)
+            .expect("expected declaration occurrence on line 0");
+        assert_eq!(decl_occ.kind, crate::inspect::SymbolKindTag::Function);
+
+        let matching_lines: Vec<usize> = analysis
+            .occurrences
+            .iter()
+            .filter(|o| o.key == decl_occ.key)
+            .map(|o| o.range.start_line)
+            .collect();
+        // Line 0 (decl), line 3 (recited :dev), line 7 (recited :prod), line 8 (call).
+        assert!(
+            matching_lines.contains(&0)
+                && matching_lines.contains(&3)
+                && matching_lines.contains(&7)
+                && matching_lines.contains(&8),
+            "expected occurrences on lines 0, 3, 7, 8 with shared key, got lines: {:?}",
+            matching_lines
+        );
+        assert!(
+            !matching_lines.contains(&1)
+                && !matching_lines.contains(&2)
+                && !matching_lines.contains(&4),
+            "comment/discard/string must not emit false recited multi occurrences: {:?}",
+            matching_lines
+        );
+
+        // TOK_FUNCTION semantic tokens on both recited clause heads (lines 3 and 7).
+        for rec_line in [3usize, 7usize] {
+            assert!(
+                analysis.semantic_tokens.iter().any(|t| {
+                    t.line == rec_line as u32
+                        && t.start_char == 0
+                        && t.length == "tier-port".len() as u32
+                        && t.token_type == TOK_FUNCTION
+                }),
+                "expected TOK_FUNCTION on recited clause head at line {rec_line}"
+            );
+            assert!(
+                analysis
+                    .hovers
+                    .iter()
+                    .any(|h| h.range.start_line == rec_line && h.range.start_col == 0),
+                "expected hover entry on recited clause head at line {rec_line}"
+            );
+            assert!(
+                analysis.definitions.iter().any(|d| {
+                    d.origin.start_line == rec_line
+                        && d.origin.start_col == 0
+                        && d.target.start_line == 0
+                }),
+                "expected go-to-definition link on recited clause head at line {rec_line}"
+            );
+        }
+
+        // R1-B-HIGH-3 & R1-B-LOW-1: inspect analyzer handles `else if match cond`
+        // and `#_` after `cond do` with zero diagnostics.
+        let cond_src = "\
+b = true
+r1 = if false do 1 else if match cond do | b -> 1 | else -> 2 end do | 1 -> true | _ -> false end do 2 else 3 end
+r2 = if false do 1 else if if match cond do | b -> 1 | else -> 2 end do | 1 -> true | _ -> false end do true else false end do 2 else 3 end
+r3 = if false do 1 else if cond do #_ note | true -> true | else -> false end do 2 else 3 end
+(r1, r2, r3)
+";
+        let cond_analysis = analyze_document(Source::named(cond_src, "else_if_cond.kk"));
+        assert!(
+            cond_analysis.diagnostics.is_empty(),
+            "unexpected diagnostics on else-if cond/match/discard cases: {:?}",
+            cond_analysis.diagnostics
+        );
     }
 }

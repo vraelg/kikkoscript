@@ -43,7 +43,7 @@ fn expect_snapshot(actual: &str, snap_name: &str) {
 #[test]
 fn snapshot_lex_token_stream() {
     let src = r#"
-; sample tokens
+;; sample tokens
 add :: (Int, Int) -> Int
 add = (a, b) -> a + b
 greeting = "hi ${name}"

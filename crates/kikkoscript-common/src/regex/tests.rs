@@ -2645,7 +2645,7 @@ fn wave11b_soak_regression_missing_rule_unwind_furthest_pos_parity() {
 
     let cases: [(&str, &str, RegexFlags, &str, usize); 4] = [
         (
-            "; rule comment\n'let' <sub> '=' <digit>+",
+            ";; rule comment\n'let' <sub> '=' <digit>+",
             "<dlpha>+",
             RegexFlags { sigspace: true, ..RegexFlags::default() },
             "let foo",
@@ -6175,7 +6175,7 @@ fn wave12e_in_body_leading_mid_sequence_branch_and_group_adverbs() {
     // 1. Leading modifiers (chained and whitespace-separated, with leading whitespace/comments)
     //    fold cleanly into `effective_flags` and strip the folded prefix from `source`
     //    so `Display` never duplicates adverbs.
-    let rx_lead = RegexProgram::compile("  ; header comment\n  :!a:i ; mid comment\n  :!r 'café' ", tok_a)
+    let rx_lead = RegexProgram::compile("  ;; header comment\n  :!a:i ;; mid comment\n  :!r 'café' ", tok_a)
         .expect("leading adverbs must compile");
     assert!(!rx_lead.flags().ascii);
     assert!(rx_lead.flags().ignore_case);
@@ -6329,17 +6329,19 @@ fn wave12e_pass2_regex_adverb_dos_empty_sigspace_ratchet_lookaround_and_comments
 
     let mut b = 100_000usize;
 
-    // 1. `RegexFlags::parse_adverbs` skips `;` line comments and Unicode whitespace
-    //    identically to `split_inline_regex_adverbs`.
-    let raw_commented = "; leading note\n :a ; mid comment\n :i\u{00A0}:s 'ok'";
+    // 1. `RegexFlags::parse_adverbs` skips `;;` line comments and Unicode whitespace
+    //    identically to `split_inline_regex_adverbs`, while rejecting single `;`.
+    let raw_commented = ";; leading note\n :a ;;; mid comment\n :i\u{00A0}:s 'ok'";
     let (adv_slice, rest_slice) = split_inline_regex_adverbs(raw_commented);
     assert_eq!(rest_slice, "'ok'");
     let parsed_adv = RegexFlags::parse_adverbs(adv_slice)
         .expect("parse_adverbs must handle comments and Unicode whitespace");
     assert!(parsed_adv.ascii && parsed_adv.ignore_case && parsed_adv.sigspace && !parsed_adv.ratchet);
-    let trail_comment = RegexFlags::parse_adverbs("; header\n :a ; trailing")
+    let trail_comment = RegexFlags::parse_adverbs(";;;; header\n :a ;; trailing")
         .expect("parse_adverbs must handle leading and trailing comments");
     assert!(trail_comment.ascii && !trail_comment.ignore_case);
+    assert!(RegexProgram::compile("; single semi\n'ok'", RegexFlags::default()).is_err());
+    assert!(RegexFlags::parse_adverbs("; single semi\n:a").is_err());
 
     // 2. DoS bounds: patterns exceeding `MAX_REGEX_PATTERN_BYTES` fail cleanly, and
     //    > 64 alternating mid-sequence modifiers hit `MAX_RX_PARSE_DEPTH` without stack overflow.

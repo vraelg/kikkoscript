@@ -16,13 +16,13 @@ fn wave6_raku_s05_conjunction_and_goal_matching_end_to_end() {
     let src = r#"
 use std.grammar.{ parse-with-result }
 
-; 1. Ad-hoc `/regex/` declarative `&` vs sequential `&&` conjunction
+;; 1. Ad-hoc `/regex/` declarative `&` vs sequential `&&` conjunction
 pw-ok = "abc12" ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/
 pw-no-digit = "abcdef" ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/
 decl-len = regex-match /'a'+? & 'a'+/ "aaa" |> map-option .text
 seq-len = regex-match /'a'+? && 'a'+/ "aaa" |> map-option .text
 
-; 2. Grammar combining LTM `|`, `&`, `&&`, `::`, and `~` goal matching
+;; 2. Grammar combining LTM `|`, `&`, `&&`, `::`, and `~` goal matching
 grammar Mini-Lang do
     rule top { ^ <expr>+ $ }
     rule expr { <let-stmt> | <paren> | <bracket> | <ident> | <digit>+ }
@@ -34,21 +34,21 @@ end
 ok-parsed = grammar-parse-result Mini-Lang "top" "let port = 8080 ( foo [ 1 2 ] )"
 ok-flag = is-ok ok-parsed
 
-; 3. Missing outer closer triggers committed FAILGOAL diagnostic with opener L:C
+;; 3. Missing outer closer triggers committed FAILGOAL diagnostic with opener L:C
 miss-outer = grammar-parse-result Mini-Lang "top" "( foo ( bar )"
 miss-outer-info = match miss-outer do
     | Err e -> (e.committed, e.rule, e.line, e.col, e.expected, e.message)
     | Ok _ -> (false, "", 0, 0, [], "")
 end
 
-; 4. Mismatched inner closer `([1 2)` pinpoints `'['` at line 1:2 and found `')'`
+;; 4. Mismatched inner closer `([1 2)` pinpoints `'['` at line 1:2 and found `')'`
 miss-inner = grammar-parse-result Mini-Lang "top" "([1 2)"
 miss-inner-msg = match miss-inner do
     | Err e -> e.message
     | Ok _ -> ""
 end
 
-; 5. `grammar-trace` exposes `conj`, `cut`, and `goal` events directly to scripts
+;; 5. `grammar-trace` exposes `conj`, `cut`, and `goal` events directly to scripts
 (_, trace-evs) = grammar-trace Mini-Lang "top" "let port = 8080 ( foo"
 has-conj = any (ev -> ev.kind == "conj") trace-evs
 has-cut = any (ev -> ev.kind == "cut") trace-evs
@@ -144,7 +144,7 @@ fn wave6_trait_arith_sum_product_inc_dec_stream_sinks_custom_and_separate_compil
     let src = r#"
 use std.stream.{ collect, collect-raw, mapping, sink-both, to-sum, to-product, to-count }
 
-; Int, Rat, and Float direct + matrix transpose pipelines
+;; Int, Rat, and Float direct + matrix transpose pipelines
 int-sum = sum [1, 2, 3, 4]
 int-prod = product [2, 3, 4]
 rat-cols = transpose [[1.5, 2.5], [0.5, 1.5]] |> map sum
@@ -152,17 +152,17 @@ rat-prods = transpose [[0.5, 2.0], [4.0, 1.5]] |> map product
 flt-sum = sum [1.25e0, 2.75e0]
 flt-prod = product [0.5e0, 8.0e0]
 
-; Polymorphic `inc` and `dec` across Int, Rat, Float
+;; Polymorphic `inc` and `dec` across Int, Rat, Float
 inc-dec-int = (inc 41, dec 43)
 inc-dec-rat = (inc 1.5, dec 3.5)
 inc-dec-flt = (inc 1.5e0, dec 3.5e0)
 
-; Empty list resolves additive/multiplicative identity from target type
+;; Empty list resolves additive/multiplicative identity from target type
 empty-int = (sum ([] :: List[Int]), product ([] :: List[Int]))
 empty-rat = (sum ([] :: List[Rat]), product ([] :: List[Rat]))
 empty-flt = (sum ([] :: List[Float]), product ([] :: List[Float]))
 
-; Custom arithmetic record participates via `impl Arith`
+;; Custom arithmetic record participates via `impl Arith`
 record Money = { cents :: Int }
 
 impl Arith for Money do
@@ -177,17 +177,17 @@ wallet-total = sum [Money { cents = 150 }, Money { cents = 275 }]
 wallet-empty = sum ([] :: List[Money])
 (wallet-inc, wallet-dec) = (inc (Money { cents = 99 }), dec (Money { cents = 101 }))
 
-; Tuple-destructured lambdas calling trait methods resolve monomorphically at use sites
+;; Tuple-destructured lambdas calling trait methods resolve monomorphically at use sites
 (tup-inc, tup-str) = (x -> inc x, y -> to-string y)
 tup-trait-res = (tup-inc 1.5, tup-str 42)
 
-; Positional `(left, right)` pipeline check with `flip zip` and first-class `add`/`sub`/`mul`
+;; Positional `(left, right)` pipeline check with `flip zip` and first-class `add`/`sub`/`mul`
 piped-zip = [1, 2, 3] |> flip zip [10, 20]
 piped-sub = [10, 20, 30] |> flip (zip-with sub) [1, 2]
 rat-zip-add = zip-with add [0.5, 1.25] [1.5, 0.75]
 flt-zip-mul = zip-with mul [2.0e0, 3.0e0] [4.0e0, 5.0e0]
 
-; Polymorphic `std.stream.{ to-sum, to-product }` across Int, Rat, Float, Money, and qualified access
+;; Polymorphic `std.stream.{ to-sum, to-product }` across Int, Rat, Float, Money, and qualified access
 stream-int = collect-raw (sink-both to-sum to-product) [2, 3, 4]
 stream-rat = collect (sink-both to-sum to-count) (mapping inc) [0.5, 1.5]
 stream-flt = (collect-raw std.stream.to-sum [1.25e0, 2.75e0], collect-raw std.stream.to-product [2.0e0, 3.5e0])
@@ -401,12 +401,12 @@ fn regex_replace_with_and_std_fmt_transfer_case() {
     let src = r#"
 use std.fmt.{ transfer-case }
 
-; 1. Pure callback replacement + Raku `:ii` / `:samecase` approximation.
+;; 1. Pure callback replacement + Raku `:ii` / `:samecase` approximation.
 out1 = "The Cat saw a CAT, a cat, and a cAt."
     |> regex-replace-with /:i cat/ (m -> transfer-case m.text "dog")
 assert-eq out1 "The Dog saw a DOG, a dog, and a dOg."
 
-; 2. Transfer-case edge cases: empty, uncased, longer tail extension, mixed-case, Unicode.
+;; 2. Transfer-case edge cases: empty, uncased, longer tail extension, mixed-case, Unicode.
 assert-eq (transfer-case "" "Foo") "Foo"
 assert-eq (transfer-case "CAT" "") ""
 assert-eq (transfer-case "123" "Foo") "Foo"
@@ -417,7 +417,7 @@ assert-eq (transfer-case "Ab-Cd" "xy-zw") "Xy-Zw"
 assert-eq (transfer-case "abC" "wxyz") "wxYZ"
 assert-eq (transfer-case "Éclair" "über") "Über"
 
-; 3. Capture access (`m.captures`, `m.pos`), `<( ... )>` capture-marker spans, and no-match fast path.
+;; 3. Capture access (`m.captures`, `m.pos`), `<( ... )>` capture-marker spans, and no-match fast path.
 out2 = "x=10, y=20"
     |> regex-replace-with /$<k>=<ident> '=' $<v>=<digit>+/ (m -> "${map-get-or 'k' '' m.captures}:${to-string (unwrap (parse-int (map-get-or 'v' '0' m.captures)) * 2)}")
 assert-eq out2 "x:20, y:40"
@@ -428,7 +428,7 @@ assert-eq out3 "foo=[1] bar=[2]"
 
 assert-eq (regex-replace-with /zzz/ (_ -> "X") "unchanged") "unchanged"
 
-; 4. Effect-polymorphic callback using pure algebraic `run-state` (`can State-Get, State-Put`).
+;; 4. Effect-polymorphic callback using pure algebraic `run-state` (`can State-Get, State-Put`).
 (numbered, final-count) = run-state 0 (
     -> "a b c" |> regex-replace-with /<alpha>+/ (
         m -> do
@@ -441,7 +441,7 @@ assert-eq (regex-replace-with /zzz/ (_ -> "X") "unchanged") "unchanged"
 assert-eq numbered "a1 b2 c3"
 assert-eq final-count 3
 
-; 5. Zero-width matches (boundary / empty-string insertion) match `regex-replace` semantics.
+;; 5. Zero-width matches (boundary / empty-string insertion) match `regex-replace` semantics.
 assert-eq (regex-replace-with /^/ (_ -> "> ") "hello") (regex-replace /^/ "> " "hello")
 assert-eq (regex-replace-with /<?before <upper>>/ (_ -> "-") "fooBarBaz") "foo-Bar-Baz"
 

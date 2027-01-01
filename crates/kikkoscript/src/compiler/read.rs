@@ -2,7 +2,10 @@ use crate::{
     common::{Span, Spanned},
     compat::*,
     compiler::syntax::{Note, Syntax},
-    construct::token::{Delim, DoEndElseTracker, OpSpacing, Token, TokenTree, TokenTrees, Tokens},
+    construct::token::{
+        Delim, DoEndElseTracker, OpSpacing, Token, TokenLookaheadCache, TokenTree, TokenTrees,
+        Tokens,
+    },
 };
 
 /// Result of checking whether a token prefix inside a `grammar` or `actions`
@@ -68,7 +71,7 @@ enum DiscardOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GroupOutcome {
-    Ok { started_with_bar: bool },
+    Ok,
     PendingEof,
     Malformed,
 }
@@ -79,6 +82,7 @@ struct SliceStmtChecker<'a> {
     tokens: &'a [Spanned<Token>],
     pos: usize,
     opening: Vec<(DelimKind, bool, bool)>,
+    lookahead_cache: TokenLookaheadCache,
 }
 
 impl<'a> SliceStmtChecker<'a> {
@@ -218,11 +222,11 @@ impl<'a> SliceStmtChecker<'a> {
                 Token::Discard => {
                     remaining_discards += 1;
                 }
-                Token::Close(_) => return DiscardOutcome::Malformed,
+                Token::Close(_) | Token::Semi => return DiscardOutcome::Malformed,
                 Token::Iden(s) if s == "end" => return DiscardOutcome::Malformed,
                 Token::Open(delim) => {
                     match self.enter_group(DelimKind::from_delim(delim), false, true) {
-                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::Ok => {}
                         GroupOutcome::PendingEof => return DiscardOutcome::Pending,
                         GroupOutcome::Malformed => return DiscardOutcome::Malformed,
                     }
@@ -235,7 +239,7 @@ impl<'a> SliceStmtChecker<'a> {
                 }
                 Token::Iden(s) if s == "do" => {
                     match self.enter_group(DelimKind::DoEnd, false, true) {
-                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::Ok => {}
                         GroupOutcome::PendingEof => return DiscardOutcome::Pending,
                         GroupOutcome::Malformed => return DiscardOutcome::Malformed,
                     }
@@ -272,7 +276,7 @@ impl<'a> SliceStmtChecker<'a> {
                         if matches!(self.peek_token(), Some(Token::Open(Delim::Curly))) {
                             self.pos += 1;
                             match self.enter_group(DelimKind::Curly, false, true) {
-                                GroupOutcome::Ok { .. } => {}
+                                GroupOutcome::Ok => {}
                                 GroupOutcome::PendingEof => return DiscardOutcome::Pending,
                                 GroupOutcome::Malformed => return DiscardOutcome::Malformed,
                             }
@@ -284,7 +288,7 @@ impl<'a> SliceStmtChecker<'a> {
                 Token::Label(_) if matches!(self.peek_token(), Some(Token::Open(Delim::Curly))) => {
                     self.pos += 1;
                     match self.enter_group(DelimKind::Curly, true, true) {
-                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::Ok => {}
                         GroupOutcome::PendingEof => return DiscardOutcome::Pending,
                         GroupOutcome::Malformed => return DiscardOutcome::Malformed,
                     }
@@ -348,35 +352,32 @@ impl<'a> SliceStmtChecker<'a> {
                 Token::Open(delim) => {
                     let is_nom = *delim == Delim::Curly && prev == PrevKind::Label;
                     match self.enter_group(DelimKind::from_delim(delim), is_nom, true) {
-                        GroupOutcome::Ok { .. } => prev = PrevKind::Other,
+                        GroupOutcome::Ok => prev = PrevKind::Other,
                         other => return other,
                     }
                 }
                 Token::Close(delim) => {
                     return if self.exit_group(DelimKind::from_delim(delim)) {
-                        GroupOutcome::Ok {
-                            started_with_bar: false,
-                        }
+                        GroupOutcome::Ok
                     } else {
                         GroupOutcome::Malformed
                     };
                 }
                 Token::Iden(s) if s == "do" && self.is_do_opener(prev) => {
                     match self.enter_group(DelimKind::DoEnd, false, true) {
-                        GroupOutcome::Ok { .. } => prev = PrevKind::Other,
+                        GroupOutcome::Ok => prev = PrevKind::Other,
                         other => return other,
                     }
                 }
                 Token::Iden(s) if s == "end" && self.is_end_closer_at(prev, 0) => {
                     return if self.exit_group(DelimKind::DoEnd) {
-                        GroupOutcome::Ok {
-                            started_with_bar: false,
-                        }
+                        GroupOutcome::Ok
                     } else {
                         GroupOutcome::Malformed
                     };
                 }
                 Token::Sep => {}
+                Token::Semi => return GroupOutcome::Malformed,
                 Token::Discard => match self.discard_one() {
                     DiscardOutcome::Completed { .. } => {}
                     DiscardOutcome::Pending => return GroupOutcome::PendingEof,
@@ -404,18 +405,14 @@ impl<'a> SliceStmtChecker<'a> {
             match tok {
                 Token::Close(delim) => {
                     return if self.exit_group(DelimKind::from_delim(delim)) {
-                        GroupOutcome::Ok {
-                            started_with_bar: false,
-                        }
+                        GroupOutcome::Ok
                     } else {
                         GroupOutcome::Malformed
                     };
                 }
                 Token::Iden(s) if s == "end" && self.is_end_closer_at(prev, 0) => {
                     return if self.exit_group(DelimKind::DoEnd) {
-                        GroupOutcome::Ok {
-                            started_with_bar: false,
-                        }
+                        GroupOutcome::Ok
                     } else {
                         GroupOutcome::Malformed
                     };
@@ -423,6 +420,7 @@ impl<'a> SliceStmtChecker<'a> {
                 Token::Sep => {
                     after_sep = true;
                 }
+                Token::Semi => return GroupOutcome::Malformed,
                 Token::Discard => {
                     let at_elem_start = !has_tokens || prev == PrevKind::Comma;
                     let discarded_bare_comma = match self.discard_one() {
@@ -459,13 +457,13 @@ impl<'a> SliceStmtChecker<'a> {
                                 && *delim == Delim::Curly
                                 && prev == PrevKind::Label;
                             match self.enter_group(DelimKind::from_delim(delim), is_nom, true) {
-                                GroupOutcome::Ok { .. } => PrevKind::Other,
+                                GroupOutcome::Ok => PrevKind::Other,
                                 err => return err,
                             }
                         }
                         Token::Iden(s) if s == "do" && self.is_do_opener(prev) => {
                             match self.enter_group(DelimKind::DoEnd, false, true) {
-                                GroupOutcome::Ok { .. } => PrevKind::Other,
+                                GroupOutcome::Ok => PrevKind::Other,
                                 err => return err,
                             }
                         }
@@ -492,15 +490,13 @@ impl<'a> SliceStmtChecker<'a> {
                 .last()
                 .is_some_and(|&(d, _, _)| d == DelimKind::DoEnd);
         let mut else_tracker = DoEndElseTracker::default();
-        let mut saw_any_surviving = false;
-        let mut started_with_bar = false;
 
         loop {
             if in_do_end && self.opening.last().is_some_and(|&(_, _, c)| !c) {
                 if let Some(Token::Iden(s)) = self.peek_token() {
                     if s == "end" && self.is_end_closer_at(prev, 1) {
                         return if self.exit_group(DelimKind::DoEnd) {
-                            GroupOutcome::Ok { started_with_bar }
+                            GroupOutcome::Ok
                         } else {
                             GroupOutcome::Malformed
                         };
@@ -513,50 +509,45 @@ impl<'a> SliceStmtChecker<'a> {
             };
             match tok {
                 Token::Open(delim) => {
-                    let is_do = *delim == Delim::DoEnd;
                     let is_nom = !after_sep && *delim == Delim::Curly && prev == PrevKind::Label;
-                    let nested_bar = match self.enter_group(DelimKind::from_delim(delim), is_nom, true) {
-                        GroupOutcome::Ok { started_with_bar } => started_with_bar,
+                    match self.enter_group(DelimKind::from_delim(delim), is_nom, true) {
+                        GroupOutcome::Ok => {}
                         other => return other,
-                    };
-                    if in_do_end {
-                        if is_do {
-                            else_tracker.on_nested_do_end_complete(nested_bar);
-                        } else {
-                            else_tracker.on_nested_group_complete();
-                        }
                     }
-                    if !saw_any_surviving {
-                        saw_any_surviving = true;
+                    if in_do_end {
+                        else_tracker.on_nested_group_complete();
                     }
                     after_sep = false;
                     prev = PrevKind::Other;
                 }
                 Token::Close(delim) => {
                     return if self.exit_group(DelimKind::from_delim(delim)) {
-                        GroupOutcome::Ok { started_with_bar }
+                        GroupOutcome::Ok
                     } else {
                         GroupOutcome::Malformed
                     };
                 }
                 Token::Iden(s) if s == "do" && self.is_do_opener(prev) => {
-                    let is_chain = in_do_end && else_tracker.on_do();
-                    let nested_bar = match self.enter_group(DelimKind::DoEnd, false, !is_chain) {
-                        GroupOutcome::Ok { started_with_bar } => started_with_bar,
+                    let is_chain = in_do_end
+                        && else_tracker.resolve_do_in_tokens(
+                            self.tokens,
+                            self.pos,
+                            0,
+                            &mut self.lookahead_cache,
+                        );
+                    match self.enter_group(DelimKind::DoEnd, false, !is_chain) {
+                        GroupOutcome::Ok => {}
                         other => return other,
-                    };
-                    if in_do_end && !is_chain {
-                        else_tracker.on_nested_do_end_complete(nested_bar);
                     }
-                    if !saw_any_surviving {
-                        saw_any_surviving = true;
+                    if in_do_end && !is_chain {
+                        else_tracker.on_nested_group_complete();
                     }
                     after_sep = false;
                     prev = PrevKind::Other;
                 }
                 Token::Iden(s) if s == "end" && self.is_end_closer_at(prev, 0) => {
                     return if self.exit_group(DelimKind::DoEnd) {
-                        GroupOutcome::Ok { started_with_bar }
+                        GroupOutcome::Ok
                     } else {
                         GroupOutcome::Malformed
                     };
@@ -565,6 +556,16 @@ impl<'a> SliceStmtChecker<'a> {
                     after_sep = true;
                     if in_do_end {
                         else_tracker.on_sep();
+                    }
+                }
+                Token::Semi => {
+                    if is_brace {
+                        return GroupOutcome::Malformed;
+                    }
+                    after_sep = false;
+                    prev = PrevKind::None;
+                    if in_do_end {
+                        else_tracker.on_semi();
                     }
                 }
                 Token::Discard => match self.discard_one() {
@@ -583,10 +584,6 @@ impl<'a> SliceStmtChecker<'a> {
                     if in_do_end {
                         else_tracker.on_op(op);
                     }
-                    if !saw_any_surviving {
-                        saw_any_surviving = true;
-                        started_with_bar = op == "|";
-                    }
                     prev = match op.as_str() {
                         "." => PrevKind::Dot,
                         "," => PrevKind::Comma,
@@ -602,9 +599,6 @@ impl<'a> SliceStmtChecker<'a> {
                             Some(Token::Op(op, _)) if op == "=" || op == "::"
                         );
                         else_tracker.on_token(other, prev_is_dot, next_is_field_op);
-                    }
-                    if !saw_any_surviving {
-                        saw_any_surviving = true;
                     }
                     after_sep = false;
                     prev = match other {
@@ -623,6 +617,7 @@ impl<'a> SliceStmtChecker<'a> {
 #[derive(Debug)]
 pub struct Reader {
     root_span: Span,
+    total_tokens: usize,
     tokens: alloc::vec::IntoIter<Spanned<Token>>,
     // stack of nested groupings
     opening: Vec<Spanned<Delim>>,
@@ -635,16 +630,20 @@ pub struct Reader {
     // `else if ... do` / `else if-let ... do` / `else when-match ... do` chains
     // that share the enclosing `Delim::DoEnd`'s single `end`).
     consumes_end: Vec<bool>,
+    lookahead_cache: TokenLookaheadCache,
 }
 
 impl Reader {
     pub fn read(tokens: Spanned<Tokens>) -> Result<Spanned<TokenTree>, Syntax> {
+        let total_tokens = tokens.item.len();
         let mut reader = Reader {
             root_span: tokens.span,
+            total_tokens,
             tokens: tokens.item.into_iter(),
             opening: vec![],
             nominal_curly: vec![],
             consumes_end: vec![],
+            lookahead_cache: TokenLookaheadCache::default(),
         };
 
         let result = reader.block(false)?;
@@ -697,6 +696,7 @@ impl Reader {
             tokens,
             pos: 0,
             opening: Vec::new(),
+            lookahead_cache: TokenLookaheadCache::default(),
         };
 
         let mut line_has_tokens = false;
@@ -710,7 +710,7 @@ impl Reader {
                 Token::Open(delim) => {
                     let is_nom = !after_sep && *delim == Delim::Curly && prev == PrevKind::Label;
                     match checker.enter_group(DelimKind::from_delim(delim), is_nom, true) {
-                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::Ok => {}
                         GroupOutcome::PendingEof | GroupOutcome::Malformed => {
                             return StmtStartCheck::Malformed;
                         }
@@ -724,7 +724,7 @@ impl Reader {
                 Token::Close(_) => return StmtStartCheck::Malformed,
                 Token::Iden(s) if s == "do" && checker.is_do_opener(prev) => {
                     match checker.enter_group(DelimKind::DoEnd, false, true) {
-                        GroupOutcome::Ok { .. } => {}
+                        GroupOutcome::Ok => {}
                         GroupOutcome::PendingEof | GroupOutcome::Malformed => {
                             return StmtStartCheck::Malformed;
                         }
@@ -740,6 +740,13 @@ impl Reader {
                 }
                 Token::Sep => {
                     after_sep = true;
+                }
+                Token::Semi => {
+                    line_has_tokens = false;
+                    after_sep = false;
+                    after_op = false;
+                    after_kw_cont = false;
+                    prev = PrevKind::None;
                 }
                 Token::Discard => match checker.discard_one() {
                     DiscardOutcome::Completed { .. } => {}
@@ -757,7 +764,7 @@ impl Reader {
                         _ => PrevKind::Other,
                     };
                     after_sep = false;
-                    after_op = op != "<&>";
+                    after_op = true;
                     after_kw_cont = false;
                 }
                 other => {
@@ -893,6 +900,12 @@ impl Reader {
                             "Expected a form to discard after `#_`, found closing {}",
                             delim
                         ),
+                        &span,
+                    ));
+                }
+                Token::Semi => {
+                    return Err(Syntax::error(
+                        "Expected a form to discard after `#_`, found `;` (semicolons separate statements in blocks; use `;;` for comments)",
                         &span,
                     ));
                 }
@@ -1095,6 +1108,12 @@ impl Reader {
                     break span;
                 }
                 Token::Sep => continue,
+                Token::Semi => {
+                    return Err(Syntax::error(
+                        "Unexpected `;` inside parentheses (`;` separates statements in code blocks; use `;;` for comments)",
+                        &span,
+                    ));
+                }
                 Token::Discard => {
                     let _ = self.discard_one(&span)?;
                     continue;
@@ -1147,6 +1166,12 @@ impl Reader {
                     sep_span = Some(span);
                     continue;
                 }
+                Token::Semi => {
+                    return Err(Syntax::error(
+                        "Unexpected `;` inside list or set literal (use `,` or newlines between items; `;` separates statements in code blocks and `;;` is for comments)",
+                        &span,
+                    ));
+                }
                 Token::Discard => {
                     let at_elem_start = tokens.is_empty()
                         || matches!(
@@ -1182,10 +1207,9 @@ impl Reader {
                             comma_sp,
                         ));
                     }
-                    let is_umbrella = op == "<&>";
                     tokens.push(Spanned::new(TokenTree::Op(op, spacing), span));
                     after_sep = false;
-                    after_op = !is_umbrella;
+                    after_op = true;
                     after_kw_cont = false;
                     continue;
                 }
@@ -1275,26 +1299,13 @@ impl Reader {
             let prev = line.last().map(|t| &t.item);
             let item = match token.item {
                 Token::Open(delim) => {
-                    let is_do = delim == Delim::DoEnd;
                     let is_nom = !after_sep
                         && delim == Delim::Curly
                         && matches!(prev, Some(TokenTree::Label(_)));
                     let tree =
                         self.enter_group_with(Spanned::new(delim, span.clone()), is_nom, true)?;
                     if in_do_end {
-                        if is_do {
-                            let started_with_bar = matches!(
-                                &tree.item,
-                                TokenTree::Block(lines)
-                                    if lines
-                                        .iter()
-                                        .find_map(|l| l.item.first())
-                                        .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|"))
-                            );
-                            else_tracker.on_nested_do_end_complete(started_with_bar);
-                        } else {
-                            else_tracker.on_nested_group_complete();
-                        }
+                        else_tracker.on_nested_group_complete();
                     }
                     tree
                 }
@@ -1303,22 +1314,25 @@ impl Reader {
                     break span;
                 }
                 Token::Iden(ref s) if s == "do" && self.is_do_opener(prev) => {
-                    let is_chain = in_do_end && else_tracker.on_do();
+                    let is_chain = if in_do_end && else_tracker.is_active() {
+                        let slice = self.tokens.as_slice();
+                        let index_base = self.total_tokens - slice.len();
+                        else_tracker.resolve_do_in_tokens(
+                            slice,
+                            0,
+                            index_base,
+                            &mut self.lookahead_cache,
+                        )
+                    } else {
+                        false
+                    };
                     let tree = self.enter_group_with(
                         Spanned::new(Delim::DoEnd, span.clone()),
                         false,
                         !is_chain,
                     )?;
                     if in_do_end && !is_chain {
-                        let started_with_bar = matches!(
-                            &tree.item,
-                            TokenTree::Block(lines)
-                                if lines
-                                    .iter()
-                                    .find_map(|l| l.item.first())
-                                    .is_some_and(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "|"))
-                        );
-                        else_tracker.on_nested_do_end_complete(started_with_bar);
+                        else_tracker.on_nested_group_complete();
                     }
                     tree
                 }
@@ -1330,6 +1344,26 @@ impl Reader {
                     after_sep = true;
                     if in_do_end {
                         else_tracker.on_sep();
+                    }
+                    continue;
+                }
+                Token::Semi => {
+                    if is_brace {
+                        return Err(Syntax::error(
+                            "Unexpected `;` inside `{ ... }` (use `,` or newlines between entries; `;` separates statements in code blocks and `;;` is for comments)",
+                            &span,
+                        ));
+                    }
+                    if !line.is_empty() {
+                        let line_span = Spanned::build(&line).unwrap();
+                        lines.push(Spanned::new(line, line_span));
+                        line = vec![];
+                    }
+                    after_sep = false;
+                    after_op = false;
+                    after_kw_cont = false;
+                    if in_do_end {
+                        else_tracker.on_semi();
                     }
                     continue;
                 }
@@ -1364,15 +1398,12 @@ impl Reader {
                         line = vec![];
                     }
                     let is_comma = op == ",";
-                    let is_umbrella = op == "<&>";
                     let spanned = Spanned::new(TokenTree::Op(op, spacing), span);
                     line.push(spanned);
                     after_sep = false;
                     // Inside `{ ... }` braces, a trailing comma at end-of-line
                     // terminates the entry rather than joining the next line.
-                    // Similarly, `<&>` finishes a standalone umbrella signature
-                    // line rather than joining the first equation line onto it.
-                    after_op = !(is_brace && is_comma) && !is_umbrella;
+                    after_op = !(is_brace && is_comma);
                     after_kw_cont = false;
                     continue;
                 }
@@ -1514,11 +1545,25 @@ mod test {
     #[cfg(feature = "std")]
     fn generate_minimal_source(tokens: &[Token]) -> String {
         let mut buffer = String::new();
+        let mut depth: isize = 0;
         for token in tokens {
             let new = match token {
-                Token::Open(_) => "{",
-                Token::Close(_) => "}",
+                Token::Open(_) => {
+                    depth += 1;
+                    "{"
+                }
+                Token::Close(_) => {
+                    depth -= 1;
+                    "}"
+                }
                 Token::Sep => "\n",
+                Token::Semi => {
+                    if depth == 0 {
+                        " ; "
+                    } else {
+                        "\n"
+                    }
+                }
                 Token::Discard => " #_ 0 ",
                 Token::Iden(_) => " x ",
                 Token::Label(_) => " X ",
@@ -1763,7 +1808,7 @@ mod test {
 
     #[test]
     fn discard_swallows_comma_across_newlines_and_comments() {
-        // [A3-L2 / B3-L1] `[#_ 1\n, 2]` and `[1, #_ 2 ; disabled\n, 3]` swallow the
+        // [A3-L2 / B3-L1] `[#_ 1\n, 2]` and `[1, #_ 2 ;; disabled\n, 3]` swallow the
         // following `,` across intervening `Token::Sep` tokens in both `Reader::list`
         // and `SliceStmtChecker::skip_list`.
         let list_a = Reader::read(Lexer::lex(Source::source("[#_ 1\n, 2]")).unwrap()).unwrap();
@@ -1777,7 +1822,7 @@ mod test {
         assert_eq!(items_a[0].item, TokenTree::Lit(crate::common::Lit::Integer(2)));
 
         let list_b =
-            Reader::read(Lexer::lex(Source::source("[1, #_ 2 ; disabled\n, 3]")).unwrap()).unwrap();
+            Reader::read(Lexer::lex(Source::source("[1, #_ 2 ;; disabled\n, 3]")).unwrap()).unwrap();
         let TokenTree::Block(ref lines_b) = list_b.item else {
             panic!("expected top-level block");
         };
@@ -1810,6 +1855,69 @@ mod test {
             matches!(&bad_items[0].item, TokenTree::Op(op, _) if op == ","),
             "expected surviving leading comma for `[#_ ,\\n, 2]`, got {:?}",
             bad_items
+        );
+    }
+
+    #[test]
+    fn wave13b15_semicolon_statement_separator_and_rejections() {
+        // Hard statement boundary: `1 + ; 2` must split into 2 lines (never join across `;`).
+        let split_op = Reader::read(Lexer::lex(Source::source("1 + ; 2")).unwrap()).unwrap();
+        let TokenTree::Block(ref lines) = split_op.item else {
+            panic!("expected block");
+        };
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].item.len(), 2);
+        assert_eq!(lines[1].item.len(), 1);
+
+        // Consecutive/trailing semicolons emit no empty lines.
+        for (src, expected_lines) in [
+            ("x = 1;", 1),
+            ("x = 1; ; y = 2", 2),
+            ("x = 1; y = 2; x + y", 3),
+            ("x = 1; -y", 2),
+            ("x = 1;-y", 2),
+        ] {
+            let tree = Reader::read(Lexer::lex(Source::source(src)).unwrap()).unwrap();
+            let TokenTree::Block(ref blines) = tree.item else {
+                panic!("expected block for `{src}`");
+            };
+            assert_eq!(blines.len(), expected_lines, "line count mismatch for `{src}`");
+        }
+
+        // `do x = 1; end` emits 1 line inside `Block`.
+        let do_semi = Reader::read(Lexer::lex(Source::source("do x = 1; end")).unwrap()).unwrap();
+        let TokenTree::Block(ref outer) = do_semi.item else {
+            panic!("expected outer block");
+        };
+        let TokenTree::Block(ref inner) = outer[0].item[0].item else {
+            panic!("expected inner do..end block");
+        };
+        assert_eq!(inner.len(), 1);
+
+        // `;` inside `{ ... }`, `(...)`, `#(...)`, `[...]`, `#{...}`, and `#_;` must be rejected.
+        for invalid in [
+            "{ a = 1; b = 2 }",
+            "(1; 2)",
+            "#(%; 1)",
+            "[1; 2]",
+            "#{1; 2}",
+            "#_;",
+            "#_ ; 1",
+        ] {
+            let toks = Lexer::lex(Source::source(invalid)).unwrap();
+            assert!(
+                Reader::read(toks).is_err(),
+                "expected Reader error on semicolon in `{invalid}`"
+            );
+        }
+
+        // `check_stmt_start` resets cleanly on `Token::Semi` even after an operator.
+        let semi_after_op = Lexer::lex(Source::source("1 + ;")).unwrap().item;
+        assert_eq!(
+            Reader::check_stmt_start(&semi_after_op),
+            StmtStartCheck::AtStart {
+                clean_advance: semi_after_op.len()
+            }
         );
     }
 }

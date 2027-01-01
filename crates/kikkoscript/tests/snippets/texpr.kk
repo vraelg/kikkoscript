@@ -1,5 +1,5 @@
-; action: read
-; outcome: success
+;; action: read
+;; outcome: success
 
 x = 0
 x = 0.0

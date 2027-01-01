@@ -93,26 +93,26 @@ doc = match parse-exact raw do
     | Err e -> raise :json/parse-fail e
 end
 
-; 1. Mixed object + array path: ["hosts", 0, "port"] and ["hosts", 1, "name"]
+;; 1. Mixed object + array path: ["hosts", 0, "port"] and ["hosts", 1, "name"]
 port0 = get-in ["hosts", 0, "port"] doc |?> as-int |> option-or (-1)
 name1 = get-in ["hosts", 1, "name"] doc |?> as-string |> option-or ""
 
-; 2. Empty path returns `Some doc`
+;; 2. Empty path returns `Some doc`
 root-same = match get-in [] doc do
     | Some v -> v == doc
     | None -> false
 end
 
-; 3. Negative and out-of-bounds array indices return `None`
+;; 3. Negative and out-of-bounds array indices return `None`
 neg-idx = get-in ["hosts", -1, "port"] doc |> is-none
 oob-idx = get-in ["hosts", 5, "port"] doc |> is-none
 
-; 4. Wrong-kind segments (`Int` on object, `String` on array, segment past scalar) return `None`
+;; 4. Wrong-kind segments (`Int` on object, `String` on array, segment past scalar) return `None`
 int-on-obj = get-in [0] doc |> is-none
 str-on-arr = get-in ["hosts", "port"] doc |> is-none
 past-scalar = get-in ["hosts", 0, "port", 0] doc |> is-none
 
-; 5. Backwards-compatible `List[String]` paths (inline and explicitly typed)
+;; 5. Backwards-compatible `List[String]` paths (inline and explicitly typed)
 str-path :: List[String] = ["nested", "rev"]
 rev-inline = get-in ["nested", "rev"] doc |?> as-string |> option-or ""
 rev-typed = get-in str-path doc |?> as-string |> option-or ""

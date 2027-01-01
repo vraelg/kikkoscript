@@ -2311,7 +2311,7 @@ impl Unifier {
         }
     }
 
-    /// Synthesizes a Castagna function intersection type from a `name :: <&>`
+    /// Synthesizes a Castagna function intersection type from a `name :: multi`
     /// multi-dispatch definition whose clauses were lowered to uniform
     /// `Lambda(__arg0, ... Match(scrutinee, arms))`.
     #[inline(never)]
@@ -2325,7 +2325,7 @@ impl Unifier {
         while let SST::ScopedLambda(sl) = &cur.item {
             let Pattern::Symbol(psym) = sl.arg.item else {
                 return Err(Syntax::error(
-                    "`<&>` requires one or more pattern-matching function equations",
+                    "`multi` requires one or more pattern-matching clauses",
                     &infer_ann.span,
                 ));
             };
@@ -2335,19 +2335,19 @@ impl Unifier {
         let arity = param_syms.len();
         if arity == 0 {
             return Err(Syntax::error(
-                "`<&>` requires one or more pattern-matching function equations",
+                "`multi` requires one or more pattern-matching clauses",
                 &infer_ann.span,
             ));
         }
         let SST::Base(Base::Match(scrutinee, arms)) = &cur.item else {
             return Err(Syntax::error(
-                "`<&>` requires one or more pattern-matching function equations",
+                "`multi` requires one or more pattern-matching clauses",
                 &infer_ann.span,
             ));
         };
         if arms.is_empty() {
             return Err(Syntax::error(
-                "`<&>` requires at least one pattern-matching equation",
+                "`multi` requires at least one pattern-matching clause",
                 &infer_ann.span,
             ));
         }
@@ -2365,7 +2365,7 @@ impl Unifier {
         };
         if !scrutinee_ok {
             return Err(Syntax::error(
-                "`<&>` requires pattern-matching function equations",
+                "`multi` requires pattern-matching clauses",
                 &infer_ann.span,
             ));
         }
@@ -2374,7 +2374,7 @@ impl Unifier {
         if arms.len() > MAX_SYNTH_INTER_ARMS {
             return Err(Syntax::error(
                 &format!(
-                    "Synthesized `<&>` intersection exceeded maximum arm count ({}); simplify the equation domains or write explicit stacked `name :: ...` signatures",
+                    "Synthesized `multi` intersection exceeded maximum arm count ({}); simplify the clause domains or write explicit stacked `name :: ...` signatures",
                     MAX_SYNTH_INTER_ARMS
                 ),
                 &arms[MAX_SYNTH_INTER_ARMS].pattern.span,
@@ -2389,7 +2389,7 @@ impl Unifier {
         for (idx, arm) in arms.iter().enumerate() {
             if let Some(ref guard) = arm.guard {
                 return Err(Syntax::error(
-                    "Pattern guards (`if ...`) are not supported under `<&>` because guards cannot be statically narrowed; use stacked `name :: ...` overload signatures with `match` instead",
+                    "Pattern guards (`if ...`) are not supported under `multi` because guards cannot be statically narrowed; use stacked `name :: ...` overload signatures with `match` instead",
                     &guard.span,
                 ));
             }
@@ -2414,7 +2414,7 @@ impl Unifier {
                     self.limits.unify_steps = self.limits.unify_steps.saturating_add(steps);
                     if self.limits.unify_steps > MAX_UNIFY_STEPS {
                         return Err(Syntax::error(
-                            "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+                            "Type inference exceeded unification complexity limit while synthesizing `multi`",
                             &arm.pattern.span,
                         ));
                     }
@@ -2431,7 +2431,7 @@ impl Unifier {
                 if matches!(self.prune_ty_ref(&eff_dom), Ty::Never) {
                     return Err(Syntax::error(
                         &format!(
-                            "Unreachable equation {} in `<&>`: all inputs in `{}` are already covered by earlier equations",
+                            "Unreachable clause {} in `multi`: all inputs in `{}` are already covered by earlier clauses",
                             idx + 1,
                             self.resolve_ty(&raw_dom)
                         ),
@@ -2446,7 +2446,7 @@ impl Unifier {
                 )? {
                     return Err(Syntax::error(
                         &format!(
-                            "Equation {} pattern in `<&>` does not exhaustively cover `{}`; match its variants inside a typed `(x :: T)` equation or use stacked `name :: ...` signatures",
+                            "Clause {} pattern in `multi` does not exhaustively cover `{}`; match its variants inside a typed `(x :: T)` clause or use stacked `name :: ...` signatures",
                             idx + 1,
                             self.resolve_ty(&eff_dom)
                         ),
@@ -2462,7 +2462,7 @@ impl Unifier {
                     )? {
                         return Err(Syntax::error(
                             &format!(
-                                "Equation {} in `<&>` can be intercepted at runtime by earlier equation {} whose erased pattern matches values of `{}`; place runtime-distinguishable patterns first or use stacked `name :: ...` signatures with an explicit runtime check",
+                                "Clause {} in `multi` can be intercepted at runtime by earlier clause {} whose erased pattern matches values of `{}`; place runtime-distinguishable patterns first or use stacked `name :: ...` signatures with an explicit runtime check",
                                 idx + 1,
                                 prev_idx + 1,
                                 self.resolve_ty(&eff_dom)
@@ -2666,7 +2666,7 @@ impl Unifier {
                 if synth_arms.len() >= MAX_SYNTH_INTER_ARMS {
                     return Err(Syntax::error(
                         &format!(
-                            "Synthesized `<&>` intersection exceeded maximum arm count ({}); simplify the equation domains or write explicit stacked `name :: ...` signatures",
+                            "Synthesized `multi` intersection exceeded maximum arm count ({}); simplify the clause domains or write explicit stacked `name :: ...` signatures",
                             MAX_SYNTH_INTER_ARMS
                         ),
                         &arm.pattern.span,
@@ -2688,7 +2688,7 @@ impl Unifier {
                 ) {
                     return Err(Syntax::error(
                         &format!(
-                            "Multi-argument `<&>` domain subtraction exceeded expansion complexity or maximum arm count ({}); simplify the equation domains or write explicit stacked `name :: ...` signatures",
+                            "Multi-argument `multi` domain subtraction exceeded expansion complexity or maximum arm count ({}); simplify the clause domains or write explicit stacked `name :: ...` signatures",
                             MAX_SYNTH_INTER_ARMS
                         ),
                         &arm.pattern.span,
@@ -2698,7 +2698,7 @@ impl Unifier {
                     if synth_arms.len() >= MAX_SYNTH_INTER_ARMS {
                         return Err(Syntax::error(
                             &format!(
-                                "Synthesized `<&>` intersection exceeded maximum arm count ({}); simplify the equation domains or write explicit stacked `name :: ...` signatures",
+                                "Synthesized `multi` intersection exceeded maximum arm count ({}); simplify the clause domains or write explicit stacked `name :: ...` signatures",
                                 MAX_SYNTH_INTER_ARMS
                             ),
                             &arm.pattern.span,
@@ -2847,7 +2847,7 @@ impl Unifier {
         super::super::cost::charge_unify_steps(
             &mut self.limits.unify_steps,
             arms.len(),
-            "Type inference exceeded unification complexity limit while factoring `<&>`",
+            "Type inference exceeded unification complexity limit while factoring `multi`",
             span,
         )?;
         let first_resolved = match &arms[0] {
@@ -2861,7 +2861,7 @@ impl Unifier {
                 super::super::cost::charge_unify_steps(
                     &mut self.limits.unify_steps,
                     arg_cost,
-                    "Type inference exceeded unification complexity limit while factoring `<&>`",
+                    "Type inference exceeded unification complexity limit while factoring `multi`",
                     span,
                 )?;
                 Some(self.resolve_ty(arg))
@@ -2882,7 +2882,7 @@ impl Unifier {
                         super::super::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
                             arg_cost,
-                            "Type inference exceeded unification complexity limit while factoring `<&>`",
+                            "Type inference exceeded unification complexity limit while factoring `multi`",
                             span,
                         )?;
                         if &self.resolve_ty(arg) != a0 {
@@ -2928,20 +2928,20 @@ impl Unifier {
     ) -> Result<Ty, Syntax> {
         if depth >= MAX_HYBRID_CHECK_DEPTH {
             return Err(Syntax::error(
-                "Pattern nesting exceeded maximum depth in `<&>` signature synthesis",
+                "Pattern nesting exceeded maximum depth in `multi` signature synthesis",
                 &pat.span,
             ));
         }
         self.limits.unify_steps += 1;
         if self.limits.unify_steps > MAX_UNIFY_STEPS {
             return Err(Syntax::error(
-                "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+                "Type inference exceeded unification complexity limit while synthesizing `multi`",
                 &pat.span,
             ));
         }
         match &pat.item {
             Pattern::Wildcard | Pattern::Symbol(_) => Err(Syntax::error(
-                "Bare untyped catch-all pattern in `<&>` is not allowed; annotate its domain explicitly (e.g. `(x :: String)` or `(_ :: Int)`) so opaque and function values cannot match unsafely",
+                "Bare untyped catch-all pattern in `multi` is not allowed; annotate its domain explicitly (e.g. `(x :: String)` or `(_ :: Int)`) so opaque and function values cannot match unsafely",
                 &pat.span,
             )),
             Pattern::Lit(Lit::Unit) => Ok(Ty::Unit),
@@ -2956,20 +2956,20 @@ impl Unifier {
                 Ok(Ty::singleton_keyword(k.as_str()))
             }
             Pattern::Lit(_) => Err(Syntax::error(
-                "This literal cannot form an exact singleton domain in `<&>`; annotate its domain explicitly (e.g. `(x :: Float)` or `(x :: Rat)`)",
+                "This literal cannot form an exact singleton domain in `multi`; annotate its domain explicitly (e.g. `(x :: Float)` or `(x :: Rat)`)",
                 &pat.span,
             )),
             Pattern::Typed(_, ty_expr) => {
                 if matches!(ty_expr.item.peel_constrained(), TypeExpr::Wildcard) {
                     return Err(Syntax::error(
-                        "Wildcard type `_` cannot be used as a `<&>` domain; write a concrete type annotation",
+                        "Wildcard type `_` cannot be used as a `multi` domain; write a concrete type annotation",
                         &ty_expr.span,
                     ));
                 }
                 let ann_ty = self.resolve_type_expr(ty_expr)?;
                 if self.is_top_ty(&ann_ty) {
                     return Err(Syntax::error(
-                        "Unbounded top type cannot be used as a `<&>` domain; write a concrete type annotation",
+                        "Unbounded top type cannot be used as a `multi` domain; write a concrete type annotation",
                         &ty_expr.span,
                     ));
                 }
@@ -2993,7 +2993,7 @@ impl Unifier {
                 Ok(Ty::Tuple(doms))
             }
             Pattern::List { .. } => Err(Syntax::error(
-                "List patterns cannot be statically narrowed into a `<&>` domain; annotate `(xs :: List[T])` and match inside the body",
+                "List patterns cannot be statically narrowed into a `multi` domain; annotate `(xs :: List[T])` and match inside the body",
                 &pat.span,
             )),
             Pattern::Label(tag, inner) => {
@@ -3002,7 +3002,7 @@ impl Unifier {
                 else {
                     return Err(Syntax::error(
                         &format!(
-                            "Unknown constructor `{}` in `<&>` pattern: declare it with `type Name = | {} ...`",
+                            "Unknown constructor `{}` in `multi` pattern: declare it with `type Name = | {} ...`",
                             tag, tag
                         ),
                         &pat.span,
@@ -3217,7 +3217,7 @@ impl Unifier {
         super::super::cost::charge_unify_steps(
             &mut self.limits.unify_steps,
             1,
-            "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+            "Type inference exceeded unification complexity limit while synthesizing `multi`",
             span,
         )?;
         let pruned = self.prune_ty(ty);
@@ -3255,7 +3255,7 @@ impl Unifier {
                 super::super::cost::charge_unify_steps(
                     &mut self.limits.unify_steps,
                     cost,
-                    "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+                    "Type inference exceeded unification complexity limit while synthesizing `multi`",
                     span,
                 )?;
                 let target = match self.lookup_canonical_type_def(qname) {
@@ -3435,7 +3435,7 @@ impl Unifier {
         super::super::cost::charge_unify_steps(
             &mut self.limits.unify_steps,
             1,
-            "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+            "Type inference exceeded unification complexity limit while synthesizing `multi`",
             span,
         )?;
         match pat {
@@ -3468,7 +3468,7 @@ impl Unifier {
                         super::super::cost::charge_unify_steps(
                             &mut self.limits.unify_steps,
                             steps,
-                            "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+                            "Type inference exceeded unification complexity limit while synthesizing `multi`",
                             span,
                         )?;
                         Ok(overlap)
@@ -3524,7 +3524,7 @@ impl Unifier {
                     super::super::cost::charge_unify_steps(
                         &mut self.limits.unify_steps,
                         expand_cost,
-                        "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+                        "Type inference exceeded unification complexity limit while synthesizing `multi`",
                         span,
                     )?;
                     let target = match self.lookup_canonical_type_def(&qname) {
@@ -3624,7 +3624,7 @@ impl Unifier {
                             super::super::cost::charge_unify_steps(
                                 &mut self.limits.unify_steps,
                                 expand_cost,
-                                "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+                                "Type inference exceeded unification complexity limit while synthesizing `multi`",
                                 span,
                             )?;
                             let target = match self.lookup_canonical_type_def(&qname) {
@@ -3680,7 +3680,7 @@ impl Unifier {
                 super::super::cost::charge_unify_steps(
                     &mut self.limits.unify_steps,
                     steps,
-                    "Type inference exceeded unification complexity limit while synthesizing `<&>`",
+                    "Type inference exceeded unification complexity limit while synthesizing `multi`",
                     span,
                 )?;
                 Ok(hit)

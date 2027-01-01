@@ -2254,7 +2254,7 @@ impl Unifier {
         if let Pattern::Typed(outer_inner, ann) = &pat.item {
             if matches!(ann.item, TypeExpr::InferIntersection) {
                 return Err(Syntax::error(
-                    "`<&>` cannot be used on forward-referenced or mutually recursive functions; write explicit stacked `name :: ...` overload signatures",
+                    "`multi` cannot be used on forward-referenced or mutually recursive functions; write explicit stacked `name :: ...` overload signatures",
                     &ann.span,
                 ));
             }
@@ -2269,7 +2269,7 @@ impl Unifier {
                 while let Pattern::Typed(next_inner, inner_ann) = cur_pat {
                     if matches!(inner_ann.item, TypeExpr::InferIntersection) {
                         return Err(Syntax::error(
-                            "`<&>` cannot be used on forward-referenced or mutually recursive functions; write explicit stacked `name :: ...` overload signatures",
+                            "`multi` cannot be used on forward-referenced or mutually recursive functions; write explicit stacked `name :: ...` overload signatures",
                             &inner_ann.span,
                         ));
                     }
@@ -3400,9 +3400,9 @@ impl Unifier {
                 .find(|a| matches!(a.item, TypeExpr::InferIntersection))
             {
                 let msg = if is_forward_init {
-                    "`<&>` cannot be used on forward-referenced or mutually recursive functions; write explicit stacked `name :: ...` overload signatures"
+                    "`multi` cannot be used on forward-referenced or mutually recursive functions; write explicit stacked `name :: ...` overload signatures"
                 } else {
-                    "`<&>` is not allowed on mutable reassignments"
+                    "`multi` is not allowed on mutable reassignments"
                 };
                 return Err(Syntax::error(msg, &infer_ann.span));
             }
@@ -4328,7 +4328,7 @@ impl Unifier {
         collect_sst_refs(expr, &mut rhs_refs);
         if rhs_refs.contains(&sym) {
             return Err(Syntax::error(
-                "Direct self-recursion is not supported under `<&>`; write explicit stacked `name :: ...` overload signatures for recursive overloaded functions",
+                "Direct self-recursion is not supported under `multi`; write explicit stacked `name :: ...` overload signatures for recursive overloaded functions",
                 &infer_ann.span,
             ));
         }
@@ -4383,13 +4383,13 @@ impl Unifier {
         {
             if is_mut {
                 return Err(Syntax::error(
-                    "`<&>` is not allowed on `mut` bindings",
+                    "`multi` is not allowed on `mut` bindings",
                     &infer_ann.span,
                 ));
             }
             if ty_anns.len() > 1 {
                 return Err(Syntax::error(
-                    "`<&>` cannot be combined with additional type annotations",
+                    "`multi` cannot be combined with additional type annotations",
                     &infer_ann.span,
                 ));
             }

@@ -61,9 +61,9 @@ const MAX_CHECK_CACHE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TEST_CACHE_BYTES: usize = 512 * 1024;
 const KKB_CACHE_MAGIC: &[u8; 9] = b"KKBCACHE\x01";
 const KKB_CACHE_HEADER_LEN: usize = 9 + 32;
-const CHECK_MAC_PREFIX: &str = "; kk-cache-mac-v1:";
-const TEST_MAC_PREFIX: &str = "; kk-test-mac-v1:";
-const TEST_PURITY_MAC_PREFIX: &str = "; kk-test-purity-mac-v1:";
+const CHECK_MAC_PREFIX: &str = ";; kk-cache-mac-v1:";
+const TEST_MAC_PREFIX: &str = ";; kk-test-mac-v1:";
+const TEST_PURITY_MAC_PREFIX: &str = ";; kk-test-purity-mac-v1:";
 
 static EPHEMERAL_CACHE_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 

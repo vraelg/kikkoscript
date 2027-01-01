@@ -215,14 +215,14 @@ std = module do
             desc = "and " ~ to-string tag,
             check = path via val -> do
                 next-via = [..via, tag]
-                go = remaining -> match remaining do
+                step = remaining -> match remaining do
                     | [] -> []
                     | [s, ..more] -> do
                         probs = s.check path next-via val
-                        if is-empty probs do go more else probs end
+                        if is-empty probs do step more else probs end
                     end
                 end
-                go specs
+                step specs
             end,
         }
 
@@ -247,7 +247,7 @@ std = module do
             desc = "or " ~ to-string tag,
             check = path via val -> do
                 next-via = [..via, tag]
-                go = acc remaining -> match remaining do
+                step = acc remaining -> match remaining do
                     | [] -> if is-empty acc do
                         [mk-problem path next-via ("or " ~ to-string tag) (inspect val) (
                             "No branches defined for " ~ to-string tag
@@ -260,11 +260,11 @@ std = module do
                         if is-empty probs do
                             []
                         else
-                            go (acc ++ probs) more
+                            step (acc ++ probs) more
                         end
                     end
                 end
-                go [] branches
+                step [] branches
             end,
         }
 
@@ -324,14 +324,14 @@ std = module do
             desc = "list of " ~ elem-spec.desc,
             check = path via xs -> do
                 next-via = [..via, tag]
-                go = idx acc remaining -> match remaining do
+                iter = idx acc remaining -> match remaining do
                     | [] -> acc
                     | [item, ..tail-items] -> do
                         probs = elem-spec.check (push-idx idx path) next-via item
-                        go (idx + 1) (acc ++ probs) tail-items
+                        iter (idx + 1) (acc ++ probs) tail-items
                     end
                 end
-                go 0 [] xs
+                iter 0 [] xs
             end,
         }
 

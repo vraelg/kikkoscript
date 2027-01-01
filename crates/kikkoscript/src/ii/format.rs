@@ -3,7 +3,7 @@
 //! Validates input with the strict `.ii` parser first (ensuring syntax errors,
 //! duplicate keys/elements/fields, invalid built-in tags, and depth limits are
 //! never silently mangled), then formats the token stream with 4-space
-//! indentation while preserving `;` comments, `#_` discards,
+//! indentation while preserving `;;` comments, `#_` discards,
 //! and literal spellings (`'raw'`, `"""..."""`, `'''...'''`, exact
 //! decimals). Enforces strict byte and step budgets across every phase.
 
@@ -90,12 +90,19 @@ fn tokenize_ii<'a>(src: &'a str, budget: &mut IIBudget) -> Result<Vec<RawTok<'a>
             continue;
         }
         if b == b';' {
-            let c_start = pos;
-            while pos < len && bytes[pos] != b'\n' {
-                pos += 1;
+            if pos + 1 < len && bytes[pos + 1] == b';' {
+                let c_start = pos;
+                pos += 2;
+                while pos < len && bytes[pos] != b'\n' {
+                    pos += 1;
+                }
+                budget.charge_steps(pos - c_start)?;
+                continue;
             }
-            budget.charge_steps(pos - c_start)?;
-            continue;
+            return Err(IIError::syntax(
+                "Unexpected `;` in `.ii` document (comments start with `;;`, `;;;`, or `;;;;`)"
+                    .into(),
+            ));
         }
         let start = pos;
         let kind = match b {
@@ -319,7 +326,7 @@ fn parse_gap<'a>(
         None => (raw, None),
     };
     let first_trimmed = first_line.trim();
-    if first_trimmed.starts_with(';') {
+    if first_trimmed.starts_with(";;") {
         if allow_inline {
             parsed.inline_comment = Some(first_trimmed);
         } else {
@@ -345,7 +352,7 @@ fn parse_gap<'a>(
                 parsed.events.push(GapEvent::BlankLine);
                 blank_emitted = true;
             }
-        } else if trimmed.starts_with(';') {
+        } else if trimmed.starts_with(";;") {
             budget.charge_bytes(ev_size)?;
             gap_bytes = gap_bytes.saturating_add(ev_size);
             parsed.events.push(GapEvent::Comment(trimmed));
@@ -354,7 +361,7 @@ fn parse_gap<'a>(
         cur = tail;
     }
     let last_trimmed = cur.trim();
-    if last_trimmed.starts_with(';') {
+    if last_trimmed.starts_with(";;") {
         budget.charge_bytes(ev_size)?;
         gap_bytes = gap_bytes.saturating_add(ev_size);
         parsed.events.push(GapEvent::Comment(last_trimmed));
@@ -490,7 +497,7 @@ fn push_spaces_budgeted(
 }
 
 /// Formats an inert `.ii` document in canonical 4-space style while preserving
-/// `;` comments, `#_` discards, and literal spellings.
+/// `;;` comments, `#_` discards, and literal spellings.
 ///
 /// Validates the document before formatting and guarantees idempotency
 /// (`format(&format(s)?)? == format(s)?`) and semantic preservation

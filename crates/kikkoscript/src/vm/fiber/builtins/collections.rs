@@ -783,12 +783,12 @@ c = list-slice 4 2 xs
 d = list-slice 2 99 xs
 e = list-slice 10 20 xs
 f = list-slice 1 3 a
-; Pattern matching `[h, ..t]` on a dual-ended slice must respect the end bound
+;; Pattern matching `[h, ..t]` on a dual-ended slice must respect the end bound
 p = match a do
     | [h, ..t] -> (h, t, list-len t)
     | _ -> (0, [], 0)
 end
-; Reversing and concatenating a slice must not corrupt the parent list
+;; Reversing and concatenating a slice must not corrupt the parent list
 rev-a = list-reverse a
 cat-a = a ++ [99]
 (a, b, c, d, e, f, p, rev-a, cat-a, xs)
@@ -918,7 +918,7 @@ ok1 = list-set 1 20 xs
 neg = list-set (-1) 99 xs
 oob = list-set 4 99 xs
 empty-set = list-set 0 1 []
-; `list-set` on a `list-slice` view detaches cleanly without mutating parent
+;; `list-set` on a `list-slice` view detaches cleanly without mutating parent
 view = list-slice 1 3 xs
 view-upd = list-set 0 77 view
 (ok1, neg, oob, empty-set, view, view-upd, xs)

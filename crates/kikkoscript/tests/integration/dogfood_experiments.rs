@@ -30,7 +30,7 @@ line2'
 in-interp = "val=${ 'a}b' }"
 in-custom-interp = "val=${= 'a=}b' =}"
 
-; Single-quoted literals also work seamlessly as Castagna singleton types & patterns.
+;; Single-quoted literals also work seamlessly as Castagna singleton types & patterns.
 is-ok-tag :: 'ok' -> true
 is-ok-tag :: (String & not 'ok') -> false
 is-ok-tag = s -> match s do
@@ -180,7 +180,7 @@ heredoc = '''
     line three
     '''
 
-; Explicit UTF-8 layers: bytes, scalars, and UAX #29 grapheme clusters.
+;; Explicit UTF-8 layers: bytes, scalars, and UAX #29 grapheme clusters.
 family = "👨‍👩‍👧‍👦"
 flags = "🇺🇸🇫🇷"
 accented = "e\u0301"
@@ -233,8 +233,8 @@ record X-Box = { x :: Int }
 host = "kikko.local"
 port = 8080
 
-; 1. Multi-quote interpolated string (`"""..."""`) with dedent, unescaped
-;    quotes, and a multi-line `${ ... }` splice containing a `do ... end` block.
+;; 1. Multi-quote interpolated string (`"""..."""`) with dedent, unescaped
+;;    quotes, and a multi-line `${ ... }` splice containing a `do ... end` block.
 tpl = """
     [server]
     host = "${host}"
@@ -245,7 +245,7 @@ tpl = """
     escaped = "\${literal}"
     """
 
-; 2. Single-quoted verbatim (`'...'`) and multi-quote (`'''...'''`, `''''...''''`)
+;; 2. Single-quoted verbatim (`'...'`) and multi-quote (`'''...'''`, `''''...''''`)
 raw-bal = ' json { "k": "v" } and ${verbatim} '
 raw-par = 'nested (parens)'
 raw-ang = '''tag <inner>'''
@@ -253,16 +253,16 @@ raw-custom = ''''
     line with "quotes" and '''nested''' and ${verbatim}
     ''''
 
-; 3. Interpolated strings (`"..."`, `""""...""""`)
+;; 3. Interpolated strings (`"..."`, `""""...""""`)
 interp-bal = " hi ${host} { raw } "
 interp-custom = """"
     "${host}": ${= (Port-Box { p = port }).p =}
     """"
 
-; 4. Custom-delimiter interpolation `${= expr =}` and `${== expr ==}` inside normal strings
+;; 4. Custom-delimiter interpolation `${= expr =}` and `${== expr ==}` inside normal strings
 custom-interp = "a=${= (X-Box { x = 40 }).x + 2 =}, b=${== "inner=}" ==}"
 
-; 5. Capability-gated `Exec-Shell` and shell-free `std.os.cmd` (`Exec-Proc`) mocked via `handle`
+;; 5. Capability-gated `Exec-Shell` and shell-free `std.os.cmd` (`Exec-Proc`) mocked via `handle`
 use std.os.{ cmd }
 evil = "foo'; echo injected #"
 shell-mock = handle do
@@ -385,19 +385,19 @@ end
 #[test]
 fn quote_quasiquote_splicing_hygiene_and_metacircular_dsl() {
     let code = r#"
-; 1. Clean `quote do ... end` macro with `$var` unquoting & hygiene:
-;    Macro's `tmp` must NEVER capture caller's `tmp`
+;; 1. Clean `quote do ... end` macro with `$var` unquoting & hygiene:
+;;    Macro's `tmp` must NEVER capture caller's `tmp`
 macro add-via-tmp = [expr] -> quote do
     tmp = $expr
     tmp + 10
 end
 
-; 2. `quote do ... end` with `..$list` token splicing:
+;; 2. `quote do ... end` with `..$list` token splicing:
 macro call-with = [fn-tok, ..args] -> quote do
     $fn-tok ..$args
 end
 
-; 3. Tiny metacircular arithmetic/let-binding evaluator + DSL inside `.kk`
+;; 3. Tiny metacircular arithmetic/let-binding evaluator + DSL inside `.kk`
 type Expr =
     | ENum Int
     | EVar String
@@ -765,18 +765,18 @@ record Commit = { tag :: String, sha :: String }
 record Built = { host :: String, port :: Int, bonus :: Int }
 record Target-Hit = { target :: String, amount :: Int }
 
-; 1. All-punned, single-punned, mixed, and open-tail nominal record patterns
+;; 1. All-punned, single-punned, mixed, and open-tail nominal record patterns
 Endpoint { host, port, .. } = Endpoint { host = "kikko.local", port = 8080, extra = true }
 Single { only-one, .. } = Single { only-one = 99, other = "ignored" }
 Loot { kind, amount = qty } = Loot { kind = "gold", amount = 7 }
 Commit { tag, .. } = Commit { tag = "v1", sha = "abc" }
 
-; 2. Punned record literals (mixed with explicit field) and punned record updates
+;; 2. Punned record literals (mixed with explicit field) and punned record updates
 bonus = 5
 built = Built { host, port = port + 1, bonus }
 updated = Built { ..built, port }
 
-; 3. Record pattern punning in lambdas, match arms, and match guards + infix `and`/`or`.
+;; 3. Record pattern punning in lambdas, match arms, and match guards + infix `and`/`or`.
 sum-fields = Built { host, port, .. } -> "${host}:${port}"
 classify = rec -> match rec do
     | Target-Hit { target, amount } if amount > 0 and target != "" -> "ok:${target}:${amount}"
@@ -784,7 +784,7 @@ classify = rec -> match rec do
     | _ -> "skip"
 end
 
-; 4. Infix `and`/`or` in `if` conditions and inline macros after `else` and `defer`.
+;; 4. Infix `and`/`or` in `if` conditions and inline macros after `else` and `defer`.
 mut trace = []
 check-branch = (a, b, c) -> do
     defer when a do trace := [..trace, "cleaned"] end
@@ -796,7 +796,7 @@ check-branch = (a, b, c) -> do
     end
 end
 
-; 5. Single-identifier `do x end` in expression position behaves as a block.
+;; 5. Single-identifier `do x end` in expression position behaves as a block.
 blk-val = if true do do only-one end else 0 end
 
 (
@@ -853,15 +853,15 @@ fn macro_hygiene_punning_guards_quote_block_splice_and_inline_commas() {
 record Target-Rec = { target :: Int, other :: String }
 record Bool-Pair = { a :: Bool, b :: Bool }
 
-; 1. Nominal record pattern punning `Target-Rec { target, .. }` inside a macro
-;    preserves field name `"target"` while hygienically renaming the local binder
-;    so caller's `target` is untouched.
+;; 1. Nominal record pattern punning `Target-Rec { target, .. }` inside a macro
+;;    preserves field name `"target"` while hygienically renaming the local binder
+;;    so caller's `target` is untouched.
 macro extract-target = [rec-expr] -> quote do
     Target-Rec { target, .. } = $rec-expr
     target + 1
 end
 
-; 2. Match arm guard inside a macro (`| x if is-even x -> ...`) must NOT rename `is-even`
+;; 2. Match arm guard inside a macro (`| x if is-even x -> ...`) must NOT rename `is-even`
 macro even-or-zero = [val-expr] -> quote do
     match $val-expr do
         | x if is-even x -> x
@@ -869,7 +869,7 @@ macro even-or-zero = [val-expr] -> quote do
     end
 end
 
-; 3. Multi-line `..$lines` splicing inside `quote do ... end` blocks.
+;; 3. Multi-line `..$lines` splicing inside `quote do ... end` blocks.
 macro with-preamble = [extra] -> do
     lines = [
         [Iden "a", Op "=", Lit 10],
@@ -881,8 +881,8 @@ macro with-preamble = [extra] -> do
     end
 end
 
-; 4. Literal `$$` escaping inside `quote` emits `Op "$"` cleanly, and
-;    `quote do ... end` yields `Block` uniformly for both 1-line and multi-line blocks.
+;; 4. Literal `$$` escaping inside `quote` emits `Op "$"` cleanly, and
+;;    `quote do ... end` yields `Block` uniformly for both 1-line and multi-line blocks.
 dollar-form = quote ($$)
 is-dollar-op = match dollar-form do
     | Form [Op "$"] -> true
@@ -913,7 +913,7 @@ guard-even = even-or-zero 12
 guard-odd = even-or-zero 7
 spliced = with-preamble 2
 
-; 5. Inline macro expansion stops at `,` inside tuples and works on record field values.
+;; 5. Inline macro expansion stops at `,` inside tuples and works on record field values.
 (fn-and, num) = (x -> if-not x false true, 2)
 rec = Bool-Pair { a = if-not true true false, b = if-not false true false }
 
@@ -944,7 +944,7 @@ rec = Bool-Pair { a = if-not true true false, b = if-not false true false }
 #[test]
 fn raku_style_regexes_composable_record_grammars_actions_trace_and_redos_guard() {
     let code = r###"
-; 1. Raku regexes (`/.../`, `/:i .../`, `/:r .../`, `/:s .../`, `%%` separators)
+;; 1. Raku regexes (`/.../`, `/:i .../`, `/:r .../`, `/:s .../`, `%%` separators)
 kv-rx :: Regex = /:s $<key>=<ident> '=' $<nums>=[ [ <digit>+ ]+ %% ',' ]/
 hit = match regex-match kv-rx "ports = 80, 443, 8080," do
     | Some m -> (map-get "key" m.captures, map-get "nums" m.captures)
@@ -967,7 +967,7 @@ is-rx-ok = is-regex kv-rx and not (is-regex "not-a-regex")
 grammar base-grammar do
     regex pair {
         :s
-        ; Comments and insignificant whitespace work just like Raku
+        ;; Comments and insignificant whitespace work just like Raku
         $<k>=<ident> '=' $<v>=<-[\n]>+
     }
     regex top { :s ^ <pair>+ $ }
@@ -1035,12 +1035,12 @@ sec-summary = match parsed-ast do
     | _ -> ("err", 0, "err", 0)
 end
 
-; 3. `grammar-trace` records step-by-step rule events for `@jnthn`-style debugging
+;; 3. `grammar-trace` records step-by-step rule events for `@jnthn`-style debugging
 (traced-match, trace-events) = grammar-trace ini-grammar "top" ini-input
 traced-ok = match traced-match do | Some _ -> true | None -> false end
 trace-len-ok = count trace-events >= 10
 
-; 4. Static left-recursion check catches zero-consumption cycles as a condition
+;; 4. Static left-recursion check catches zero-consumption cycles as a condition
 grammar bad-grammar do
     regex expr { <expr> '+' <digit> }
 end
@@ -1543,7 +1543,7 @@ grammar kikko-opts-grammar do
     rule top        { ^ <let-block>? <attrset> $ }
 end
 
-; 3. Pure post-parse semantic validator (provably PURE under Design 3: zero `can Condition`)
+;; 3. Pure post-parse semantic validator (provably PURE under Design 3: zero `can Condition`)
 type Sem-Res =
     | Sem-Ok String
     | Sem-Err String
@@ -1657,8 +1657,8 @@ validate-kikko-options :: String -> Sem-Res = src ->
         end
     end
 
-; Valid `kikko-options.nix` with comments, `let-vars`, `inherit`, `lib.mkDefault`,
-; canonical `hasBrick` + `lib.optionalAttrs`, and `packages = p: [ p.* ]`
+;; Valid `kikko-options.nix` with comments, `let-vars`, `inherit`, `lib.mkDefault`,
+;; canonical `hasBrick` + `lib.optionalAttrs`, and `packages = p: [ p.* ]`
 valid-opts = '''
 # Kikko options
 let
@@ -1678,7 +1678,7 @@ in
 '''
 r-valid = validate-kikko-options valid-opts
 
-; All 4 stub-differential RCE attacks from the Kikko security audit + semantic escapes:
+;; All 4 stub-differential RCE attacks from the Kikko security audit + semantic escapes:
 r-rce1 = validate-kikko-options "{ a = lib.id // { x = 1; }; }"
 r-rce2 = validate-kikko-options "{\n  host = lib.mkDefault { __functor = 1; };\n}"
 r-rce3 = validate-kikko-options "{ a = {} // { \"mkIf\" = 1; }; }"
@@ -1710,7 +1710,7 @@ bidi-diag-ok = match r-bidi do
     | Sem-Ok _    -> false
 end
 
-; 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
+;; 4. Configurable resource bounds (`max-depth`, `max-bytes`) returning clean `Parse-Error`
 grammar deep-g do
     flags #{:a}
     ..nix-tokens
@@ -1729,7 +1729,7 @@ bytes-kind = match grammar-parse-spans-opts (Grammar-Opts { ..default-opts, max-
     | Ok _  -> "ok"
 end
 
-; 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `reduce-spans`
+;; 5. 1,000-entry Nix attrset parsed zero-copy via `grammar-parse-spans` + `reduce-spans`
 mk-big = (i, acc) ->
     if i >= 1000 do acc ~ "}\n" else mk-big (i + 1, acc ~ "  k_${i} = ${i};\n") end
 big-nix = mk-big (0, "{\n")
@@ -1743,7 +1743,7 @@ big-count = match grammar-parse-spans kikko-opts-grammar "top" big-nix do
     | Err _ -> -1
 end
 
-; 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
+;; 6. `kikko-brick.janet` `# --- <section> ---` grammar sharing `nix-tokens`
 grammar brick-grammar do
     flags #{:a}
     ..nix-tokens

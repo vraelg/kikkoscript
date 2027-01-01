@@ -2,7 +2,7 @@
 ;;; Section doc comment.
 ;; Inline group comment.
 {
-  ; Field comment
+  ;; Field comment
   :svc.net/host "127.0.0.1",
   :svc.net/port 8443,
   #_ #_ :discarded-a :discarded-b

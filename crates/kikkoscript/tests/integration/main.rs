@@ -130,6 +130,7 @@ mod wave13b_phase2_eq_and_ordering;
 mod wave13b_phase2_record_defaults;
 mod wave13b_phase4a_stdlib_additions;
 mod wave13b_phase4b_interface_hash;
+mod wave13b15_syntax_and_ergonomics;
 mod wave_e_bytecode_vm;
 mod wave_f_separate_compilation;
 mod wave_g_security_reaudit;

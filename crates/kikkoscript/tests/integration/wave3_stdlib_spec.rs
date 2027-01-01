@@ -127,7 +127,7 @@ make-xs = -> do
     [1, 2, 3, 4, 5, 6]
 end
 
-; Outer variable named `__wp` must never be captured by `when-pipe` hygiene.
+;; Outer variable named `__wp` must never be captured by `when-pipe` hygiene.
 __wp = 100
 res = when-pipe (make-xs ()) do
     | true  -> filter is-even
@@ -139,7 +139,7 @@ res = when-pipe (make-xs ()) do
     | true  -> take 2
 end
 
-; Empty clause list evaluates initial expression directly.
+;; Empty clause list evaluates initial expression directly.
 untouched = when-pipe [9, 8] do end
 
 (res, init-calls, skipped-calls, untouched)
@@ -166,7 +166,7 @@ host-miss = { :db { :port "5432" } }
     |?> strip-https
     |> option-or "localhost"
 
-; Short-circuiting: RHS is never evaluated on `None`.
+;; Short-circuiting: RHS is never evaluated on `None`.
 short-circuited = None |?> (_ -> raise :should/never-run ())
 
 chain-some = some-pipe (Some 5) do
@@ -267,7 +267,7 @@ freq = frequencies [:a, :b, :a, :c, :a]
 grp = [1, 2, 3, 4, 5] |> group-by is-even
 idx = [User { id = 1, name = "ada" }, User { id = 2, name = "grace" }] |> index-by .id
 
-; Non-commutative `merge-with` verifies `combine existing incoming` order (`base |> merge-with f override`).
+;; Non-commutative `merge-with` verifies `combine existing incoming` order (`base |> merge-with f override`).
 mw = { :a [1], :b [2] } |> merge-with (old new -> old ++ new) { :a [9], :c [3] }
 uk = { "a" 1, "b" 2 } |> update-keys (s -> "k-" ~ s)
 uv = { :a 1, :b 2 } |> update-vals (n -> n * 10)
@@ -284,7 +284,7 @@ sm2 = [{ :a 1 }] |> some :z
 sk = { :a 1, :b 2, :c 3 } |> select-keys [:a, :c, :missing]
 di = { :a 1, :b 2, :c 3 } |> map-dissoc :b
 dk = { :a 1, :b 2, :c 3 } |> dissoc-keys [:a, :c]
-; Swap test for `rename-keys`: `:a` and `:b` swap cleanly without clobbering.
+;; Swap test for `rename-keys`: `:a` and `:b` swap cleanly without clobbering.
 rk = { :a 1, :b 2, :c 3 } |> rename-keys { :a :b, :b :a, :missing :z }
 
 su = #{1, 2} |> set-union #{2, 3}
@@ -379,7 +379,7 @@ updated = merged
 assert-eq (get-in [:db, :host] updated) (Some "db.internal")
 assert-eq (get-in [:db, :port] updated) (Some 6433)
 
-; Empty-map fast paths and scalar-replaces-map override.
+;; Empty-map fast paths and scalar-replaces-map override.
 e1 :: Map[Keyword, Int] = {} |> deep-merge { :a 1 }
 e2 :: Map[Keyword, Int] = { :a 1 } |> deep-merge {}
 ov-scalar = { :a { :x 1 } } |> m-deep-merge { :a "flat" }
@@ -467,12 +467,12 @@ port-spec = matching :net/port "TCP port 1..65535" (in-range 1 65535)
 env-spec  = matching :app/env  "deploy env" #{:dev, :staging, :prod}
 tag-spec  = pred :app/tag "non-empty tag" (s -> not (str-is-empty s))
 
-; `impl Accepts for (Spec a, a)` integrates directly with `~~` and `matches`.
+;; `impl Accepts for (Spec a, a)` integrates directly with `~~` and `matches`.
 assert-eq ("kikko.local" ~~ host-spec) true
 assert-eq ("BAD HOST!" ~~ host-spec) false
 assert-eq ([80, 0, 443, 70000] |> filter (matches port-spec)) [80, 443]
 
-; Nominal record validation via `all-of` + `by`.
+;; Nominal record validation via `all-of` + `by`.
 server-spec = all-of :net/server [
     by :net/host .host host-spec,
     by :net/port .port port-spec,
@@ -493,13 +493,13 @@ bad-report = match explain-data server-spec bad do
     | None -> raise :test/expected-report ()
 end
 assert-eq bad-report.spec :net/server
-; 4 failures: bad host, bad port, bad env, empty tag at index 1.
+;; 4 failures: bad host, bad port, bad env, empty tag at index 1.
 assert-eq (count bad-report.problems) 4
 bad-str = explain-str server-spec bad
 assert (str-contains ":net/host" bad-str) "explain-str must mention :net/host"
 assert (str-contains "[1]" bad-str) "explain-str must mention list index [1]"
 
-; `and-of` short-circuits; `or-of` checks tagged branches.
+;; `and-of` short-circuits; `or-of` checks tagged branches.
 pos-even = and-of :num/pos-even [
     pred :num/pos "positive" (n -> n > 0),
     pred :num/even "even" is-even,
@@ -519,7 +519,7 @@ assert-eq (is-valid port-or-zero 0) true
 assert-eq (is-valid port-or-zero 8080) true
 assert-eq (is-valid port-or-zero (-5)) false
 
-; `option`, `result`, `set-of`, `map-of`, `tuple2`, `tuple3`, `named`.
+;; `option`, `result`, `set-of`, `map-of`, `tuple2`, `tuple3`, `named`.
 assert-eq (is-valid (option port-spec) None) true
 assert-eq (is-valid (option port-spec) (Some 80)) true
 assert-eq (is-valid (option port-spec) (Some 0)) false
@@ -532,7 +532,7 @@ assert-eq (is-valid (tuple2 :app/pair host-spec port-spec) ("a.local", 80)) true
 assert-eq (is-valid (tuple3 :app/triple host-spec port-spec env-spec) ("a.local", 80, :dev)) true
 assert-eq (is-valid (named :custom/port port-spec) 80) true
 
-; Data-driven `keys` (Clojure `s/keys`) with `prism` on heterogeneous maps.
+;; Data-driven `keys` (Clojure `s/keys`) with `prism` on heterogeneous maps.
 as-str :: (String | Int | Bool) -> Option[String]
 as-str = x -> if is-string x do Some x else None end
 as-int :: (String | Int | Bool) -> Option[Int]
@@ -558,10 +558,10 @@ bad-db-report = match explain-data db-keys-spec bad-db do
     | Some r -> r
     | None -> raise :test/expected-db-report ()
 end
-; Missing `:db/port` + unknown `:db/extra`.
+;; Missing `:db/port` + unknown `:db/extra`.
 assert-eq (count bad-db-report.problems) 2
 
-; Composable `req-key`, `opt-key`, `closed-keys` + `assert-valid` restart recovery.
+;; Composable `req-key`, `opt-key`, `closed-keys` + `assert-valid` restart recovery.
 mini-spec = all-of :mini/cfg [
     req-key :port port-spec,
     opt-key :backup port-spec,
@@ -910,7 +910,7 @@ fn wave3_r1_h1_into_standalone_empty_targets_and_m1_smartmatch() {
             r#"
 use std.spec.{ pred, option, result, list-of, set-of, map-of, in-range }
 
-; H1: Standalone empty-collection targets in `into` without downstream unification.
+;; H1: Standalone empty-collection targets in `into` without downstream unification.
 s1 = [1, 2, 1] |> into #{}
 assert-eq (set-count s1) 2
 assert-eq ([1, 2, 1] |> into #{} |> set-count) 2
@@ -919,12 +919,12 @@ assert-eq ({ :a 1, :b 2 } |> into [] |> count) 2
 assert-eq ([] |> into [1, 2] |> count) 2
 assert-eq ([1, 2, 1] |> into #{} |> into [] |> count) 2
 
-; Polymorphic wrapper calling `into #{}` with a concrete list head preserves polymorphism.
+;; Polymorphic wrapper calling `into #{}` with a concrete list head preserves polymorphism.
 dedup-set = x -> [x] |> into #{}
 assert-eq (set-count (dedup-set 1)) 1
 assert-eq (set-count (dedup-set "hi")) 1
 
-; M1: Smartmatch `~~` with polymorphic/empty LHS values and nested vars in `pat`.
+;; M1: Smartmatch `~~` with polymorphic/empty LHS values and nested vars in `pat`.
 port-spec = in-range :net/port "port" 1 65535
 tag-spec  = pred :app/tag "tag" (s -> not (str-is-empty s))
 
@@ -963,7 +963,7 @@ fn wave3_r1_h2_macro_boundaries_pipelines_and_nesting() {
     let ok: bool = Host::sandbox(500_000)
         .eval_str_as(
             r#"
-; 1. Discarded / non-taken branches must NEVER execute trailing `|>` pipelines.
+;; 1. Discarded / non-taken branches must NEVER execute trailing `|>` pipelines.
 mut ran = false
 mark = _ -> do
     ran := true
@@ -975,10 +975,10 @@ assert-eq ran false
 when-match Ok _ = Err "e" do () |> mark end
 assert-eq ran false
 
-; Matches `if true do 10 else 20 |> inc end` == 10.
+;; Matches `if true do 10 else 20 |> inc end` == 10.
 assert-eq (if-let p = Some 5 do 10 else 20 |> inc end) 10
 
-; 2. Idiomatic pipelines inside macro expressions and branches.
+;; 2. Idiomatic pipelines inside macro expressions and branches.
 cfg-ports = { :port 8080 }
 cfg-db = { :db { :host "db.local" } }
 assert-eq (if-let p = cfg-ports |> map-get :port do p else 3000 end) 8080
@@ -989,7 +989,7 @@ assert-eq (when-pipe [1, 2, 3, 4] |> filter is-even do | true -> map inc end |> 
 assert-eq (some-pipe cfg-db |> :db do :host end) (Some "db.local")
 assert-eq (some-pipe cfg-db |> :db do :host end |> option-or "none") "db.local"
 
-; 3. Nested `if-let` / `when-match` inside `if ... do ... else ... end` and `if` conditions.
+;; 3. Nested `if-let` / `when-match` inside `if ... do ... else ... end` and `if` conditions.
 cond = true
 assert-eq (if cond do if-let x = Some 1 do x else 0 end else 99 end) 1
 assert-eq (if false do if-let x = Some 1 do x else 0 end else 99 end) 99
@@ -999,12 +999,12 @@ assert-eq (if if-let x = Some true do x else false end do 1 else 2 end) 1
 assert-eq (if if-let x = Some false do x else true end do 1 else 2 end) 2
 assert-eq (if (if-let _ = Some 1 do () end) == () do 1 else 2 end) 1
 
-; 4. Optional-`else` `do ... end` nested inside an outer `if-let` / `when-match` scrutinee.
+;; 4. Optional-`else` `do ... end` nested inside an outer `if-let` / `when-match` scrutinee.
 assert-eq (if-let x = if-let _ = Some 1 do () end |> (_ -> Some 7) do x else 0 end) 7
 assert-eq (when-match Some x = when-match Some _ = Some 1 do () end |> (_ -> Some 8) do x else 0 end) 8
 assert-eq (if-let x = if-let y = Some 1 do Some y else None end do x else 0 end) 1
 assert-eq (when-match Some x = when-match Some y = Some 7 do Some (y + 1) else None end do x else 0 end) 8
-; 5. Mixed `if` / `if-let` / `when-match` chains sharing ONE closing `end`.
+;; 5. Mixed `if` / `if-let` / `when-match` chains sharing ONE closing `end`.
 assert-eq (if false do 1 else if-let x = None do x else when-match Ok v = Ok 42 do v else 0 end) 42
 assert-eq (if-let x = None do x else if true do 77 else 0 end) 77
 true
@@ -1177,7 +1177,7 @@ probs = match explain-data ks {} do
 end
 assert-eq probs 1
 
-; `group-by` into a single large bucket runs cleanly within tight step budget.
+;; `group-by` into a single large bucket runs cleanly within tight step budget.
 grouped = group-by (_ -> :all) (range 0 500)
 assert-eq (count (map-get-or :all [] grouped)) 500
 true

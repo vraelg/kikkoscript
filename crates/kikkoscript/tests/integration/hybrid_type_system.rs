@@ -442,7 +442,7 @@ pure-inc :: (Int -> Int can ()) = x -> x + 1
 pure-alt :: (Int -> Int) = x -> x + 2
 run-pure = (f :: (() -> Int can ())) -> f ()
 
-; Calling pure `can ()` functions inside effectful blocks succeeds covariantly:
+;; Calling pure `can ()` functions inside effectful blocks succeeds covariantly:
 with-ask = () -> do
     a = Ask ()
     pure-inc a + pure-alt 0 + run-pure (-> 10)

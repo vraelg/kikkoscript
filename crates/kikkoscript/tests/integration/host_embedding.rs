@@ -247,7 +247,7 @@ Write "booting\n"
 Log (Log-Entry { level = "info", message = "starting-kikko" })
 warn :deprecated-flag (Dep-Flag { flag = "old-mode" })
 
-; Nominal record with extra field passed into `Fetch-Pkg` (extra `extra-tag` tolerated by Inject)
+;; Nominal record with extra field passed into `Fetch-Pkg` (extra `extra-tag` tolerated by Inject)
 info = Fetch-Pkg (Fetch-Req { pkg-name = "kikko-core", max-retries = 2, extra-tag = true })
 
 env-hit = env "KIKKO_ENV"
@@ -257,7 +257,7 @@ good-file = result-or "missing" (read-file "greeting.txt")
 escaped-blocked = is-err (read-file "../secret.txt")
 abs-blocked = is-err (read-file "/etc/hostname")
 
-; Unhandled condition with guarded `:use-value` restart bubbles out to Rust `.on_condition`, which invokes `:use-value 777`
+;; Unhandled condition with guarded `:use-value` restart bubbles out to Rust `.on_condition`, which invokes `:use-value 777`
 recovered = restart do
     raise :host/missing-count ()
 end with do
@@ -1890,7 +1890,7 @@ env-val = unwrap-or "none" (env "APP_ENV")
 file = result-or "missing" (read-file "cfg.txt")
 warn :audit-note (Audit-Env {{ env = env-val }})
 
-; Interleaved cooperative tasks yielding host effects deterministically
+;; Interleaved cooperative tasks yielding host effects deterministically
 pair = scope (s -> do
     a = fork s (-> do
         r = Random ()
@@ -1907,17 +1907,17 @@ pair = scope (s -> do
     (await s a, await s b)
 end)
 
-; NaN float payload tests canonical NaN equality in replay verification
+;; NaN float payload tests canonical NaN equality in replay verification
 nan-val = sqrt (-1.0)
 Log-Float nan-val
 
-; Live condition + host restart invocation
+;; Live condition + host restart invocation
 patched = do
     on-restart do | :use-value v -> v end
     raise :need-fix (Fix-Key {{ key = "port" }})
 end
 
-; Live TCP UserData handle (`ManagedTcpSocket`) round-tripped inside EffectTrace
+;; Live TCP UserData handle (`ManagedTcpSocket`) round-tripped inside EffectTrace
 tcp-reply = match Tcp-Open (Tcp-Target {{ host = "127.0.0.1", port = {tcp_port} }}) do
     | Err e -> "err:" ~ e
     | Ok sock -> do
@@ -2314,30 +2314,30 @@ fetch-secret = key -> do
     attempt (vault.normalize-key key)
 end
 
-; 1. Rust `.on_condition` retries `:vault/rate-limited` in place using derived Rust enum.
+;; 1. Rust `.on_condition` retries `:vault/rate-limited` in place using derived Rust enum.
 retried = fetch-secret "Transient_Key"
-; 2. Rust `.on_condition` supplies `:use-value` fallback for `:vault/not-found`.
+;; 2. Rust `.on_condition` supplies `:use-value` fallback for `:vault/not-found`.
 fallback = fetch-secret "Missing_Key"
-; 3. Explicit `#[inject(nominal = "Audit-Decision")]` enum matches nominal ADT.
+;; 3. Explicit `#[inject(nominal = "Audit-Decision")]` enum matches nominal ADT.
 audit-msg = match vault.audit-key "prod-db" do
     | Allow              -> "ok"
     | Require-Review key -> "review:" ~ key
 end
-; 4a. `on_effect_signal` inspects active `restarts` and steers into `:skip-metric`.
+;; 4a. `on_effect_signal` inspects active `restarts` and steers into `:skip-metric`.
 metric-restarted = restart do
     Emit-Metric "vault.fetch"
 end with do
     | :skip-metric note -> if is-string note do note else "" end
 end
-; 4b. When `:skip-metric` is absent, `on_effect_signal` signals via `RaiseCondition`
-;     and an in-script `on-raise` catches and recovers cleanly.
+;; 4b. When `:skip-metric` is absent, `on_effect_signal` signals via `RaiseCondition`
+;;     and an in-script `on-raise` catches and recovers cleanly.
 metric-caught = do
     on-raise do
         | (:metrics/offline, name) -> if is-string name do "queued:" ~ name else "queued:unknown" end
     end
     Emit-Metric "vault.write"
 end
-; 5. `RaiseCondition` unhandled in-script bubbles straight out to Rust `.on_condition`.
+;; 5. `RaiseCondition` unhandled in-script bubbles straight out to Rust `.on_condition`.
 direct-fallback = Direct-Fetch "absent"
 endpoint = vault.inspect-endpoint vault.client
 

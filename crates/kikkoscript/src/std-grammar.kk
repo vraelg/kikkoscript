@@ -123,7 +123,7 @@ record Action-Env-Ctx[e, a] = {
 ;; Internal FBIP helper grouping ordered `(rule, val)` pairs by rule name in
 ;; O(N log K) without quadratic list copying.
 __grammar-group-made = children-made -> do
-    go = acc remaining -> match remaining do
+    step = acc remaining -> match remaining do
         | [] -> acc
         | [(kr, kv), ..rest] -> do
             prev = match map-get kr acc do
@@ -131,10 +131,10 @@ __grammar-group-made = children-made -> do
                 | None -> []
             end
             acc2 = map-dissoc kr acc
-            go (map-assoc kr [..prev, kv] acc2) rest
+            step (map-assoc kr [..prev, kv] acc2) rest
         end
     end
-    go {} children-made
+    step {} children-made
 end
 
 ;; Internal FBIP helper grouping ordered `(rule, alias, val)` entries into a
@@ -148,7 +148,7 @@ __grammar-group-made-aliased = entries -> do
         acc2 = map-dissoc key acc
         map-assoc key [..prev, val] acc2
     end
-    go = acc remaining -> match remaining do
+    step = acc remaining -> match remaining do
         | [] -> acc
         | [(kr, alias-opt, kv), ..rest] -> do
             acc1 = push-key acc kr kv
@@ -156,10 +156,10 @@ __grammar-group-made-aliased = entries -> do
                 | Some a if a != kr -> push-key acc1 a kv
                 | _ -> acc1
             end
-            go acc2 rest
+            step acc2 rest
         end
     end
-    go {} entries
+    step {} entries
 end
 
 ;; Internal pure polymorphic helpers powering statically typed `actions Name for Grammar do ... end`.
@@ -175,38 +175,38 @@ __grammar-typed-child-matches = rule-name alias-opt Parse-Node { alias, rule, ..
     end
 
 __grammar-typed-one = red rule-name alias-opt kids -> do
-    go = remaining -> match remaining do
+    scan = remaining -> match remaining do
         | [] -> Err ("Missing expected child `" ~ rule-name ~ "` in CST")
         | [k, ..rest] ->
-            if __grammar-typed-child-matches rule-name alias-opt k do red k else go rest end
+            if __grammar-typed-child-matches rule-name alias-opt k do red k else scan rest end
     end
-    go kids
+    scan kids
 end
 
 __grammar-typed-opt = red rule-name alias-opt kids -> do
-    go = remaining -> match remaining do
+    scan = remaining -> match remaining do
         | [] -> Ok None
         | [k, ..rest] ->
             if __grammar-typed-child-matches rule-name alias-opt k do
                 __grammar-typed-bind (red k) (v -> Ok (Some v))
             else
-                go rest
+                scan rest
             end
     end
-    go kids
+    scan kids
 end
 
 __grammar-typed-many = red rule-name alias-opt kids -> do
-    go = acc remaining -> match remaining do
+    iter = acc remaining -> match remaining do
         | [] -> Ok acc
         | [k, ..rest] ->
             if __grammar-typed-child-matches rule-name alias-opt k do
-                __grammar-typed-bind (red k) (v -> go [..acc, v] rest)
+                __grammar-typed-bind (red k) (v -> iter [..acc, v] rest)
             else
-                go acc rest
+                iter acc rest
             end
     end
-    go [] kids
+    iter [] kids
 end
 
 __grammar-typed-cap-one = key caps -> match map-get key caps do
@@ -230,16 +230,16 @@ __grammar-typed-clamp-off :: String -> Int -> Int
 __grammar-typed-clamp-off = input offset -> do
     len = str-byte-len input
     clamped = min (max 0 offset) len
-    go = pos ->
+    step = pos ->
         if pos <= 0 do
             0
         else
             match str-byte-slice-opt pos pos input do
                 | Some _ -> pos
-                | None -> go (pos - 1)
+                | None -> step (pos - 1)
             end
         end
-    go clamped
+    step clamped
 end
 
 __grammar-typed-line-col = input offset -> do
@@ -404,13 +404,13 @@ std = module do
         ;;; `\r\n`).
         make-line-index :: String -> Line-Index
         make-line-index = source -> do
-            go = pos acc -> match str-byte-index-of-from "\n" pos source do
-                | Some nl -> go (nl + 1) [..acc, nl + 1]
+            scan = pos acc -> match str-byte-index-of-from "\n" pos source do
+                | Some nl -> scan (nl + 1) [..acc, nl + 1]
                 | None -> acc
             end
             Line-Index {
                 source = source,
-                line-starts = go 0 [0],
+                line-starts = scan 0 [0],
             }
         end
 
@@ -570,17 +570,17 @@ std = module do
         collect-top-spans = input res -> match res do
             | Err err -> Err err
             | Ok spans -> do
-                go = remaining acc -> match remaining do
+                iter = remaining acc -> match remaining do
                     | [] -> Ok acc
                     | [sp, ..more] ->
                         if sp.depth == 0 do
                             text = option-or "" (str-byte-slice-opt sp.start sp.end input)
-                            go more [..acc, (sp, text)]
+                            iter more [..acc, (sp, text)]
                         else
-                            go more acc
+                            iter more acc
                         end
                 end
-                go spans []
+                iter spans []
             end
         end
 

@@ -118,43 +118,39 @@ std = module do
             has-case = s -> str-upper s != str-lower s
             is-upper = s -> has-case s and str-upper s == s
             is-lower = s -> has-case s and str-lower s == s
-            if not (has-case template) do
-                target
-            else if is-upper template do
-                str-upper target
-            else if is-lower template do
-                str-lower target
-            else
-                t-gs = str-graphemes template
-                r-gs = str-graphemes target
-                is-title = match t-gs do
-                    | [th, ..tt] -> is-upper th and is-lower (str-concat tt)
-                    | [] -> false
-                end
-                if is-title do
-                    match r-gs do
-                        | [rh, ..rt] -> str-upper rh ~ str-lower (str-concat rt)
-                        | [] -> target
+            cond do
+                | not (has-case template) -> target
+                | is-upper template -> str-upper target
+                | is-lower template -> str-lower target
+                | else -> do
+                    t-gs = str-graphemes template
+                    r-gs = str-graphemes target
+                    is-title = match t-gs do
+                        | [th, ..tt] -> is-upper th and is-lower (str-concat tt)
+                        | [] -> false
                     end
-                else
-                    apply-mode = mode g -> match mode do
-                        | :upper -> str-upper g
-                        | :lower -> str-lower g
-                        | _ -> g
-                    end
-                    go = ts rs last-mode acc -> match (ts, rs) do
-                        | (_, []) -> str-concat acc
-                        | ([], [rg, ..r-more]) -> go [] r-more last-mode [..acc, apply-mode last-mode rg]
-                        | ([tg, ..t-more], [rg, ..r-more]) ->
-                            if is-upper tg do
-                                go t-more r-more :upper [..acc, str-upper rg]
-                            else if is-lower tg do
-                                go t-more r-more :lower [..acc, str-lower rg]
-                            else
-                                go t-more r-more last-mode [..acc, rg]
+                    if is-title do
+                        match r-gs do
+                            | [rh, ..rt] -> str-upper rh ~ str-lower (str-concat rt)
+                            | [] -> target
+                        end
+                    else
+                        apply-mode = mode g -> match mode do
+                            | :upper -> str-upper g
+                            | :lower -> str-lower g
+                            | _ -> g
+                        end
+                        step = ts rs last-mode acc -> match (ts, rs) do
+                            | (_, []) -> str-concat acc
+                            | ([], [rg, ..r-more]) -> step [] r-more last-mode [..acc, apply-mode last-mode rg]
+                            | ([tg, ..t-more], [rg, ..r-more]) -> cond do
+                                | is-upper tg -> step t-more r-more :upper [..acc, str-upper rg]
+                                | is-lower tg -> step t-more r-more :lower [..acc, str-lower rg]
+                                | else -> step t-more r-more last-mode [..acc, rg]
                             end
+                        end
+                        step t-gs r-gs :none []
                     end
-                    go t-gs r-gs :none []
                 end
             end
         end

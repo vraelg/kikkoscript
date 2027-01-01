@@ -4017,11 +4017,16 @@ impl Data {
                     Data::Unit => push_str("()", out)?,
                     Data::Tuple(t) => {
                         let cap = cap_opt;
+                        let truncated = cap.is_some_and(|c| t.len() > c);
                         let len = cap.map_or(t.len(), |c| t.len().min(c));
-                        if cap.is_some_and(|c| t.len() > c) {
+                        if truncated {
                             stack.push(Task::Lit("..."));
                         }
-                        stack.push(Task::Lit(")"));
+                        if t.len() == 1 && !truncated {
+                            stack.push(Task::Lit(",)"));
+                        } else {
+                            stack.push(Task::Lit(")"));
+                        }
                         for (idx, item) in t.iter().take(len).enumerate().rev() {
                             stack.push(Task::Val(item));
                             if idx > 0 {

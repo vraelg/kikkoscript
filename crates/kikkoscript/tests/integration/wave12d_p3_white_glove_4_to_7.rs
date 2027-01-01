@@ -623,8 +623,8 @@ idx = make-line-index src
 starts-ok = idx.line-starts == [0, 6, 11]
 
 l0 = offset-to-loc idx 0
-l-mid = offset-to-loc idx 3 ; mid-codepoint inside β -> clamps to 2
-l-l2 = offset-to-loc idx 8  ; δ on line 2 col 2
+l-mid = offset-to-loc idx 3 ;; mid-codepoint inside β -> clamps to 2
+l-l2 = offset-to-loc idx 8  ;; δ on line 2 col 2
 l-neg = offset-to-loc idx -5
 l-eof = offset-to-loc idx 999
 
@@ -1106,7 +1106,7 @@ byte-idx-from-ok =
     and str-byte-index-of-from "" 5 "a\nb\nc" == Some 5
     and str-byte-index-of-from "a" -1 "abc" == None
     and str-byte-index-of-from "a" 99 "abc" == None
-    and str-byte-index-of-from "β" 1 "αβ" == None  ; byte 1 is mid-α
+    and str-byte-index-of-from "β" 1 "αβ" == None  ;; byte 1 is mid-α
     and str-byte-index-of-from "β" 2 "αβ" == Some 2
 
 ;; 3. str-last-index-of (grapheme-aligned last occurrence)

@@ -84,12 +84,12 @@ record Lint-Report = {
 grammar Balance-Grammar do
     token TOP { ^ <chunk>* $ }
     token chunk { <comment> | <str> | <paren> | <brack> | <brace> | <other> }
-    token comment { ';' <-[\n]>* }
+    token comment { ';;' <-[\n]>* }
     token str { '"' ~ '"' [ '\\' . | <-["\\]> ]* }
     token paren { '(' ~ ')' <chunk>* }
     token brack { '[' ~ ']' <chunk>* }
     token brace { '{' ~ '}' <chunk>* }
-    token other { <-[;()\[\]{}"]>+ }
+    token other { [ <-[;()\[\]{}"]> | ';' <!before ';'> ]+ }
 end
 
 ;;; Binding-name grammar using `&` and `&&` conjunction to detect
@@ -125,9 +125,9 @@ parse-lint-config = raw-ii -> match parse raw-ii do
     end
 end
 
-;;; Extracts the `;` comment portion of a line (outside quotes), if any.
+;;; Extracts the `;;` comment portion of a line (outside quotes), if any.
 line-comment-part = line ->
-    regex-match /^ <-[;"]>* ';' $<body>=(.*) $/ line |?> (m -> map-get "body" m.captures)
+    regex-match /^ [ <-[;"]> | ';' <!before ';'> ]* ';;' $<body>=(.*) $/ line |?> (m -> map-get "body" m.captures)
 
 lint-line :: Lint-Config -> (Int, String) -> List[Lint-Finding]
 lint-line = cfg (line-no, raw-line) -> do
@@ -154,7 +154,7 @@ lint-line = cfg (line-no, raw-line) -> do
         []
     end
 
-    f-shell = if cfg.forbid-shell and not (str-starts-with ";" trimmed) and str-contains "exec-shell" trimmed do
+    f-shell = if cfg.forbid-shell and not (str-starts-with ";;" trimmed) and str-contains "exec-shell" trimmed do
         [Lint-Finding {
             line = line-no,
             rule = :lint/exec-shell,
@@ -179,7 +179,7 @@ lint-line = cfg (line-no, raw-line) -> do
         []
     end
 
-    f-naming = if cfg.check-naming and not (str-starts-with ";" trimmed) and is-ok (grammar-parse-result Naming-Grammar "TOP" trimmed) do
+    f-naming = if cfg.check-naming and not (str-starts-with ";;" trimmed) and is-ok (grammar-parse-result Naming-Grammar "TOP" trimmed) do
         [Lint-Finding {
             line = line-no,
             rule = :lint/non-kebab-ident,

@@ -11,7 +11,10 @@ use crate::{
     },
     compat::*,
     compiler::syntax::{Note, Syntax},
-    construct::token::{Delim, DoEndElseTracker, OpSpacing, Token, Tokens},
+    construct::token::{
+        skip_discard_in_tokens_cached, Delim, DoEndElseTracker, OpSpacing, SrcLookaheadCache,
+        Token, TokenLookaheadCache, Tokens,
+    },
 };
 
 const MAX_INTERPOLATION_DEPTH: usize = 64;
@@ -45,7 +48,7 @@ fn skip_non_nl_ws(src: &str, mut pos: usize, end: usize) -> usize {
     pos
 }
 
-/// Skips whitespace (including newlines) and `; ...` line comments starting at `pos`.
+/// Skips whitespace (including newlines) and `;;` / `;;;` / `;;;;` line comments starting at `pos`.
 #[inline]
 fn skip_ws_nl_and_comments(src: &str, mut pos: usize, end: usize) -> usize {
     let bytes = src.as_bytes();
@@ -53,8 +56,8 @@ fn skip_ws_nl_and_comments(src: &str, mut pos: usize, end: usize) -> usize {
         let b = bytes[pos];
         if is_ascii_ws(b) {
             pos += 1;
-        } else if b == b';' {
-            pos += 1;
+        } else if b == b';' && pos + 1 < end && bytes[pos + 1] == b';' {
+            pos += 2;
             while pos < end && bytes[pos] != b'\n' {
                 pos += 1;
             }
@@ -312,7 +315,7 @@ impl DiscardTracker {
                 }
             }
             match tok {
-                Token::Close(_) => self.poisoned = true,
+                Token::Close(_) | Token::Semi => self.poisoned = true,
                 Token::Iden(s) if s == "end" || s == "do" => self.poisoned = true,
                 Token::Op(op, spacing)
                     if (matches!(op.as_str(), "-" | "+" | "." | "..") && spacing.is_prefix())
@@ -584,12 +587,20 @@ impl LineStartState {
                     self.after_sep = true;
                 }
             }
+            Token::Semi => {
+                if !self.line_has_discard {
+                    self.stmt_start = next_tok_idx;
+                }
+                self.line_non_empty = false;
+                self.after_sep = false;
+                self.after_op = false;
+                self.after_kw_cont = false;
+                self.last_was_dot = false;
+            }
             Token::Op(op, _) => {
                 self.line_non_empty = true;
                 self.after_sep = false;
-                // `<&>` is a complete standalone umbrella signature token, not
-                // an infix operator expecting a continuation on the next line.
-                self.after_op = op != "<&>";
+                self.after_op = true;
                 self.after_kw_cont = false;
                 self.last_was_dot = op == ".";
             }
@@ -678,6 +689,320 @@ pub struct Lexer {
     delim_stack: Vec<DelimFrame>,
     grammar_frames: Vec<GrammarLexFrame>,
     actions_frames: Vec<ActionsLexFrame>,
+    src_lookahead_cache: SrcLookaheadCache,
+}
+
+/// Returns `true` when `tokens` contains a `;` statement separator at
+/// delimiter depth 0, tracking nested delimiters, `do ... end` blocks,
+/// same-line `else if ... do` chains, and `{ do }` / `{ end }` record punning
+/// identically to [`Reader`](crate::compiler::read::Reader).
+pub(crate) fn has_top_level_semi_in_tokens(tokens: &[Spanned<Token>]) -> bool {
+    enum SpliceFrame {
+        DoEnd(DoEndElseTracker),
+        Curly {
+            is_nominal: bool,
+            at_entry_start: bool,
+            after_comma: bool,
+        },
+        Other(Delim),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PrevTok {
+        None,
+        Dot,
+        RuleKw,
+        Label,
+        Other,
+    }
+
+    let mut stack: Vec<SpliceFrame> = Vec::new();
+    let mut lookahead_cache = TokenLookaheadCache::default();
+    let mut prev = PrevTok::None;
+    let mut after_sep = false;
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        let next = tokens.get(idx + 1).map(|t| &t.item);
+        match &tok.item {
+            Token::Semi => {
+                if stack.is_empty() {
+                    return true;
+                }
+                if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                    tracker.on_semi();
+                }
+                prev = PrevTok::None;
+                after_sep = false;
+            }
+            Token::Sep => {
+                match stack.last_mut() {
+                    Some(SpliceFrame::DoEnd(tracker)) => tracker.on_sep(),
+                    Some(SpliceFrame::Curly {
+                        ref mut at_entry_start,
+                        ref mut after_comma,
+                        ..
+                    }) => {
+                        *at_entry_start = true;
+                        *after_comma = false;
+                    }
+                    _ => {}
+                }
+                after_sep = true;
+            }
+            Token::Open(delim) => {
+                let in_flat_group = matches!(
+                    stack.last(),
+                    Some(SpliceFrame::Other(
+                        Delim::Paren | Delim::FnParen | Delim::Square
+                    ))
+                );
+                let is_nom =
+                    *delim == Delim::Curly && prev == PrevTok::Label && (!after_sep || in_flat_group);
+                if let Some(SpliceFrame::Curly {
+                    ref mut at_entry_start,
+                    ref mut after_comma,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *at_entry_start = false;
+                    *after_comma = false;
+                }
+                match delim {
+                    Delim::DoEnd => stack.push(SpliceFrame::DoEnd(DoEndElseTracker::default())),
+                    Delim::Curly => stack.push(SpliceFrame::Curly {
+                        is_nominal: is_nom,
+                        at_entry_start: true,
+                        after_comma: false,
+                    }),
+                    other => stack.push(SpliceFrame::Other(other.clone())),
+                }
+                prev = PrevTok::None;
+                after_sep = false;
+            }
+            Token::Close(delim) => {
+                let matches_top = match (stack.last(), delim) {
+                    (Some(SpliceFrame::DoEnd(_)), Delim::DoEnd) => true,
+                    (Some(SpliceFrame::Curly { .. }), Delim::Curly) => true,
+                    (Some(SpliceFrame::Other(Delim::Set)), Delim::Curly) => true,
+                    (Some(SpliceFrame::Other(Delim::FnParen)), Delim::Paren) => true,
+                    (Some(SpliceFrame::Other(d)), c) => d == c,
+                    _ => false,
+                };
+                if matches_top {
+                    stack.pop();
+                    if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                        tracker.on_nested_group_complete();
+                    }
+                }
+                prev = PrevTok::Other;
+                after_sep = false;
+            }
+            Token::Iden(s) if s == "do" || s == "end" => {
+                let is_do = s == "do";
+                let next_is_eq = matches!(next, Some(Token::Op(op, _)) if op == "=");
+                let next_is_colon = matches!(next, Some(Token::Op(op, _)) if op == "::");
+                let before_comma = matches!(next, Some(Token::Op(op, _)) if op == ",");
+                let next_is_field_op = next_is_eq || next_is_colon;
+                let after_rule_kw = prev == PrevTok::RuleKw
+                    && (matches!(next, Some(Token::Open(Delim::Curly)))
+                        || matches!(
+                            next,
+                            Some(Token::Lit(Lit::Regex(rx))) if rx.grammar_origin().is_some()
+                        ));
+                let curly_exempt = match stack.last() {
+                    Some(&SpliceFrame::Curly {
+                        is_nominal,
+                        at_entry_start,
+                        after_comma,
+                    }) => {
+                        let next_is_close_curly = matches!(next, Some(Token::Close(Delim::Curly)));
+                        let next_sep_then_close = matches!(next, Some(Token::Sep))
+                            && tokens
+                                .get(idx + 2..)
+                                .and_then(|rest| rest.iter().find(|t| !matches!(t.item, Token::Sep)))
+                                .is_some_and(|t| matches!(t.item, Token::Close(Delim::Curly)));
+                        next_is_colon
+                            || (at_entry_start && before_comma)
+                            || ((is_nominal || after_comma)
+                                && at_entry_start
+                                && if is_do {
+                                    next_is_close_curly || next_sep_then_close
+                                } else {
+                                    next_is_close_curly || matches!(next, Some(Token::Sep))
+                                })
+                    }
+                    _ => false,
+                };
+                let is_exempt = prev == PrevTok::Dot || after_rule_kw || next_is_eq || curly_exempt;
+                if !is_exempt {
+                    if is_do {
+                        let is_chain = match stack.last_mut() {
+                            Some(SpliceFrame::DoEnd(tracker)) => {
+                                tracker.resolve_do_in_tokens(tokens, idx + 1, 0, &mut lookahead_cache)
+                            }
+                            _ => false,
+                        };
+                        if !is_chain {
+                            if let Some(SpliceFrame::Curly {
+                                ref mut at_entry_start,
+                                ref mut after_comma,
+                                ..
+                            }) = stack.last_mut()
+                            {
+                                *at_entry_start = false;
+                                *after_comma = false;
+                            }
+                            stack.push(SpliceFrame::DoEnd(DoEndElseTracker::default()));
+                        }
+                        prev = PrevTok::None;
+                    } else {
+                        if matches!(stack.last(), Some(SpliceFrame::DoEnd(_))) {
+                            stack.pop();
+                            if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                                tracker.on_nested_group_complete();
+                            }
+                        }
+                        prev = PrevTok::Other;
+                    }
+                } else {
+                    if let Some(SpliceFrame::Curly {
+                        ref mut at_entry_start,
+                        ref mut after_comma,
+                        ..
+                    }) = stack.last_mut()
+                    {
+                        *at_entry_start = false;
+                        *after_comma = false;
+                    }
+                    if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                        tracker.on_word(s, prev == PrevTok::Dot, next_is_field_op);
+                    }
+                    prev = PrevTok::Other;
+                }
+                after_sep = false;
+            }
+            Token::Iden(s) => {
+                if let Some(SpliceFrame::Curly {
+                    ref mut at_entry_start,
+                    ref mut after_comma,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *at_entry_start = false;
+                    *after_comma = false;
+                }
+                let next_is_field_op =
+                    matches!(next, Some(Token::Op(op, _)) if op == "=" || op == "::");
+                if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                    tracker.on_word(s, prev == PrevTok::Dot, next_is_field_op);
+                }
+                prev = if prev != PrevTok::Dot
+                    && matches!(s.as_str(), "token" | "rule" | "regex")
+                {
+                    PrevTok::RuleKw
+                } else {
+                    PrevTok::Other
+                };
+                after_sep = false;
+            }
+            Token::Op(op, _) => {
+                if let Some(SpliceFrame::Curly {
+                    ref mut at_entry_start,
+                    ref mut after_comma,
+                    ..
+                }) = stack.last_mut()
+                {
+                    if op == "," {
+                        *at_entry_start = true;
+                        *after_comma = true;
+                    } else {
+                        *at_entry_start = false;
+                        *after_comma = false;
+                    }
+                }
+                if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                    tracker.on_op(op);
+                }
+                prev = if op == "." {
+                    PrevTok::Dot
+                } else {
+                    PrevTok::Other
+                };
+                after_sep = false;
+            }
+            Token::Label(_) => {
+                if let Some(SpliceFrame::Curly {
+                    ref mut at_entry_start,
+                    ref mut after_comma,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *at_entry_start = false;
+                    *after_comma = false;
+                }
+                if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                    tracker.on_atom();
+                }
+                prev = PrevTok::Label;
+                after_sep = false;
+            }
+            Token::Lit(_) | Token::Placeholder(_) => {
+                if let Some(SpliceFrame::Curly {
+                    ref mut at_entry_start,
+                    ref mut after_comma,
+                    ..
+                }) = stack.last_mut()
+                {
+                    *at_entry_start = false;
+                    *after_comma = false;
+                }
+                if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                    tracker.on_atom();
+                }
+                prev = PrevTok::Other;
+                after_sep = false;
+            }
+            Token::Discard => {
+                let (next_idx, saw_sep) =
+                    skip_discard_in_tokens_cached(tokens, idx, &mut lookahead_cache);
+                if saw_sep {
+                    after_sep = true;
+                    if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
+                        tracker.on_sep();
+                    }
+                }
+                idx = if next_idx > idx { next_idx } else { idx + 1 };
+                continue;
+            }
+        }
+        idx += 1;
+    }
+
+    false
+}
+
+/// Returns `true` when source slice `source.contents[start..end]` contains a
+/// real top-level `;` statement separator (ignoring `;;` comments, string/regex
+/// literals, and `#_`-discarded forms such as `#_ "a;b"` or `#_ do a = 1; b = 2 end`).
+pub(crate) fn has_top_level_semi_in_range(
+    source: &Arc<Source>,
+    start: usize,
+    end: usize,
+) -> bool {
+    if start >= end
+        || end > source.contents.len()
+        || !source.contents.is_char_boundary(start)
+        || !source.contents.is_char_boundary(end)
+    {
+        return false;
+    }
+    if !source.contents[start..end].contains(';') {
+        return false;
+    }
+    Lexer::lex_range(Arc::clone(source), start, end, 0, 0)
+        .is_ok_and(|toks| has_top_level_semi_in_tokens(&toks))
 }
 
 impl Lexer {
@@ -691,7 +1016,7 @@ impl Lexer {
 
     /// Lexes byte slice `start..end` of `source`, preserving exact original
     /// source spans (used recursively for `${expr}` string interpolation).
-    fn lex_range(
+    pub(crate) fn lex_range(
         source: Arc<Source>,
         start: usize,
         end: usize,
@@ -745,6 +1070,7 @@ impl Lexer {
             delim_stack: vec![],
             grammar_frames: vec![],
             actions_frames: vec![],
+            src_lookahead_cache: SrcLookaheadCache::default(),
         };
 
         // Skip POSIX `#!...` executable script shebang on line 1.
@@ -1120,7 +1446,7 @@ impl Lexer {
     #[inline]
     fn is_line_continuing_token(&self, tok_idx: usize, in_brace: bool) -> bool {
         match &self.tokens[tok_idx].item {
-            Token::Op(op, _) => !(in_brace && op == ",") && op != "<&>",
+            Token::Op(op, _) => !(in_brace && op == ","),
             Token::Iden(kw) => {
                 !self.current_frame().last_non_sep_was_after_dot
                     && matches!(kw.as_str(), "if" | "and" | "or" | "mod" | "rem" | "with")
@@ -1609,6 +1935,23 @@ impl Lexer {
                     tracker.on_sep();
                 }
             }
+            Token::Semi => {
+                let consumed = self.current_frame_mut().discard.on_token(&tok.item);
+                if !consumed {
+                    let in_list = matches!(self.current_delim(), Some(LexDelim::List));
+                    let frame = self.current_frame_mut();
+                    frame.cond_bind.on_splitting_sep(in_list);
+                    frame.grammar_hdr = GrammarHeaderState::None;
+                    frame.actions_hdr = ActionsHeaderState::None;
+                    frame.last_non_sep_was_after_dot = false;
+                    frame.last_sig_was_label = false;
+                    frame.after_splitting_sep = true;
+                    frame.last_non_sep_idx = None;
+                }
+                if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
+                    tracker.on_semi();
+                }
+            }
             Token::Op(op, spacing) => {
                 let prev_is_dot = self.prev_surviving_is_dot();
                 let in_list = matches!(self.current_delim(), Some(LexDelim::List));
@@ -1837,8 +2180,16 @@ impl Lexer {
                 if opens_discarded_do || (is_do_or_end && !prev_is_dot && !suppress_do_end) {
                     if s == "do" {
                         if !in_pending_discard {
-                            let is_chain_do = match self.current_delim_mut() {
-                                Some(LexDelim::DoEnd(tracker)) => tracker.on_do(),
+                            let is_chain_do = match self.delim_stack.last_mut() {
+                                Some(DelimFrame {
+                                    delim: LexDelim::DoEnd(tracker),
+                                    ..
+                                }) if tracker.is_active() => tracker.resolve_do_in_src(
+                                    &self.source.contents,
+                                    self.index,
+                                    self.end,
+                                    &mut self.src_lookahead_cache,
+                                ),
                                 _ => false,
                             };
                             if is_chain_do {
@@ -1922,10 +2273,6 @@ impl Lexer {
                         }
                         self.do_depth -= 1;
                         let closed = self.delim_stack.pop().unwrap();
-                        let started_with_bar = match closed.delim {
-                            LexDelim::DoEnd(tracker) => tracker.started_with_bar(),
-                            _ => false,
-                        };
                         if !closed.was_discarded {
                             let frame = self.current_frame_mut();
                             frame.last_non_sep_was_after_dot = false;
@@ -1935,7 +2282,7 @@ impl Lexer {
                             frame.after_splitting_sep = false;
                             frame.last_non_sep_idx = Some(tok_idx);
                             if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
-                                tracker.on_nested_do_end_complete(started_with_bar);
+                                tracker.on_nested_group_complete();
                             }
                         }
                         return;
@@ -1981,7 +2328,7 @@ impl Lexer {
         }
         matches!(
             self.tokens.last().map(|t| &t.item),
-            Some(Token::Op(_, _) | Token::Open(_) | Token::Sep | Token::Discard)
+            Some(Token::Op(_, _) | Token::Open(_) | Token::Sep | Token::Semi | Token::Discard)
         )
     }
 
@@ -1998,9 +2345,9 @@ impl Lexer {
             let b = bytes[idx];
             if is_ascii_ws_non_nl(b) {
                 idx += 1;
-            } else if b == b';' {
-                // Strip single-line Lisp comment (`; ...` to end of line, keeping `#` free).
-                idx += 1;
+            } else if b == b';' && idx + 1 < end && bytes[idx + 1] == b';' {
+                // Strip line comment (`;;`, `;;;`, `;;;;` to end of line).
+                idx += 2;
                 while idx < end && bytes[idx] != b'\n' {
                     idx += 1;
                 }
@@ -2425,6 +2772,7 @@ impl Lexer {
             self.depth + 1,
             self.flags_depth,
         )?;
+        let has_top_level_semi = has_top_level_semi_in_tokens(&inner_tokens);
         if *part_count > 0 {
             self.tokens.push(Spanned::new(
                 Token::Op(",".to_string(), OpSpacing::Postfix),
@@ -2437,11 +2785,16 @@ impl Lexer {
             Token::Iden("to-string".to_string()),
             expr_span.clone(),
         ));
+        let wrap_delim = if has_top_level_semi {
+            Delim::DoEnd
+        } else {
+            Delim::Paren
+        };
         self.tokens
-            .push(Spanned::new(Token::Open(Delim::Paren), expr_span.clone()));
+            .push(Spanned::new(Token::Open(wrap_delim.clone()), expr_span.clone()));
         self.tokens.extend(inner_tokens);
         self.tokens
-            .push(Spanned::new(Token::Close(Delim::Paren), expr_span.clone()));
+            .push(Spanned::new(Token::Close(wrap_delim), expr_span.clone()));
         self.tokens
             .push(Spanned::new(Token::Close(Delim::Paren), expr_span));
         *part_count += 1;
@@ -3546,6 +3899,8 @@ impl Lexer {
                 (Token::Sep, pos - self.index)
             }
 
+            b';' => (Token::Semi, 1),
+
             b'(' if self.index + 1 < self.end && bytes[self.index + 1] == b')' => {
                 (Token::Lit(Lit::Unit), 2)
             }
@@ -4529,8 +4884,9 @@ fn scan_grammar_brace_body(
                 continue;
             }
         }
-        if b == b';' {
-            // Lisp `;` comment to end of line inside regex body.
+        if b == b';' && pos + 1 < limit && bytes[pos + 1] == b';' {
+            // Line comment (`;;`, `;;;`, `;;;;`) to end of line inside regex body.
+            pos += 2;
             while pos < limit && bytes[pos] != b'\n' {
                 pos += contents[pos..limit].chars().next().unwrap().len_utf8();
             }
@@ -4611,7 +4967,11 @@ fn find_interpolation_close_inner(
                     }
                     None => return Err((0, 2)),
                 },
-                ';' => in_comment = true,
+                ';' if cur + 1 < limit && bytes[cur + 1] == b';' => {
+                    in_comment = true;
+                    cur += 2;
+                    continue;
+                }
                 '{' => depth += 1,
                 '}' => depth -= 1,
                 _ => {}
@@ -4657,7 +5017,11 @@ fn find_interpolation_close_inner(
                     }
                     None => return Err((eq_count, 2 + eq_count)),
                 },
-                ';' => in_comment = true,
+                ';' if cur + 1 < limit && bytes[cur + 1] == b';' => {
+                    in_comment = true;
+                    cur += 2;
+                    continue;
+                }
                 _ => {}
             }
             cur += c.len_utf8();
@@ -5086,7 +5450,7 @@ mod test {
         let padding: String = core::iter::repeat_n('a', 262_144).collect();
 
         // Depth 0 caps initial capacity at 4096 even for large single-comment files.
-        let comment_src = format!("; {}\n1", padding);
+        let comment_src = format!(";; {}\n1", padding);
         let root_tokens = Lexer::lex(Source::source(&comment_src))
             .expect("large comment source must lex cleanly")
             .item;
@@ -5116,7 +5480,7 @@ mod test {
         for _ in 0..valid_depth {
             valid_nested.push_str("\"${");
         }
-        valid_nested.push_str("; ");
+        valid_nested.push_str(";; ");
         valid_nested.push_str(&padding);
         valid_nested.push_str("\n1");
         for _ in 0..valid_depth {
@@ -5138,7 +5502,7 @@ mod test {
         for _ in 0..deep_depth {
             deep_nested.push_str("\"${");
         }
-        deep_nested.push_str("; ");
+        deep_nested.push_str(";; ");
         deep_nested.push_str(&padding);
         deep_nested.push_str("\n1");
         for _ in 0..deep_depth {
@@ -5476,7 +5840,7 @@ mod test {
             // [B3-H1] Newline-continued non-grammar positions must not enter grammar mode.
             "(f\n grammar do\n    token x { :k 1 }\nend)",
             "if-let Some v =\n grammar do\n    token x { :k 1 }\nend\ndo v end",
-            "if-let Some v =\n ; comment\n grammar do\n    token x { :k 1 }\nend\ndo v end",
+            "if-let Some v =\n ;; comment\n grammar do\n    token x { :k 1 }\nend\ndo v end",
             "x |>\n grammar do\n    token x { :k 1 }\nend",
             "1 +\n grammar do\n    token x { :k 1 }\nend",
             "obj.\ngrammar do\n    token x { :k 1 }\nend",
@@ -5504,7 +5868,7 @@ mod test {
         for valid_grammar in [
             "(\n grammar do\n    flags #{:a}\n    token num { \\d+ }\nend)",
             "x =\n grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
-            "x =\n ; comment\n grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
+            "x =\n ;; comment\n grammar do\n    flags #{:a}\n    token num { \\d+ }\nend",
             "grammar Outer do\n    ..\n    grammar do\n        flags #{:a}\n        token num { \\d+ }\n    end\nend",
             "Some { :g grammar do\n    flags #{:a}\n    token num { \\d+ }\nend }",
             "{ :a 1\n :g grammar do\n    flags #{:a}\n    token num { \\d+ }\nend }",
@@ -5761,11 +6125,11 @@ mod test {
         );
 
         // 5. [B5-L1] `DoEndElseTracker` fast path inside `do ... end` preserves
-        //    `first_tok_is_bar` for non-bar-leading inner blocks before `else if`.
+        //    nested `do ... end` tracking before `else if` (including `cond do` in `else if`).
         let bar_check = Lexer::lex(Source::source(
-            "if true do\n    match do\n        foo\n        | x -> x\n    end\nelse if true do\n    grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end\nend",
+            "if true do\n    match foo do\n        | x -> x\n    end\nelse if cond do | a -> true | else -> false end do\n    grammar do\n        flags #{:a}\n        token top { \\d+ }\n    end\nend",
         ))
-        .expect("`else if` after bar-second inner `do` block must lex cleanly")
+        .expect("`else if` with nested `match` and `cond do` must lex cleanly")
         .item;
         let bar_rx = bar_check
             .iter()

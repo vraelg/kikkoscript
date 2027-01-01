@@ -93,14 +93,14 @@ std = module do
         end
 
         collect-results = specs slots -> do
-            go = sp-rem sl-rem acc -> match (sp-rem, sl-rem) do
+            iter = sp-rem sl-rem acc -> match (sp-rem, sl-rem) do
                 | ([sp, ..sp-more], [sl, ..sl-more]) -> match sl do
-                    | Slot-Finished out -> go sp-more sl-more (map-assoc sp.id out acc)
-                    | Slot-Running _ -> go sp-more sl-more (map-assoc sp.id Child-Cancelled acc)
+                    | Slot-Finished out -> iter sp-more sl-more (map-assoc sp.id out acc)
+                    | Slot-Running _ -> iter sp-more sl-more (map-assoc sp.id Child-Cancelled acc)
                 end
                 | _ -> acc
             end
-            go specs slots {}
+            iter specs slots {}
         end
 
         ;;; Runs `specs` under an OTP-inspired supervisor inside a structured
@@ -148,11 +148,11 @@ std = module do
                 ;; Cancel running slots at indices `>= from-idx` in reverse order (OTP style).
                 cancel-range = from-idx skip-idx slots -> do
                     indexed = do
-                        go = i remaining acc -> match remaining do
+                        iter = i remaining acc -> match remaining do
                             | [] -> acc
-                            | [sl, ..more] -> go (i + 1) more ([(i, sl)] ++ acc)
+                            | [sl, ..more] -> iter (i + 1) more ([(i, sl)] ++ acc)
                         end
-                        go 0 slots []
+                        iter 0 slots []
                     end
                     walk = remaining -> match remaining do
                         | [] -> ()
@@ -172,25 +172,25 @@ std = module do
                 ;; Respawn slots in `[from-idx .. n)` in forward order (skipping already-finished
                 ;; `Temporary` children unless they are `trigger-idx`).
                 respawn-range = from-idx trigger-idx specs-list slots next-gen -> do
-                    go = i sp-rem sl-rem gen acc -> match (sp-rem, sl-rem) do
+                    step = i sp-rem sl-rem gen acc -> match (sp-rem, sl-rem) do
                         | ([sp, ..sp-more], [sl, ..sl-more]) -> if i < from-idx do
-                            go (i + 1) sp-more sl-more gen ([sl] ++ acc)
+                            step (i + 1) sp-more sl-more gen ([sl] ++ acc)
                         else if i == trigger-idx do
                             new-sl = spawn-one i gen sp
-                            go (i + 1) sp-more sl-more (gen + 1) ([new-sl] ++ acc)
+                            step (i + 1) sp-more sl-more (gen + 1) ([new-sl] ++ acc)
                         else
                             match (sp.policy, sl) do
                                 | (Temporary, Slot-Finished _) ->
-                                    go (i + 1) sp-more sl-more gen ([sl] ++ acc)
+                                    step (i + 1) sp-more sl-more gen ([sl] ++ acc)
                                 | _ -> do
                                     new-sl = spawn-one i gen sp
-                                    go (i + 1) sp-more sl-more (gen + 1) ([new-sl] ++ acc)
+                                    step (i + 1) sp-more sl-more (gen + 1) ([new-sl] ++ acc)
                                 end
                             end
                         end
                         | _ -> (list-reverse acc, gen)
                     end
-                    go 0 specs-list slots next-gen []
+                    step 0 specs-list slots next-gen []
                 end
 
                 (init-slots, init-gen) = start-initial 0 specs 1 []

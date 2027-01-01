@@ -442,7 +442,7 @@ fn wave7_consumer4b_pure_kk_linter_catches_all_rules_and_passes_clean_code() {
 
     let bang = "!";
     let dirty_kk = format!(
-        "; Bad comment with exclamation{}\nbad_name = 1\nmut counter = 0\nrun-it = -> exec-shell \"echo hi\"\nlong-line = \"{}\"\nbroken = (1 + 2\n",
+        ";; Bad comment with exclamation{}\nbad_name = 1\nmut counter = 0\nrun-it = -> exec-shell \"echo hi\"\nlong-line = \"{}\"\nbroken = (1 + 2\n",
         bang,
         "x".repeat(95)
     );
@@ -481,7 +481,7 @@ fn wave7_consumer4b_pure_kk_linter_catches_all_rules_and_passes_clean_code() {
     assert_eq!(rec.get("penalty-score"), Some(&Data::Integer(18)));
 
     // Clean KikkoScript program passes with zero findings.
-    let clean_kk = "; Clean pure module\nadd-pair = (a, b) -> a + b\nadd-pair (20, 22)\n";
+    let clean_kk = ";; Clean pure module\nadd-pair = (a, b) -> a + b\nadd-pair (20, 22)\n";
     let clean_report = host
         .call_method(
             &linter_mod,
@@ -629,7 +629,7 @@ end
             r#"
 use std.concurrency.{ scope, fork, await, yield, make-queue, try-recv }
 
-; 1. `yield s` both outside and inside `run-state` in BOTH orders.
+;; 1. `yield s` both outside and inside `run-state` in BOTH orders.
 o1 = scope (s -> do
     yield s
     (v, st) = run-state 10 (-> do
@@ -650,7 +650,7 @@ o2 = scope (s -> do
     v + st
 end)
 
-; 2. Shared `make-queue` between a plain fork and a `run-state` fork.
+;; 2. Shared `make-queue` between a plain fork and a `run-state` fork.
 o3 = scope (s -> do
     q = make-queue s 4
     f1 = fork s (-> do
@@ -672,7 +672,7 @@ o3 = scope (s -> do
     v == 99 and st == 99
 end)
 
-; 3. Pure closed HOF preservation in BOTH orders without leaking `State-Get`/`State-Put`.
+;; 3. Pure closed HOF preservation in BOTH orders without leaking `State-Get`/`State-Put`.
 check-wrap :: () -> (Int, (Int, Int)) can ()
 check-wrap = () -> do
     wrap = f -> (x -> f x, x -> f x)
@@ -684,7 +684,7 @@ check-wrap = () -> do
     (a, b)
 end
 
-; 4. Curried mixed pure + effectful HOF still widens cleanly.
+;; 4. Curried mixed pure + effectful HOF still widens cleanly.
 effect Ping
 both = f g -> do
     f ()
@@ -699,7 +699,7 @@ end with k do
     | Ping () -> k.resume ()
 end
 
-; 5. Pre-existing `mut cell` escaping through callee MUST NOT spuriously close `cell`'s effect tail.
+;; 5. Pre-existing `mut cell` escaping through callee MUST NOT spuriously close `cell`'s effect tail.
 cell-ok = handle do
     mut cell = None
     _ = ((g -> do
@@ -716,8 +716,8 @@ end with k do
     | Ping () -> k.resume ()
 end
 
-; 6. Audit MEDIUM-3: `if`, `match`, list literals, and unannotated `mut` bindings
-;    covariantly join closed-pure and effectful HOF results in both orders.
+;; 6. Audit MEDIUM-3: `if`, `match`, list literals, and unannotated `mut` bindings
+;;    covariantly join closed-pure and effectful HOF results in both orders.
 effect Ask
 pure-inc-m :: Int -> Int can ()
 pure-inc-m = x -> x + 1
@@ -746,8 +746,8 @@ end with k do
     | Ask () -> k.resume 10
 end
 
-; 7. Audit R2-MEDIUM-2: joining closed `<Ask>` with open `<Ping-Val | v2>` inside
-;    `handle Ask` MUST NOT mutate `v2` or pollute `g` outside the handler.
+;; 7. Audit R2-MEDIUM-2: joining closed `<Ask>` with open `<Ping-Val | v2>` inside
+;;    `handle Ask` MUST NOT mutate `v2` or pollute `g` outside the handler.
 effect Ping-Val
 ask-closed :: Int -> Int can (Ask)
 ask-closed = x -> x + Ask ()
@@ -780,7 +780,7 @@ r2-no-pollute = -> handle do
         end
         g 1
     end) (x -> x + Ping-Val ()))
-    ; Audit R3-MEDIUM-1: `[ask-closed, g]` in list literals also joins without polluting `g`.
+    ;; Audit R3-MEDIUM-1: `[ask-closed, g]` in list literals also joins without polluting `g`.
     r-list-open = ((g -> do
         _ = g 0
         _ = handle do
@@ -811,8 +811,8 @@ end with k do
     | Ping-Val () -> k.resume 2
 end
 
-; 8. Audit R2-MEDIUM-3: union-narrowed `if`, union `match`, and `restart` arms
-;    all join closed-pure and effectful HOFs covariantly.
+;; 8. Audit R2-MEDIUM-3: union-narrowed `if`, union `match`, and `restart` arms
+;;    all join closed-pure and effectful HOFs covariantly.
 choose-u-if = (mode :: :pure | :ask) ->
     if mode == :pure do map pure-inc-m else map (x -> x + Ask ()) end
 choose-u-match = (mode :: :pure | :ask) -> match mode do

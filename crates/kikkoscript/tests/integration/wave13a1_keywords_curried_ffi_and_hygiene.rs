@@ -35,7 +35,7 @@ cfg = { :net.tls 443, :net.http 80 }
 ns-cfg = { :net.tls/verify "strict", :raw "ok" }
 
 classify :: (:net.tls | :net.http) -> Int
-classify = match do
+classify = k -> match k do
     | :net.tls  -> 443
     | :net.http -> 80
 end

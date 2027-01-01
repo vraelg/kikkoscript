@@ -10,7 +10,7 @@ KikkoScript's single static type checker (**Dotty-style Hybrid B**, implemented 
 2. **Bidirectional checking** (`Gamma |- e <= T / E`) activated only when an
    explicit `::` type annotation introduces a canonical set-theoretic union
    `A | B`, singleton literal (`:prod`, `'prod'`, `80`), stacked `name :: ...`
-   overload intersection, or `name :: <&>` multi-dispatch umbrella.
+   overload intersection, or `name :: multi` dispatch block.
 3. **Flow-sensitive occurrence typing and type-aware Castagna subtraction** for
    eliminating unions safely via `if` and `match`.
 

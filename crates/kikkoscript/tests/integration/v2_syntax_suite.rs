@@ -45,7 +45,7 @@ multi-quad-interp = """"
     outer """${name}""" done
     """"
 
-; `q`, `qq`, `qx`, `qqx`, `rx` are ordinary user identifiers in v2
+;; `q`, `qq`, `qx`, `qqx`, `rx` are ordinary user identifiers in v2
 q = 10
 qq = 20
 qx = x -> x + 1
@@ -93,13 +93,13 @@ fn v2_keywords_callable_lookup_singleton_exhaustiveness_and_maps() {
     let mut host = Host::new().with_par();
 
     let src = r#"
-; First-class `:keyword` atoms: equality, ordering, predicates, callable lookup
+;; First-class `:keyword` atoms: equality, ordering, predicates, callable lookup
 k-eq = :host == :host and :host != :port
 k-ord = map-keys { :beta 1, :alpha 2 } == [:alpha, :beta] and set-to-list (set-from [:z, :a, :m]) == [:a, :m, :z]
 k-pred = is-keyword :net-io and not (is-keyword "net-io")
 k-name = keyword-name :exit-code
 
-; Bare `{ ... }` persistent maps with inline commas and newline-optional commas
+;; Bare `{ ... }` persistent maps with inline commas and newline-optional commas
 empty-m = {}
 inline-m = { :host "kikko.local", :env "prod" }
 multiline-m = {
@@ -108,13 +108,13 @@ multiline-m = {
 }
 merged-m = { ..inline-m, :env "canary" }
 
-; Callable keyword lookup `:key map -> Option v`
+;; Callable keyword lookup `:key map -> Option v`
 direct-hit = :host inline-m
 direct-miss = :missing inline-m
 mapped = map :host [inline-m, multiline-m]
 par-mapped = std.par.map :env [inline-m, multiline-m, merged-m]
 
-; Bidirectional union-typed heterogeneous keyword map
+;; Bidirectional union-typed heterogeneous keyword map
 cfg :: Map[Keyword, String | Int | List[Int]]
 cfg = {
     :host "kikko.local"
@@ -122,14 +122,14 @@ cfg = {
     :ports [80, 443]
 }
 
-; Newline-optional commas in lists while keeping ML `f x` single-element semantics
+;; Newline-optional commas in lists while keeping ML `f x` single-element semantics
 inc-list = [
     inc 1
     inc 2
     inc 3
 ]
 
-; Exhaustive singleton keyword matching
+;; Exhaustive singleton keyword matching
 tier-port :: :prod | :staging | :dev -> Int
 tier-port = env -> match env do
     | :prod -> 443
@@ -251,15 +251,15 @@ end
 base = Server-Cfg { host = "kikko.local", port = 8080, tls = false }
 prod = Server-Cfg { ..base, port = 443, tls = true }
 
-; Polymorphic record with bidirectional union field
+;; Polymorphic record with bidirectional union field
 b :: Box[Int | String]
 b = Box { val = if false do 1 else "ok" end }
 
-; `end` as a record field name inside `do ... end`
+;; `end` as a record field name inside `do ... end`
 seg = Range-Span { start = 2, end = 9 }
 seg-len = seg.end - seg.start
 
-; Opaque record contract succeeds on valid input, raises non-restartable `:std/contract-failed` on invalid input
+;; Opaque record contract succeeds on valid input, raises non-restartable `:std/contract-failed` on invalid input
 ok-port = vault.value (vault.bump (vault.make 8079))
 patched-port = do
     on-raise err do
@@ -356,7 +356,7 @@ end
 
 use math.{ square as sq }
 
-; Parameterless `-> expr` and `-> do ... end` thunk shorthand
+;; Parameterless `-> expr` and `-> do ... end` thunk shorthand
 (state-val, final-state) = run-state 5 (-> do
     x = get-state ()
     put-state (sq x)
@@ -365,7 +365,7 @@ end)
 
 def-val = with-default 77 (-> first [])
 
-; Hygienic `quote do ... end` and `quote { ... }` (`Brace`)
+;; Hygienic `quote do ... end` and `quote { ... }` (`Brace`)
 macro make-map = [k, v] -> quote { $k $v }
 macro twice-add = [x] -> quote do
     tmp = $x
@@ -409,13 +409,13 @@ grammar Config-Grammar do
     rule top { ^ <entry>+ <end> $ }
 end
 
-; Exported rule works directly as `Config-Grammar.ident`
+;; Exported rule works directly as `Config-Grammar.ident`
 ident-hit = match regex-match Config-Grammar.ident "hello-world 123" do
     | Some m -> m.text
     | None -> ""
 end
 
-; Parse full document with custom `Grammar-Opts`
+;; Parse full document with custom `Grammar-Opts`
 use std.grammar.{ default-opts }
 opts = Grammar-Opts { ..default-opts, max-depth = 48 }
 parsed-count = match grammar-parse-spans-opts opts Config-Grammar "top" "port = 8080; # comment\nworkers = 4;\nEND" do
@@ -423,7 +423,7 @@ parsed-count = match grammar-parse-spans-opts opts Config-Grammar "top" "port = 
     | Err _ -> -1
 end
 
-; Ad-hoc `/regex/` with inline adverbs and Raku `'...'` path literals (zero `\/` escapes)
+;; Ad-hoc `/regex/` with inline adverbs and Raku `'...'` path literals (zero `\/` escapes)
 ci-hit = match regex-match /:i cat/ "My CAT sleeps" do
     | Some m -> m.text
     | None -> ""
@@ -433,7 +433,7 @@ nix-path-ok = match regex-match /^'/nix/store/' <[a..z0..9]>+ '-' <[a..z0..9-]>+
     | None -> false
 end
 
-; Ruby whitespace disambiguation keeps division intact
+;; Ruby whitespace disambiguation keeps division intact
 a = 20
 b = 4
 div-vals = (a / b, 10/2, (a + b) / 6)
@@ -590,7 +590,7 @@ fn v2_1_phase1_keywords_sets_match_clauses_and_zero_cap_hoisting() {
     let mut host = Host::new();
 
     let src = r#"
-; 1. Namespaced keywords (`:ns/name`, `:net.tls/verify`) + `keyword-ns` / `keyword-name`
+;; 1. Namespaced keywords (`:ns/name`, `:net.tls/verify`) + `keyword-ns` / `keyword-name`
 k-plain = :host
 k-db = :db/host
 k-tls = :net.tls/verify-peer
@@ -610,7 +610,7 @@ kw-res = (
     to-string k-tls,
 )
 
-; 2. `#{...}` set literals (empty, multi-line newline-optional commas, spread) + callable `Set a :: a -> Bool`
+;; 2. `#{...}` set literals (empty, multi-line newline-optional commas, spread) + callable `Set a :: a -> Bool`
 empty-s = #{}
 base-s = #{
     :dev
@@ -622,19 +622,19 @@ kept-envs = envs |> filter allowed
 direct-hit = #{1, 2, 3} 2
 direct-miss = #{1, 2, 3} 9
 
-; 3. Point-free `match do | ... end` lambda + Castagna intersection signature
+;; 3. Explicit `match` lambda + Castagna intersection signature
 classify-env :: :dev -> 8080
 classify-env :: :prod -> 443
-classify-env = match do
+classify-env = env -> match env do
     | :dev  -> 8080
     | :prod -> 443
 end
-point-free-mapped = [Some 10, None, Some 32] |> map (match do
+point-free-mapped = [Some 10, None, Some 32] |> map #(match % do
     | Some x -> x
     | None   -> 0
 end)
 
-; 4. Adjacent multi-clause & guarded function equations (1-arg, 2-arg, recursive, Castagna-typed)
+;; 4. Adjacent multi-clause & guarded function equations (1-arg, 2-arg, recursive, Castagna-typed)
 tier-port :: :dev -> 8080
 tier-port :: :prod -> 443
 tier-port :dev  = 8080
@@ -653,7 +653,7 @@ abs-val n          = n
 
 add-two a b = a + b
 
-; 5. Postfix `pat as whole` + zero-capture `.field` closure hoisting
+;; 5. Postfix `pat as whole` + zero-capture `.field` closure hoisting
 record Node = { id :: Int, label :: String }
 Node { id, .. } as whole-node = Node { id = 7, label = "root" }
 labels = [whole-node, Node { id = 8, label = "leaf" }] |> map .label
@@ -753,8 +753,8 @@ fn v2_1_phase2_keyword_conditions_restarts_and_closed_title_kebab() {
     let mut host = Host::new();
 
     let src = r#"
-; 1. Namespaced `:ns/name` conditions backed by first-class `(:tag, payload)` pairs
-;    with `can raise (:a, :b)` row-typed precision and `:keyword` restarts.
+;; 1. Namespaced `:ns/name` conditions backed by first-class `(:tag, payload)` pairs
+;;    with `can raise (:a, :b)` row-typed precision and `:keyword` restarts.
 parse-port :: String -> Int can raise (:net/empty-port, :net/bad-port)
 parse-port = raw -> do
     on-restart do
@@ -771,7 +771,7 @@ parse-port = raw -> do
     end
 end
 
-; Selective discharge: handle `:net/empty-port` only, leaving `:net/bad-port` in row
+;; Selective discharge: handle `:net/empty-port` only, leaving `:net/bad-port` in row
 handle-empty-only :: String -> Int can raise :net/bad-port
 handle-empty-only = raw -> do
     on-raise err do
@@ -780,7 +780,7 @@ handle-empty-only = raw -> do
     parse-port raw
 end
 
-; Inspect `err.restarts :: [Keyword]`, `err.has-restart`, `err.try-restart`, and `err.restart`
+;; Inspect `err.restarts :: [Keyword]`, `err.has-restart`, `err.try-restart`, and `err.restart`
 r-empty = handle-empty-only ""
 r-patched = do
     on-raise err do
@@ -810,7 +810,7 @@ r-skipped = do
     parse-port "bad"
 end
 
-; 2. First-class `(:tag, payload)` forwarding & `as whole` aliasing
+;; 2. First-class `(:tag, payload)` forwarding & `as whole` aliasing
 forwarded = do
     on-raise do
         | :app/deprecated msg -> if is-string msg do "caught:" ~ msg else "caught:?" end
@@ -845,7 +845,7 @@ pair-alias = do
     raise :db/timeout { :ms 250 }
 end
 
-; 3. Built-in `:std/*` conditions
+;; 3. Built-in `:std/*` conditions
 z-div = do
     on-raise do
         | :std/zero-div info if is-record info ->
@@ -1155,7 +1155,7 @@ fn v2_1_phase4_prelude_reorg_and_std_map_paths() {
     let map_src = r#"
 use std.map.{ select, select-all, get-in, assoc-in, update-in }
 
-; Homogeneous nested maps (2-level and 3-level)
+;; Homogeneous nested maps (2-level and 3-level)
 counts = { :us { :east 10, :west 20 } }
 east-v = counts |> get-in [:us, :east] |> option-or 0
 missing-v = counts |> get-in [:eu, :north] |> option-or (-1)
@@ -1166,7 +1166,7 @@ counts4 = counts3 |> update-in [:ap, :south] 100 (n -> n + 1)
 deep = { :a { :b { :c 42 } } }
 deep-v = get-in [:a, :b, :c] deep |> option-or 0
 
-; Open heterogeneous nested maps with `:ns/name` qualified keywords (explicit Hybrid B union)
+;; Open heterogeneous nested maps with `:ns/name` qualified keywords (explicit Hybrid B union)
 cfg :: Map[Keyword, Map[Keyword, String | Int] | Keyword]
 cfg = {
     :db { :db/host "db.local", :db/port 5432 },
@@ -1178,12 +1178,12 @@ new-port = cfg2 |> get-in [:db, :db/port]
 cfg3 = cfg2 |> assoc-in [:cache, :cache/ttl] 60
 cache-ttl = cfg3 |> get-in [:cache, :cache/ttl]
 
-; `select` and `select-all`
+;; `select` and `select-all`
 schema = Map-Select-Spec { required = [:db/host], defaults = { :db/port "5432" } }
 sel = { :db/host "a", :extra "x" } |> select schema
 sel-all = { :db/host "a", :extra "x" } |> select-all schema
 
-; Prelude assertions still present without imports
+;; Prelude assertions still present without imports
 assert (east-v == 10) "east-v"
 assert-eq deep-v 42
 
@@ -1352,7 +1352,7 @@ fn v2_1_phase5_unused_variable_linter_and_formatter() {
     // 1. Nominal record pattern punning warns with `field = _` hint, while explicit discard / `_` prefix is clean.
     let pun_src = r#"
 record Secret-Cfg = { secret :: String, host :: String }
-host-of = match do
+host-of = cfg -> match cfg do
     | Secret-Cfg { secret, host } -> host
 end
 host-of (Secret-Cfg { secret = "pw", host = "db.local" })
@@ -1368,7 +1368,7 @@ host-of (Secret-Cfg { secret = "pw", host = "db.local" })
 
     let clean_pun_src = r#"
 record Secret-Cfg = { secret :: String, host :: String }
-host-of = match do
+host-of = cfg -> match cfg do
     | Secret-Cfg { secret = _, host } -> host
 end
 alt-host = (Secret-Cfg { secret = _secret, host }) -> host
@@ -1505,14 +1505,14 @@ cfg :: Cfg = {
     :db { :db/pool 16, :db/host "pg.local" }
 }
 pure-double :: Leaf -> Leaf
-pure-double = match do
+pure-double = v -> match v do
     | n if is-int n -> n * 2
     | other         -> other
 end
 
 updated = cfg
     |> assoc-in [:db, :db/env] :env/prod
-    |> update-in [:db, :db/pool] 4 (match do
+    |> update-in [:db, :db/pool] 4 #(match % do
         | n if is-int n -> n + 4
         | _             -> 4
     end)
@@ -1631,7 +1631,7 @@ outer-res = do
     inner-res + 1
 end
 
-; Abnormal unwind drains inner then outer defers in strict LIFO order.
+;; Abnormal unwind drains inner then outer defers in strict LIFO order.
 mut unwind-events = []
 upush = tag -> do unwind-events := [..unwind-events, tag] end
 caught = do
@@ -2305,7 +2305,7 @@ st = Step-Rec { do, end }
     // 12. Syntax and parser ergonomics: `[a, ..]`, `split_arms_on_bar`, `t.0`,
     //     direct `:=` in `if`/`->`, `impl` equation syntax, and `_` separators.
     let ergo_src = r#"
-; 12a. `[a, ..]` unnamed rest in list patterns
+;; 12a. `[a, ..]` unnamed rest in list patterns
 head-or-zero = xs -> match xs do
     | [a, ..] -> a
     | [] -> 0
@@ -2314,7 +2314,7 @@ any-list = xs -> match xs do
     | [..] -> 1
 end
 
-; 12b. `split_arms_on_bar` after body type annotation
+;; 12b. `split_arms_on_bar` after body type annotation
 bar-fix = x -> match x do
     | 1 -> (10 :: Int) | 2 -> 20 | _ -> 30
 end
@@ -2326,13 +2326,13 @@ bar-union = x -> match x do
     | 1 -> 10 :: Int | String | 2 -> 20 | _ -> 30
 end
 
-; 12c. Tuple projection `t.0`, `t.1`, chained `.0.1`, annotated function
+;; 12c. Tuple projection `t.0`, `t.1`, chained `.0.1`, annotated function
 pair = (10, "ok")
 nested = ((1, 2), 3)
 first-of :: (Int, String) -> Int
 first-of = t -> t.0
 
-; 12d. Direct `:=` in `if` branches and lambda bodies
+;; 12d. Direct `:=` in `if` branches and lambda bodies
 mut total = 0
 if true do total := total + 5 else total := total + 100 end
 if false do total := total + 100 else total := total + 7 end
@@ -2340,7 +2340,7 @@ _ = map (x -> total := total + x) [1, 2, 3]
 (bump, tag) = (x -> total := total + x, 99)
 bump 4
 
-; 12e. `impl` method equation syntax (1-arg, multi-arg, multi-clause guarded)
+;; 12e. `impl` method equation syntax (1-arg, multi-arg, multi-clause guarded)
 trait Combine[a] = do
     comb :: a -> a -> a
     label-of :: a -> String
@@ -2355,7 +2355,7 @@ impl Combine for Box-Val = do
     label-of (Full _) = "nonpos"
 end
 
-; 12f. Numeric `_` digit separators
+;; 12f. Numeric `_` digit separators
 big = 1_000_000
 hex = 0xFF_FF
 bin = 0b1010_0101
@@ -2421,7 +2421,7 @@ flt = 1_000e1_0
 
     // 13. Macro hygiene: local variable shadowing, pipe RHS, infix diagnostic.
     let macro_hygiene_src = r#"
-; Local variable bindings shadow unsigiled prelude macros (`comment`, `when`, `unless`).
+;; Local variable bindings shadow unsigiled prelude macros (`comment`, `when`, `unless`).
 comment = "a note"
 c-copy = comment
 
@@ -2445,11 +2445,11 @@ use-shadow = do
     comment
 end
 
-; Pipe RHS macro calls
+;; Pipe RHS macro calls
 macro adder = [n] -> quote do x -> x + $n end
 piped = 5 |> adder 10 |> adder 2
 
-; Zero-arg macro on pipe RHS
+;; Zero-arg macro on pipe RHS
 macro dbl-fn = [] -> quote do x -> x * 2 end
 piped-zero = 7 |> dbl-fn |> adder 1
 
@@ -2948,7 +2948,7 @@ oob-restarted = do
     end
     nth 99999 xs
 end
-; 500 lookups at index 19,999 would exceed 10M steps if `nth` were O(N).
+;; 500 lookups at index 19,999 would exceed 10M steps if `nth` were O(N).
 loop-nth = (i, acc) -> if i == 0 do acc else loop-nth (i - 1, acc + nth 19999 xs) end
 sum-nth = loop-nth (500, 0)
 basic == (true, true, true, true, true, true)
@@ -2978,7 +2978,7 @@ else
     ok = n == 100000 and sn == 100000 and ch == "9" and sl == "01234" and ssl == "01234" and str-is-nfc big
     loop-str (i - 1, acc and ok)
 end
-; 400 iterations over a 100 KB ASCII string would require 40M+ steps without O(1) flat-ASCII cache.
+;; 400 iterations over a 100 KB ASCII string would require 40M+ steps without O(1) flat-ASCII cache.
 fast-ok = loop-str (400, true)
 crlf = "a\r\nb"
 emoji = "a👨‍👩‍👧‍👦b"
@@ -3006,7 +3006,7 @@ fast-ok and non-ascii-ok == (true, true, true, true, true, true, true, true, tru
             r#"
 big-str = str-repeat 1024 "0123456789abcdef"
 big = bytes-from-str big-str
-; 400 half-buffer slices (400 * 8 KiB = 3.2 MiB if copied) stay well under 512 KiB via zero-copy sharing.
+;; 400 half-buffer slices (400 * 8 KiB = 3.2 MiB if copied) stay well under 512 KiB via zero-copy sharing.
 slice-loop = (i, acc) -> if i == 0 do
     acc
 else
@@ -3021,7 +3021,7 @@ conc = a ++ b
 hex-ok = bytes-to-hex (bytes-slice 0 4 (bytes-from-list [1, 2, 3, 4, 5])) == "01020304"
 sha-ok = sha256-hex (bytes-slice 0 3 (bytes-from-str "abcdef")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 u32-ok = bytes-read-u32-be 0 (bytes-slice 1 5 (bytes-from-list [0, 0, 0, 1, 2, 9])) == Some 258
-; Distinct slices of the same buffer compare unequal; CoW mutation leaves original untouched.
+;; Distinct slices of the same buffer compare unequal; CoW mutation leaves original untouched.
 total-sliced == 400 * 8192
     and a != b
     and bytes-to-str a == Ok "0123"
@@ -3191,8 +3191,8 @@ edge-ok = (
 deep-segs = map (i -> if i mod 5 == 0 do ".." else "seg" end) (range 0 1500)
 deep-path = "/" ~ str-join "/" deep-segs
 deep-norm = normalize deep-path
-; 1500 segments: 300 ".." (indices 0,5,10,...,1495). Index 0 clamps at root; 299 cancel 299 "seg"s;
-; remaining "seg" count = 1200 - 299 = 901.
+;; 1500 segments: 300 ".." (indices 0,5,10,...,1495). Index 0 clamps at root; 299 cancel 299 "seg"s;
+;; remaining "seg" count = 1200 - 299 = 901.
 deep-ok = count (str-split "/" deep-norm) == 902 and str-starts-with "/seg/" deep-norm
 edge-ok == (true, true, true, true, true, true, true, true, true) and deep-ok
 "#,

@@ -94,14 +94,14 @@ std = module do
                 | k if is-string k -> get-field k cur
                 | i -> get-index i cur
             end
-            go = remaining cur -> match remaining do
+            walk = remaining cur -> match remaining do
                 | [] -> Some cur
                 | [seg, ..rest] -> match step seg cur do
-                    | Some next -> go rest next
+                    | Some next -> walk rest next
                     | None -> None
                 end
             end
-            go path val
+            walk path val
         end
 
         ;;; Extracts a `String` from `Json-Str`.
@@ -176,11 +176,11 @@ std = module do
                 | k if is-string k -> if str-is-empty acc do k else acc ~ "." ~ k end
                 | i -> acc ~ "[" ~ to-string i ~ "]"
             end
-            go = (remaining :: List[String | Int]) acc -> match remaining do
+            iter = (remaining :: List[String | Int]) acc -> match remaining do
                 | [] -> if str-is-empty acc do '$' else acc end
-                | [seg, ..more] -> go more (append-seg seg acc)
+                | [seg, ..more] -> iter more (append-seg seg acc)
             end
-            go segs ""
+            iter segs ""
         end
 
         ;;; Decodes `Json-Null` into `()`.
@@ -227,14 +227,14 @@ std = module do
         decode-list :: (Json -> Result[a, String] can e) -> Json -> Result[List[a], String] can e
         decode-list = dec val -> match val do
             | Json-Arr xs -> do
-                go = idx remaining acc -> match remaining do
+                iter = idx remaining acc -> match remaining do
                     | [] -> Ok acc
                     | [elem, ..more] -> match dec elem do
-                        | Ok v -> go (idx + 1) more [..acc, v]
+                        | Ok v -> iter (idx + 1) more [..acc, v]
                         | Err msg -> Err ("at index " ~ to-string idx ~ ": " ~ msg)
                     end
                 end
-                go 0 xs []
+                iter 0 xs []
             end
             | _ -> Err ("Expected JSON array, found " ~ json-kind val)
         end
@@ -244,14 +244,14 @@ std = module do
         decode-map :: (Json -> Result[a, String] can e) -> Json -> Result[Map[String, a], String] can e
         decode-map = dec val -> match val do
             | Json-Obj m -> do
-                go = entries acc -> match entries do
+                iter = entries acc -> match entries do
                     | [] -> Ok acc
                     | [(k, v), ..more] -> match dec v do
-                        | Ok dv -> go more (map-assoc k dv acc)
+                        | Ok dv -> iter more (map-assoc k dv acc)
                         | Err msg -> Err ("at key \"" ~ k ~ "\": " ~ msg)
                     end
                 end
-                go (map-entries m) {}
+                iter (map-entries m) {}
             end
             | _ -> Err ("Expected JSON object, found " ~ json-kind val)
         end

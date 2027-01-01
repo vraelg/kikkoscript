@@ -909,6 +909,57 @@ fn push_field_tail_hover(
     }
 }
 
+fn push_recited_multi_hovers_and_defs(
+    assign_node: &Spanned<SST>,
+    user_source: &Arc<Source>,
+    names: &HashMap<UniqueSymbol, String>,
+    schemes: &HashMap<UniqueSymbol, Scheme>,
+    index: &DefIndex,
+    hovers: &mut HoverSink<'_>,
+    definitions: &mut Vec<DefinitionLink>,
+) {
+    let SST::Base(Base::Assign(pat, _)) = &assign_node.item else {
+        return;
+    };
+    let assign_span = &assign_node.span;
+    if !is_user_span(assign_span, user_source)
+        || !is_user_span(&pat.span, user_source)
+        || assign_span.end() <= pat.span.end()
+    {
+        return;
+    }
+    let Pattern::Typed(inner, ty) = &pat.item else {
+        return;
+    };
+    if !matches!(ty.item, TypeExpr::InferIntersection) {
+        return;
+    }
+    let Pattern::Symbol(sym) = &inner.item else {
+        return;
+    };
+    let Some(name) = names.get(sym) else {
+        return;
+    };
+    let Some(offsets) = index
+        .recited_multi_head_offsets
+        .get(&(assign_span.start(), assign_span.end()))
+    else {
+        return;
+    };
+    let target = index.sym_defs.get(sym).copied();
+    for &off in offsets {
+        let rec_span = Span::new(user_source, off, name.len());
+        push_symbol_hover(*sym, &rec_span, user_source, names, schemes, index, hovers);
+        if let Some(t) = target {
+            definitions.push(DefinitionLink {
+                origin: span_to_text_range(&rec_span),
+                target: t,
+                target_path: None,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn collect_hovers_and_refs(
     root: &Spanned<SST>,
@@ -1168,6 +1219,11 @@ pub(super) fn collect_hovers_and_refs(
                     stack.push(HoverWork::TypeExpr(&imp.target));
                 }
                 Base::Assign(pat, rhs) | Base::DeclareMut(pat, rhs) => {
+                    if matches!(base, Base::Assign(_, _)) {
+                        push_recited_multi_hovers_and_defs(
+                            node, user_source, names, schemes, index, hovers, definitions,
+                        );
+                    }
                     let is_use_stmt = is_user_span(&node.span, user_source)
                         && super::symbols::pattern_intersects_sym_set(
                             &pat.item,

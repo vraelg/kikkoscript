@@ -2078,7 +2078,7 @@ end
     // 3. LOW-3: `module_std_needs` lexes tokens instead of naive substring `.contains()`,
     //    so `"std.os"` or `` `cmd` `` inside comments/strings does not trigger `std.os` load.
     let child_src = Source::named(
-        "; mention std.os and `echo hi` in comment\n@pub { note }\nnote = \"std.os and grammar \"\n",
+        ";; mention std.os and `echo hi` in comment\n@pub { note }\nnote = \"std.os and grammar \"\n",
         "child.kk",
     );
     let root_src = Source::named("use child.{ note }\nstr-len note\n", "main.kk");
@@ -2408,26 +2408,26 @@ xs = range 0 2500
             r#"
 use std.json.{ parse, parse-exact, stringify, stringify-pretty, as-string, as-int, get-field }
 
-; Surrogate pair `\uD83D\uDE00` -> U+1F600 grinning face + `\u0041` -> "A"
+;; Surrogate pair `\uD83D\uDE00` -> U+1F600 grinning face + `\u0041` -> "A"
 emoji-ok = match parse "\"\\u0041\\uD83D\\uDE00\"" do
     | Ok (Json-Str s) -> s == "A😀"
     | _ -> false
 end
 
-; Lone high/low surrogates, unescaped control char, leading zero rejected.
+;; Lone high/low surrogates, unescaped control char, leading zero rejected.
 lone-hi-err = is-err (parse "\"\\uD83D\"")
 lone-lo-err = is-err (parse "\"\\uDE00\"")
 ctrl-err = is-err (parse "\"a\x01b\"")
 lead-zero-err = is-err (parse "01")
 trailing-comma-err = is-err (parse "[1, 2,]")
 
-; Control chars below 0x20 serialized as valid RFC 8259 escapes and round-trip.
+;; Control chars below 0x20 serialized as valid RFC 8259 escapes and round-trip.
 ctrl-rt = match parse (stringify (Json-Str "a\x01\x08\x0c\n\r\tb")) do
     | Ok (Json-Str s) -> s == "a\x01\x08\x0c\n\r\tb"
     | _ -> false
 end
 
-; Lossless 64-bit integer via `parse-exact` (precision beyond 2^53).
+;; Lossless 64-bit integer via `parse-exact` (precision beyond 2^53).
 big-int-ok = match parse-exact "{\"id\": 9007199254740993, \"f\": 1.5}" do
     | Ok doc -> match (get-field "id" doc |> option-and-then as-int, get-field "f" doc) do
         | (Some 9007199254740993, Some (Json-Num 1.5)) ->
@@ -2475,7 +2475,7 @@ use std.concurrency.{
     race, race-all, make-queue, try-send, try-recv
 }
 
-; (a) `race` cancels losing branch AND all child tasks spawned by losing branch (LIFO defer).
+;; (a) `race` cancels losing branch AND all child tasks spawned by losing branch (LIFO defer).
 mut child-cleaned = false
 winner = race (sa -> do
     _ = fork sa (-> do
@@ -2494,7 +2494,7 @@ end) (sb -> do
     "fast"
 end)
 
-; (b) `race-all` + `await-all` + `try-send`/`try-recv`.
+;; (b) `race-all` + `await-all` + `try-send`/`try-recv`.
 ra = race-all [
     (s -> do
         yield s
@@ -2520,14 +2520,14 @@ ra = race-all [
     (vals, t1 and not t2 and r1 == Some 42 and is-none r2 and not t3)
 end)
 
-; (c) Queue cancel no-lost-wakeup: Sender A parked & woken then cancelled must hand off to Sender B.
+;; (c) Queue cancel no-lost-wakeup: Sender A parked & woken then cancelled must hand off to Sender B.
 handoff = scope (s -> do
     q = make-queue s 1
     q.send 1
     sa = fork s (-> q.send 2)
     sb = fork s (-> q.send 3)
     yield s
-    ; Both sa and sb are parked on full queue. Pop 1 -> wakes sa, then cancel sa before it runs.
+    ;; Both sa and sb are parked on full queue. Pop 1 -> wakes sa, then cancel sa before it runs.
     v1 = q.recv ()
     cancel-task s sa
     v2 = q.recv ()
@@ -2595,7 +2595,7 @@ use std.supervisor.{
 }
 use std.concurrency.{ yield }
 
-; (a) One-For-One + Transient worker fails twice then succeeds on 3rd attempt.
+;; (a) One-For-One + Transient worker fails twice then succeeds on 3rd attempt.
 mut tries-a = 0
 mut b-starts = 0
 rep1 = supervise default-opts [
@@ -2616,7 +2616,7 @@ ok1 = not rep1.intensity-exceeded
     and map-get "flaky" rep1.results == Some (Child-Ok "ok-3")
     and map-get "steady" rep1.results == Some (Child-Ok "steady-ok")
 
-; (b) Rest-For-One: when child 1 fails, child 0 stays untouched while child 2 restarts.
+;; (b) Rest-For-One: when child 1 fails, child 0 stays untouched while child 2 restarts.
 mut c0-runs = 0
 mut c1-runs = 0
 mut c2-runs = 0
@@ -2650,7 +2650,7 @@ ok2 = not rep2.intensity-exceeded
     and c2-runs == 2
     and c2-defers == 2
 
-; (c) Intensity breaker trips when Permanent/Transient child exceeds max-restarts in window.
+;; (c) Intensity breaker trips when Permanent/Transient child exceeds max-restarts in window.
 rep3 = supervise (Supervisor-Opts { strategy = One-For-All, max-restarts = 2, window-ticks = 10 }) [
     child-spec "always-crash" Transient (s -> do
         yield s
@@ -2659,7 +2659,7 @@ rep3 = supervise (Supervisor-Opts { strategy = One-For-All, max-restarts = 2, wi
 ]
 ok3 = rep3.intensity-exceeded and rep3.restarts == 2
 
-; (d) `supervise-strict` raises `:std/supervisor-intensity-exceeded`.
+;; (d) `supervise-strict` raises `:std/supervisor-intensity-exceeded`.
 ok4 = handle do
     _ = supervise-strict (Supervisor-Opts { strategy = One-For-One, max-restarts = 1, window-ticks = 5 }) [
         child-spec "perm" Permanent (s -> do
@@ -2748,7 +2748,7 @@ effect Ask-A
 effect Ask-B
 effect Outer
 
-; Effectful forked tasks inside scope & sub-scope across yield/await
+;; Effectful forked tasks inside scope & sub-scope across yield/await
 r1 = handle do
     scope (s -> do
         t1 = fork s (-> do
@@ -2766,7 +2766,7 @@ end with k do
     | Ask-A () -> k.resume 6
 end
 
-; Distinct independent `scope` calls stay polymorphic over different effect rows
+;; Distinct independent `scope` calls stay polymorphic over different effect rows
 r2 = handle do
     scope (s -> do
         t = fork s (-> Ask-B ())
@@ -2776,7 +2776,7 @@ end with k do
     | Ask-B () -> k.resume 7
 end
 
-; Nested `scope` inside a forked task compiles and runs cleanly
+;; Nested `scope` inside a forked task compiles and runs cleanly
 r3 = scope (outer -> do
     t = fork outer (-> scope (inner -> do
         u = fork inner (-> 21)
@@ -2785,7 +2785,7 @@ r3 = scope (outer -> do
     await outer t
 end)
 
-; Handling an outer effect inside a `handle` arm over `k.resume`
+;; Handling an outer effect inside a `handle` arm over `k.resume`
 effect Inner
 r4 = handle do
     x = Inner ()
@@ -2822,7 +2822,7 @@ end
             r#"
 effect Ask
 
-; Open-row handler using `k.decline ()` propagates `Ask` without effect-row cycle
+;; Open-row handler using `k.decline ()` propagates `Ask` without effect-row cycle
 pass-odd :: (() -> Int can (Ask, ..e)) -> Int can (Ask, ..e)
 pass-odd = thunk -> handle (thunk ()) with k do
     | Ask n if n mod 2 == 0 -> k.resume (n * 10)
@@ -2835,7 +2835,7 @@ end with k do
     | Ask n -> k.resume (n + 100)
 end
 
-; `has-restart` and partially applied `restart` / `try-restart` are pure `can ()`
+;; `has-restart` and partially applied `restart` / `try-restart` are pure `can ()`
 check-pure-has :: (Keyword -> Bool can ()) -> Bool can ()
 check-pure-has = f -> f :use-value
 
@@ -3004,7 +3004,7 @@ vault = module do
     make = s -> Token { raw = s }
 end
 
-; Opaque record raised as condition payload remains sealed (`is-record` returns false)
+;; Opaque record raised as condition payload remains sealed (`is-record` returns false)
 do
     on-raise do
         | :vault/leak v -> not (is-record v)
@@ -3051,7 +3051,7 @@ vault = module do
     make = p -> Safe-Port { p = p }
 end
 
-; Valid scalar `:use-value` recovers cleanly
+;; Valid scalar `:use-value` recovers cleanly
 ok-scalar = do
     on-raise err do
         | :std/contract-failed _ -> err.restart :use-value 443
@@ -3060,7 +3060,7 @@ ok-scalar = do
     x
 end
 
-; Wrong-typed scalar `:use-value` ("bad" for Int Port) is rejected with `:std/contract-failed`
+;; Wrong-typed scalar `:use-value` ("bad" for Int Port) is rejected with `:std/contract-failed`
 mut wrong-scalar-rejected = false
 _ = do
     on-raise err do
@@ -3077,7 +3077,7 @@ _ = do
     x
 end
 
-; Wrong-typed String `:use-value` (123 for String Tag) is rejected cleanly
+;; Wrong-typed String `:use-value` (123 for String Tag) is rejected cleanly
 mut wrong-str-rejected = false
 _ = do
     on-raise err do
@@ -3094,7 +3094,7 @@ _ = do
     t
 end
 
-; Non-scalar contracts (function, record, opaque record, list) MUST NOT offer `:use-value`
+;; Non-scalar contracts (function, record, opaque record, list) MUST NOT offer `:use-value`
 fn-no-restart = do
     on-raise err do
         | :std/contract-failed _ -> not (err.has-restart :use-value)
@@ -3129,7 +3129,7 @@ list-no-restart = do
     false
 end
 
-; `str-byte-slice` rejects non-String `:use-value` replacement
+;; `str-byte-slice` rejects non-String `:use-value` replacement
 mut slice-bad-rejected = false
 _ = do
     on-raise err do
@@ -3345,7 +3345,7 @@ bad
 type Port = Int where p -> p >= 1 and p <= 65535
 type Non-Empty = List[Int] where xs -> count xs > 0
 
-; 1. Forward-referenced `mut` binding (read before declaration, then mutated directly and via closure)
+;; 1. Forward-referenced `mut` binding (read before declaration, then mutated directly and via closure)
 fwd-caught = do
     on-raise do
         | :std/contract-failed _ -> true
@@ -3365,7 +3365,7 @@ fwd-caught = do
     end
 end
 
-; 2. Outer `as` alias: `mut (x :: Port) as y = 8080`
+;; 2. Outer `as` alias: `mut (x :: Port) as y = 8080`
 mut (x1 :: Port) as y1 = 8080
 x1 := 80
 y1 := 443
@@ -3381,7 +3381,7 @@ outer-y-caught = do
     false
 end
 
-; 3. Inner `as` alias: `mut (x as y) :: Port = 8080`
+;; 3. Inner `as` alias: `mut (x as y) :: Port = 8080`
 mut (x2 as y2) :: Port = 8080
 x2 := 80
 y2 := 443
@@ -3397,8 +3397,8 @@ inner-y-caught = do
     false
 end
 
-; 4. Compound patterns with `as` aliases: `mut ([a, ..rest] :: Non-Empty) as xs`,
-;    fixed-length `mut ([a, b] :: Non-Empty) as xs2`, and inner `mut ([a, b] as xs3) :: Non-Empty`
+;; 4. Compound patterns with `as` aliases: `mut ([a, ..rest] :: Non-Empty) as xs`,
+;;    fixed-length `mut ([a, b] :: Non-Empty) as xs2`, and inner `mut ([a, b] as xs3) :: Non-Empty`
 mut ([a, ..rest] :: Non-Empty) as xs = [1, 2]
 compound-alias-caught = do
     on-raise do | :std/contract-failed _ -> true end
@@ -4056,7 +4056,7 @@ end
 type Port = Int where p -> p >= 1 and p <= 65535
 type Even = Int where n -> n mod 2 == 0
 
-; 3a. Failing contract on first element must leave both `a` and `b` untouched.
+;; 3a. Failing contract on first element must leave both `a` and `b` untouched.
 mut a1 :: Port = 8080
 mut b1 = 1
 handle do
@@ -4065,7 +4065,7 @@ end with do
     | raise _ -> ()
 end
 
-; 3b. Failing contract on second element must also leave earlier `b2` untouched.
+;; 3b. Failing contract on second element must also leave earlier `b2` untouched.
 mut a2 :: Port = 8080
 mut b2 = 1
 handle do
@@ -4074,7 +4074,7 @@ end with do
     | raise _ -> ()
 end
 
-; 3c. Scalar `:use-value` restart updates the temporary and commits both targets.
+;; 3c. Scalar `:use-value` restart updates the temporary and commits both targets.
 mut a3 :: Port = 8080
 mut b3 = 1
 handle do
@@ -4095,8 +4095,8 @@ end
 type Port = Int where p -> p >= 1 and p <= 65535
 type Even = Int where n -> n mod 2 == 0
 
-; 3d. Later `(a :: Even, b) := (8082, 2)` must not retro-inject `Even` into earlier `8081` init
-;     or into a later plain `(a, b) := (8083, 3)` reassignment.
+;; 3d. Later `(a :: Even, b) := (8082, 2)` must not retro-inject `Even` into earlier `8081` init
+;;     or into a later plain `(a, b) := (8083, 3)` reassignment.
 mut (a :: Port, b) = (8081, 1)
 (a :: Even, b) := (8082, 2)
 (a, b) := (8083, 3)

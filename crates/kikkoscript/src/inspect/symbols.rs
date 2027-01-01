@@ -4,8 +4,11 @@ use crate::{
     compiler::lex::Lexer,
     construct::{
         symbol::UniqueSymbol,
-        token::{Delim, DoEndElseTracker, Token, TokenTree},
-        tree::{Base, HandleArmMatch, Pattern, TypeDeclBody, SST},
+        token::{
+            skip_discard_in_tokens_cached, Delim, DoEndElseTracker, Token, TokenLookaheadCache,
+            TokenTree,
+        },
+        tree::{Base, HandleArmMatch, Pattern, TypeDeclBody, TypeExpr, SST},
     },
     prelude::is_std_source_path,
 };
@@ -84,6 +87,10 @@ pub(super) struct DefIndex {
     /// Cumulative bytes charged to [`DocumentSymbolInfo::exported_names`]
     /// across the document so adversarial `@pub` alias lists stay strictly bounded.
     pub(super) used_export_alias_bytes: usize,
+    /// Cached byte start offsets of recited `name | ...` clause heads per
+    /// `name :: multi` assignment, keyed by `(assign_start_byte, assign_end_byte)`
+    /// so `inspect/hover.rs` reuses them without re-lexing or rescanning.
+    pub(super) recited_multi_head_offsets: HashMap<(usize, usize), Vec<usize>>,
 }
 
 impl DefIndex {
@@ -587,7 +594,8 @@ fn format_opaque_type_header(
         let mut in_comment = false;
         let mut prev_ws = true;
         let mut found_eq = false;
-        for ch in raw.chars() {
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
             if in_comment {
                 if ch == '\n' {
                     in_comment = false;
@@ -596,7 +604,8 @@ fn format_opaque_type_header(
                         prev_ws = true;
                     }
                 }
-            } else if ch == ';' {
+            } else if ch == ';' && chars.peek() == Some(&';') {
+                chars.next();
                 in_comment = true;
             } else if ch == '=' {
                 found_eq = true;
@@ -1694,9 +1703,20 @@ pub(super) fn is_do_or_end_keyword(toks: &[Spanned<Token>], idx: usize, kw: &str
     if prev_is_dot {
         return false;
     }
-    let next_is_field_op = toks
-        .get(idx + 1)
-        .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "=" || op == "::"));
+    let prev_is_rule_kw = idx > 0
+        && matches!(&toks[idx - 1].item, Token::Iden(w) if matches!(w.as_str(), "token" | "rule" | "regex"))
+        && !(idx >= 2 && matches!(&toks[idx - 2].item, Token::Op(op, _) if op == "."));
+    let next = toks.get(idx + 1).map(|t| &t.item);
+    let after_rule_kw = prev_is_rule_kw
+        && (matches!(next, Some(Token::Open(Delim::Curly)))
+            || matches!(
+                next,
+                Some(Token::Lit(crate::common::Lit::Regex(rx))) if rx.grammar_origin().is_some()
+            ));
+    if after_rule_kw {
+        return false;
+    }
+    let next_is_field_op = matches!(next, Some(Token::Op(op, _)) if op == "=" || op == "::");
     !next_is_field_op
 }
 
@@ -1709,49 +1729,190 @@ fn is_block_opener_tok(toks: &[Spanned<Token>], idx: usize) -> bool {
 
 enum TokenScanFrame {
     DoEnd(DoEndElseTracker),
-    Other,
+    Curly {
+        is_nominal: bool,
+        at_entry_start: bool,
+        after_comma: bool,
+    },
+    Other(Delim),
 }
 
-fn step_scan_stack(stack: &mut Vec<TokenScanFrame>, toks: &[Spanned<Token>], idx: usize) {
-    if is_do_or_end_keyword(toks, idx, "do") {
-        let is_chain = match stack.last_mut() {
-            Some(TokenScanFrame::DoEnd(tracker)) => tracker.on_do(),
-            _ => false,
-        };
-        if !is_chain {
-            stack.push(TokenScanFrame::DoEnd(DoEndElseTracker::default()));
-        }
-        return;
+#[inline]
+fn clear_scan_curly_entry(stack: &mut [TokenScanFrame]) {
+    if let Some(TokenScanFrame::Curly {
+        ref mut at_entry_start,
+        ref mut after_comma,
+        ..
+    }) = stack.last_mut()
+    {
+        *at_entry_start = false;
+        *after_comma = false;
     }
-    if is_do_or_end_keyword(toks, idx, "end") {
-        if matches!(stack.last(), Some(TokenScanFrame::DoEnd(_))) {
-            let started_with_bar = match stack.pop() {
-                Some(TokenScanFrame::DoEnd(closed)) => closed.started_with_bar(),
-                _ => false,
-            };
-            if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
-                tracker.on_nested_do_end_complete(started_with_bar);
+}
+
+fn step_scan_stack(
+    stack: &mut Vec<TokenScanFrame>,
+    toks: &[Spanned<Token>],
+    idx: usize,
+    cache: &mut TokenLookaheadCache,
+) {
+    let prev_is_dot = idx > 0 && matches!(&toks[idx - 1].item, Token::Op(op, _) if op == ".");
+    let next = toks.get(idx + 1).map(|t| &t.item);
+    match &toks[idx].item {
+        Token::Sep => {
+            match stack.last_mut() {
+                Some(TokenScanFrame::DoEnd(tracker)) => tracker.on_sep(),
+                Some(TokenScanFrame::Curly {
+                    ref mut at_entry_start,
+                    ref mut after_comma,
+                    ..
+                }) => {
+                    *at_entry_start = true;
+                    *after_comma = false;
+                }
+                _ => {}
             }
         }
-        return;
-    }
-    match &toks[idx].item {
-        Token::Open(_) => stack.push(TokenScanFrame::Other),
-        Token::Close(_) => {
-            if matches!(stack.last(), Some(TokenScanFrame::Other)) {
+        Token::Semi => {
+            if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
+                tracker.on_semi();
+            }
+        }
+        Token::Open(delim) => {
+            let in_flat = matches!(
+                stack.last(),
+                Some(TokenScanFrame::Other(
+                    Delim::Paren | Delim::FnParen | Delim::Square
+                ))
+            );
+            let prev_tok = if in_flat {
+                toks[..idx]
+                    .iter()
+                    .rev()
+                    .find(|t| !matches!(t.item, Token::Sep))
+                    .map(|t| &t.item)
+            } else if idx > 0 {
+                Some(&toks[idx - 1].item)
+            } else {
+                None
+            };
+            let is_nom = *delim == Delim::Curly && matches!(prev_tok, Some(Token::Label(_)));
+            clear_scan_curly_entry(stack);
+            match delim {
+                Delim::DoEnd => stack.push(TokenScanFrame::DoEnd(DoEndElseTracker::default())),
+                Delim::Curly => stack.push(TokenScanFrame::Curly {
+                    is_nominal: is_nom,
+                    at_entry_start: true,
+                    after_comma: false,
+                }),
+                other => stack.push(TokenScanFrame::Other(other.clone())),
+            }
+        }
+        Token::Close(delim) => {
+            let matches_top = match (stack.last(), delim) {
+                (Some(TokenScanFrame::DoEnd(_)), Delim::DoEnd) => true,
+                (Some(TokenScanFrame::Curly { .. }), Delim::Curly) => true,
+                (Some(TokenScanFrame::Other(Delim::Set)), Delim::Curly) => true,
+                (Some(TokenScanFrame::Other(Delim::FnParen)), Delim::Paren) => true,
+                (Some(TokenScanFrame::Other(d)), c) => d == c,
+                _ => false,
+            };
+            if matches_top {
                 stack.pop();
                 if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
                     tracker.on_nested_group_complete();
                 }
             }
         }
-        other => {
+        Token::Iden(s) if s == "do" || s == "end" => {
+            let is_do = s == "do";
+            let next_is_eq = matches!(next, Some(Token::Op(op, _)) if op == "=");
+            let next_is_colon = matches!(next, Some(Token::Op(op, _)) if op == "::");
+            let before_comma = matches!(next, Some(Token::Op(op, _)) if op == ",");
+            let next_is_field_op = next_is_eq || next_is_colon;
+            let prev_is_rule_kw = idx > 0
+                && matches!(&toks[idx - 1].item, Token::Iden(w) if matches!(w.as_str(), "token" | "rule" | "regex"))
+                && !(idx >= 2 && matches!(&toks[idx - 2].item, Token::Op(op, _) if op == "."));
+            let after_rule_kw = prev_is_rule_kw
+                && (matches!(next, Some(Token::Open(Delim::Curly)))
+                    || matches!(
+                        next,
+                        Some(Token::Lit(crate::common::Lit::Regex(rx))) if rx.grammar_origin().is_some()
+                    ));
+            let curly_exempt = match stack.last() {
+                Some(&TokenScanFrame::Curly {
+                    is_nominal,
+                    at_entry_start,
+                    after_comma,
+                }) => {
+                    let next_is_close_curly = matches!(next, Some(Token::Close(Delim::Curly)));
+                    let next_sep_then_close = matches!(next, Some(Token::Sep))
+                        && toks
+                            .get(idx + 2..)
+                            .and_then(|rest| rest.iter().find(|t| !matches!(t.item, Token::Sep)))
+                            .is_some_and(|t| matches!(t.item, Token::Close(Delim::Curly)));
+                    next_is_colon
+                        || (at_entry_start && before_comma)
+                        || ((is_nominal || after_comma)
+                            && at_entry_start
+                            && if is_do {
+                                next_is_close_curly || next_sep_then_close
+                            } else {
+                                next_is_close_curly || matches!(next, Some(Token::Sep))
+                            })
+                }
+                _ => false,
+            };
+            let is_exempt = prev_is_dot || after_rule_kw || next_is_eq || curly_exempt;
+            if !is_exempt {
+                if is_do {
+                    let is_chain = match stack.last_mut() {
+                        Some(TokenScanFrame::DoEnd(tracker)) => {
+                            tracker.resolve_do_in_tokens(toks, idx + 1, 0, cache)
+                        }
+                        _ => false,
+                    };
+                    if !is_chain {
+                        clear_scan_curly_entry(stack);
+                        stack.push(TokenScanFrame::DoEnd(DoEndElseTracker::default()));
+                    }
+                } else if matches!(stack.last(), Some(TokenScanFrame::DoEnd(_))) {
+                    stack.pop();
+                    if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
+                        tracker.on_nested_group_complete();
+                    }
+                }
+            } else {
+                clear_scan_curly_entry(stack);
+                if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
+                    tracker.on_word(s, prev_is_dot, next_is_field_op);
+                }
+            }
+        }
+        Token::Op(op, _) => {
+            if let Some(TokenScanFrame::Curly {
+                ref mut at_entry_start,
+                ref mut after_comma,
+                ..
+            }) = stack.last_mut()
+            {
+                if op == "," {
+                    *at_entry_start = true;
+                    *after_comma = true;
+                } else {
+                    *at_entry_start = false;
+                    *after_comma = false;
+                }
+            }
             if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
-                let prev_is_dot = idx > 0
-                    && matches!(&toks[idx - 1].item, Token::Op(op, _) if op == ".");
-                let next_is_field_op = toks
-                    .get(idx + 1)
-                    .is_some_and(|t| matches!(&t.item, Token::Op(op, _) if op == "=" || op == "::"));
+                tracker.on_op(op);
+            }
+        }
+        other => {
+            clear_scan_curly_entry(stack);
+            if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
+                let next_is_field_op =
+                    matches!(next, Some(Token::Op(op, _)) if op == "=" || op == "::");
                 tracker.on_token(other, prev_is_dot, next_is_field_op);
             }
         }
@@ -1775,6 +1936,7 @@ fn find_handle_cap_range(stmt_span: &Span, cap_name: &str) -> Option<TextRange> 
     match &first.item {
         Token::Iden(kw) if kw == "handle" => {
             let mut scan_stack: Vec<TokenScanFrame> = Vec::new();
+            let mut lookahead_cache = TokenLookaheadCache::default();
             let mut handle_nest = 0usize;
             let mut j = 1usize;
             while j < toks.len() {
@@ -1808,7 +1970,7 @@ fn find_handle_cap_range(stmt_span: &Span, cap_name: &str) -> Option<TextRange> 
                         _ => {}
                     }
                 }
-                step_scan_stack(&mut scan_stack, &toks, j);
+                step_scan_stack(&mut scan_stack, &toks, j, &mut lookahead_cache);
                 j += 1;
             }
             None
@@ -1846,6 +2008,7 @@ fn find_pub_alias_export_range(
 ) -> Option<TextRange> {
     let toks = Lexer::lex(Arc::clone(sib_src)).ok()?.item;
     let mut scan_stack: Vec<TokenScanFrame> = Vec::new();
+    let mut lookahead_cache = TokenLookaheadCache::default();
     let mut i = 0usize;
     while i < toks.len() {
         if scan_stack.is_empty()
@@ -1902,7 +2065,7 @@ fn find_pub_alias_export_range(
             i = j;
             continue;
         }
-        step_scan_stack(&mut scan_stack, &toks, i);
+        step_scan_stack(&mut scan_stack, &toks, i, &mut lookahead_cache);
         i += 1;
     }
     None
@@ -1961,7 +2124,13 @@ pub(super) fn collect_stacked_sig_head_offsets(
                 i += 1;
             }
             b';' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b';' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                } else {
+                    at_line_start = true;
                     i += 1;
                 }
             }
@@ -1999,6 +2168,213 @@ pub(super) fn collect_stacked_sig_head_offsets(
     out
 }
 
+/// Collects the byte start offset of every recited `name | ...` clause head
+/// occurring at delimiter depth 0 within `user_source[range_start..range_end]`,
+/// respecting `;;` comments, strings, `#_` discards, `{ do }` / `{ end }`
+/// record punning, grammar rule names, and nested `do ... end` / `else if ... do`
+/// blocks without copying the slice into a fresh [`Source`].
+pub(super) fn collect_recited_multi_head_offsets(
+    user_source: &Arc<Source>,
+    range_start: usize,
+    range_end: usize,
+    name: &str,
+    user_tokens: Option<&[Spanned<Token>]>,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let contents = &user_source.contents;
+    if name.is_empty()
+        || range_start >= range_end
+        || range_end > contents.len()
+        || !contents.is_char_boundary(range_start)
+        || !contents.is_char_boundary(range_end)
+    {
+        return out;
+    }
+    // O(1) fast path: if the first non-whitespace, non-comment token after
+    // `name :: multi` is a bare `|`, this declaration uses default omitted-name
+    // style and cannot have recited clause heads.
+    let bytes = contents.as_bytes();
+    let mut peek = range_start;
+    while peek < range_end {
+        let b = bytes[peek];
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) {
+            peek += 1;
+        } else if b == b';' && peek + 1 < range_end && bytes[peek + 1] == b';' {
+            peek += 2;
+            while peek < range_end && bytes[peek] != b'\n' {
+                peek += 1;
+            }
+        } else if b >= 0x80 {
+            let c = contents[peek..range_end].chars().next().unwrap();
+            if c.is_whitespace() {
+                peek += c.len_utf8();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    if peek >= range_end {
+        return out;
+    }
+    if bytes[peek] == b'|'
+        && (peek + 1 >= range_end || !matches!(bytes[peek + 1], b'>' | b'?' | b'|'))
+    {
+        return out;
+    }
+
+    let owned_toks;
+    let toks: &[Spanned<Token>] = if let Some(all_toks) = user_tokens {
+        let lo = all_toks.partition_point(|t| t.span.start() < range_start);
+        let hi = all_toks.partition_point(|t| t.span.start() < range_end);
+        &all_toks[lo..hi]
+    } else {
+        let Ok(lexed) = Lexer::lex_range(Arc::clone(user_source), range_start, range_end, 0, 0)
+        else {
+            return out;
+        };
+        owned_toks = lexed;
+        &owned_toks
+    };
+    let mut lookahead_cache = TokenLookaheadCache::default();
+    let mut first = 0usize;
+    while first < toks.len() {
+        match &toks[first].item {
+            Token::Sep => first += 1,
+            Token::Discard => {
+                let (next_idx, _) =
+                    skip_discard_in_tokens_cached(toks, first, &mut lookahead_cache);
+                if next_idx <= first {
+                    break;
+                }
+                first = next_idx;
+            }
+            Token::Op(op, _) if op == "|" => return out,
+            _ => break,
+        }
+    }
+
+    let mut scan_stack: Vec<TokenScanFrame> = Vec::new();
+    let mut at_line_start = false;
+    let mut idx = 0usize;
+    while idx < toks.len() {
+        match &toks[idx].item {
+            Token::Sep | Token::Semi => {
+                at_line_start = true;
+                step_scan_stack(&mut scan_stack, toks, idx, &mut lookahead_cache);
+                idx += 1;
+            }
+            Token::Discard => {
+                let (next_idx, saw_sep) =
+                    skip_discard_in_tokens_cached(toks, idx, &mut lookahead_cache);
+                if saw_sep {
+                    at_line_start = true;
+                    match scan_stack.last_mut() {
+                        Some(TokenScanFrame::DoEnd(tracker)) => tracker.on_sep(),
+                        Some(TokenScanFrame::Curly {
+                            ref mut at_entry_start,
+                            ref mut after_comma,
+                            ..
+                        }) => {
+                            *at_entry_start = true;
+                            *after_comma = false;
+                        }
+                        _ => {}
+                    }
+                }
+                idx = if next_idx > idx { next_idx } else { idx + 1 };
+            }
+            _ => {
+                if at_line_start
+                    && scan_stack.is_empty()
+                    && matches!(&toks[idx].item, Token::Iden(w) if w == name)
+                {
+                    let mut p = idx + 1;
+                    while p < toks.len() && matches!(toks[p].item, Token::Discard) {
+                        let (next_p, saw_sep) =
+                            skip_discard_in_tokens_cached(toks, p, &mut lookahead_cache);
+                        if saw_sep || next_p <= p {
+                            break;
+                        }
+                        p = next_p;
+                    }
+                    if matches!(toks.get(p).map(|t| &t.item), Some(Token::Op(op, _)) if op == "|") {
+                        out.push(toks[idx].span.start());
+                    }
+                }
+                at_line_start = false;
+                step_scan_stack(&mut scan_stack, toks, idx, &mut lookahead_cache);
+                idx += 1;
+            }
+        }
+    }
+    out
+}
+
+fn collect_recited_multi_head_occurrences(
+    assign_span: &Span,
+    pat: &Spanned<Pattern<UniqueSymbol>>,
+    user_source: &Arc<Source>,
+    user_tokens: Option<&[Spanned<Token>]>,
+    names: &HashMap<UniqueSymbol, String>,
+    index: &mut DefIndex,
+    occurrences: &mut Vec<SymbolOccurrence>,
+) {
+    if !is_user_span(assign_span, user_source)
+        || !is_user_span(&pat.span, user_source)
+        || assign_span.end() <= pat.span.end()
+    {
+        return;
+    }
+    let Pattern::Typed(inner, ty) = &pat.item else {
+        return;
+    };
+    if !matches!(ty.item, TypeExpr::InferIntersection) {
+        return;
+    }
+    let Pattern::Symbol(sym) = &inner.item else {
+        return;
+    };
+    let Some(name) = names.get(sym) else {
+        return;
+    };
+    let sym_kind = index
+        .sym_kinds
+        .get(sym)
+        .copied()
+        .unwrap_or(SymbolKindTag::Function);
+    let is_exported = index.sym_is_exported.contains(sym);
+    let key = index.key_for_sym(*sym, sym_kind);
+    let target_range = index.sym_defs.get(sym).copied();
+    let offsets = collect_recited_multi_head_offsets(
+        user_source,
+        pat.span.end(),
+        assign_span.end(),
+        name,
+        user_tokens,
+    );
+    for &off in &offsets {
+        let rec_range = span_to_text_range(&Span::new(user_source, off, name.len()));
+        occurrences.push(SymbolOccurrence {
+            key: key.clone(),
+            name: name.clone(),
+            range: rec_range,
+            role: OccurrenceRole::Reference,
+            kind: sym_kind,
+            is_exported,
+            is_builtin: false,
+            target_path: None,
+            target_range,
+        });
+    }
+    if !offsets.is_empty() {
+        index
+            .recited_multi_head_offsets
+            .insert((assign_span.start(), assign_span.end()), offsets);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_pattern_defs(
     root_pat: &Spanned<Pattern<UniqueSymbol>>,
@@ -2023,7 +2399,7 @@ fn collect_pattern_defs(
         match item {
             PatDefWork::AfterTyped(pat, inner) => {
                 // Record every standalone type-signature head (`foo :: T` or
-                // stacked `foo :: T1` / `foo :: T2` / `foo :: <&>` above `foo = ...`)
+                // stacked `foo :: T1` / `foo :: T2` / `foo :: multi` above `foo`)
                 // as an occurrence sharing the same key so rename keeps every
                 // signature line synchronized with the definition.
                 if is_user_span(&pat.span, user_source) && is_user_span(&inner.span, user_source) {
@@ -2321,6 +2697,7 @@ pub(super) fn collect_defs_and_symbols(
     root_is_top_level: bool,
     root_owner_mod: Option<UniqueSymbol>,
     user_source: &Arc<Source>,
+    user_tokens: Option<&[Spanned<Token>]>,
     names: &HashMap<UniqueSymbol, String>,
     schemes: &HashMap<UniqueSymbol, Scheme>,
     index: &mut DefIndex,
@@ -2867,6 +3244,17 @@ pub(super) fn collect_defs_and_symbols(
                                         names,
                                         index,
                                         None,
+                                        occurrences,
+                                    );
+                                }
+                                if matches!(base, Base::Assign(_, _)) {
+                                    collect_recited_multi_head_occurrences(
+                                        &node.span,
+                                        pat,
+                                        user_source,
+                                        user_tokens,
+                                        names,
+                                        index,
                                         occurrences,
                                     );
                                 }

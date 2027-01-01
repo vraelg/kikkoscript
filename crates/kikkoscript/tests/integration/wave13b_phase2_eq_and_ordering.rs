@@ -43,7 +43,7 @@ use std.ord.{
 }
 
 ;; 1. Ordering ADT constructors, exhaustive match, Eq, Ord, To-String.
-ord-tag = match do
+ord-tag = o -> match o do
     | LT -> -1
     | EQ -> 0
     | GT -> 1
@@ -1553,7 +1553,7 @@ m.set-u2 (Target { tag = 0 }, 0)
 
     // 3. [R4-A-CRIT-1 / R4-B-CRIT-1] 65-step local `effect Secret` escape chain
     //    (both via `u65.0` -> `elem-out` and via sinking `impl Accepts for [Sink, a]`,
-    //    at top level and inside `<&>`) must be rejected as an escaping local effect.
+    //    at top level and inside `multi`) must be rejected as an escaping local effect.
     {
         let mut chain_decls = String::from(
             "use std.pred.{ Accepts }\n\
@@ -2866,7 +2866,7 @@ pure-fn ()
 
     // 1c. Panel B Exploit: `f :: Int -> Bool` / `f :: Box -> String`, reversed
     //     `f :: Box -> String` / `f :: Int -> Bool`, parenthesized lambda ascription,
-    //     deferred outer variable, and `<&>` umbrella variant.
+    //     deferred outer variable, and `multi` umbrella variant.
     let panel_b_header = r#"
 record Box = { x :: Int }
 trait Eq[a] = do
@@ -2942,17 +2942,17 @@ outer
 
     let panel_b_umbrella = format!(
         r#"{}
-wrap :: <&>
-wrap (a :: Int) = do
-    f :: Int -> Bool
-    f :: Box -> String
-    f = tag -> do
-        helper = y -> if is-int tag do y == y else eq y y end
-        if is-int tag do helper tag else helper tag end
+wrap :: multi
+    | (a :: Int) -> do
+        f :: Int -> Bool
+        f :: Box -> String
+        f = tag -> do
+            helper = y -> if is-int tag do y == y else eq y y end
+            if is-int tag do helper tag else helper tag end
+        end
+        f a
     end
-    f a
-end
-wrap (b :: Box) = eq b b
+    | (b :: Box) -> eq b b
 wrap 1
 "#,
         panel_b_header
@@ -2961,7 +2961,7 @@ wrap 1
     assert!(
         err_umb.contains("Conflicting trait dictionary parameters")
             || err_umb.contains("Conflicting static dispatch"),
-        "Panel B `<&>` umbrella variant must fail statically, got:\n{}",
+        "Panel B `multi` umbrella variant must fail statically, got:\n{}",
         err_umb
     );
 
@@ -3393,16 +3393,16 @@ end
         );
     }
 
-    // 1b. Nested `<&>` intersection (`g :: <&>`) with 0-vs-1 dict-param mismatch
+    // 1b. Nested `multi` intersection (`g :: multi`) with 0-vs-1 dict-param mismatch
     //     in BOTH outer arm orders. Place literal `true` before `(x :: Int)` so the
-    //     `<&>` equations are runtime-distinguishable and exercise nested bound tracking.
+    //     `multi` clauses are runtime-distinguishable and exercise nested bound tracking.
     for (label, outer_sigs) in [
         (
-            "nested <&> inner g, Int then String",
+            "nested multi inner g, Int then String",
             "f :: Int -> Bool\nf :: String -> Bool",
         ),
         (
-            "nested <&> inner g, String then Int",
+            "nested multi inner g, String then Int",
             "f :: String -> Bool\nf :: Int -> Bool",
         ),
     ] {
@@ -3410,12 +3410,12 @@ end
             r#"
 {}
 f = tag -> do
-    g :: <&>
-    g true = true
-    g (x :: Int) = do
-        helper = y -> if is-int tag do y == y else y == 1 end
-        helper x
-    end
+    g :: multi
+        | true -> true
+        | (x :: Int) -> do
+            helper = y -> if is-int tag do y == y else y == 1 end
+            helper x
+        end
     g 1
 end
 (f 1, f "hi")
@@ -3426,37 +3426,37 @@ end
         assert!(
             err.contains("Conflicting trait dictionary parameters")
                 || err.contains("Conflicting static dispatch"),
-            "R11-CRIT-1 ({}) must reject 0-vs-1 nested `<&>` mismatch statically, got:\n{}",
+            "R11-CRIT-1 ({}) must reject 0-vs-1 nested `multi` mismatch statically, got:\n{}",
             label,
             err
         );
     }
 
-    // 1c. Panel A Exploit B: nested `g :: <&>` and stacked `g` wrapping 1-vs-1
+    // 1c. Panel A Exploit B: nested `g :: multi` and stacked `g` wrapping 1-vs-1
     //     `CanonicalOnly` vs `NonCanonicalOnly` / `can Boom` effect bypass in BOTH arm orders.
     for (label, outer_sigs, inner_g) in [
         (
-            "nested <&> can Boom, Int then String",
+            "nested multi can Boom, Int then String",
             "f :: Int -> Box -> Bool can ()\nf :: String -> Box -> Bool can Boom",
             r#"
-    g :: <&>
-    g 0 = true
-    g (b :: Box) = do
-        helper = y -> if is-int tag do y == y else eq y y end
-        if is-int tag do helper b else helper b end
-    end
+    g :: multi
+        | 0 -> true
+        | (b :: Box) -> do
+            helper = y -> if is-int tag do y == y else eq y y end
+            if is-int tag do helper b else helper b end
+        end
 "#,
         ),
         (
-            "nested <&> can Boom, String then Int",
+            "nested multi can Boom, String then Int",
             "f :: String -> Box -> Bool can Boom\nf :: Int -> Box -> Bool can ()",
             r#"
-    g :: <&>
-    g 0 = true
-    g (b :: Box) = do
-        helper = y -> if is-int tag do y == y else eq y y end
-        if is-int tag do helper b else helper b end
-    end
+    g :: multi
+        | 0 -> true
+        | (b :: Box) -> do
+            helper = y -> if is-int tag do y == y else eq y y end
+            if is-int tag do helper b else helper b end
+        end
 "#,
         ),
         (
@@ -3521,12 +3521,12 @@ f = tag -> do
     g :: Int -> Bool
     g :: Bool -> Bool
     g = x -> do
-        h :: <&>
-        h true = true
-        h (z :: Int) = do
-            helper = y -> if is-int tag do y == y else y == 1 end
-            helper z
-        end
+        h :: multi
+            | true -> true
+            | (z :: Int) -> do
+                helper = y -> if is-int tag do y == y else y == 1 end
+                helper z
+            end
         h 1
     end
     g 1
@@ -3560,12 +3560,12 @@ end
 f-poly :: Int -> Bool
 f-poly :: String -> Bool
 f-poly = tag -> do
-    g :: <&>
-    g true = true
-    g (x :: Int) = do
-        helper = y -> y == y
-        helper x
-    end
+    g :: multi
+        | true -> true
+        | (x :: Int) -> do
+            helper = y -> y == y
+            helper x
+        end
     if is-int tag do g tag else g true end
 end
 

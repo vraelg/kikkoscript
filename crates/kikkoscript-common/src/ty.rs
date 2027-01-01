@@ -2316,14 +2316,20 @@ impl PrettyPrinter {
             }
             Ty::Tuple(elems) => {
                 let mut parts = Vec::with_capacity(elems.len().min(64));
+                let mut truncated = false;
                 for t in elems {
                     if self.budget_exhausted() {
                         parts.push("...".to_string());
+                        truncated = true;
                         break;
                     }
                     parts.push(self.fmt_ty(t, false));
                 }
-                format!("({})", parts.join(", "))
+                if elems.len() == 1 && !truncated {
+                    format!("({},)", parts[0])
+                } else {
+                    format!("({})", parts.join(", "))
+                }
             }
             Ty::List(elem) => format!("List[{}]", self.fmt_ty(elem, false)),
             Ty::Map(k, v) => {

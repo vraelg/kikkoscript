@@ -20,8 +20,9 @@ kk test docs/learn-kikkoscript-in-y-minutes.md
 ## 1. Comments, `#_` Discard, Numbers, Booleans, Strict Operators, Keywords & Strings
 
 ```kk
-;; Line comments start with `;` (trailing) or `;;` (standalone) — including inside
-;; `/regex/` literals and `grammar` blocks (quote literal `;` as `';'`, `\;`, or `<[;]>`).
+;; Line comments start with `;;` uniformly — including inside `/regex/` literals,
+;; `grammar` blocks, and `.ii` documents (quote literal `;` inside regexes/grammars
+;; as `';'`, `\;`, or `<[;]>`). Single `;` separates statements on one line (`x = 1; y = 2`).
 ;; Doc-comments start with `;;;` (declaration) or `;;;;` (file/module header).
 ;; Clojure-style `#_` structurally discards the immediately following balanced form
 ;; (in expressions, lists, maps, sets, or blocks) and stacks as `#_#_`.
@@ -149,10 +150,18 @@ assert-eq ({ :db { :host 'kikko.local' } } |> :db |?> :host) (Some 'kikko.local'
 assert-eq (when-pipe [1, 2, 3, 4] do | true -> filter is-even | true -> map inc end) [3, 5]
 assert-eq ([1, 2, 1] |> into #{}, frequencies [:a, :b, :a]) (#{1, 2}, { :a 2, :b 1 })
 
-;; `do ... end` blocks evaluate statements sequentially and return the final expression
+;; Multi-branch `cond do | ... | else -> ... end` flattens boolean chains
+tier-label = n -> cond do
+    | n < 10  -> :low
+    | n < 100 -> :mid
+    | else    -> :high
+end
+assert-eq (tier-label 5, tier-label 42, tier-label 500) (:low, :mid, :high)
+
+;; `do ... end` blocks evaluate statements sequentially (separated by newlines or `;`)
+;; and return the final expression
 total = do
-    base = 10
-    bonus = base * 3
+    base = 10; bonus = base * 3
     base + bonus + 2
 end
 assert-eq total 42
@@ -249,8 +258,8 @@ classify-num 0          = :zero
 classify-num _          = :positive
 assert-eq (fact 5, classify-num -3, classify-num 0, classify-num +7) (120, :negative, :zero, :positive)
 
-;; Point-free `match do | ... end` lambda directly inside pipelines
-unwrapped = [Some 10, None, Some 32] |> map (match do
+;; Concise `#(match % do ... end)` placeholder lambda directly inside pipelines
+unwrapped = [Some 10, None, Some 32] |> map #(match % do
     | Some n -> n
     | None   -> 0
 end)
@@ -271,7 +280,7 @@ assert-eq (lazy-answer (), lazy-block ()) (42, 42)
 
 KikkoScript gives each data shape its own distinct type: ordered lists
 (`[1, 2, 3]`, with commas optional across newlines and concatenation via `++`),
-fixed-size tuples (`(1, 'a')`), declared nominal records
+fixed-size tuples (`(1,)` for 1-element tuples, `(1, 'a')` for pairs), declared nominal records
 (`record Server-Cfg = { host :: String, port :: Int }`), first-class interned
 `:keyword` and `:ns/name` atoms (`:host`, `:db/host`), bare `{ ... }`
 persistent `Map` literals, and
@@ -290,7 +299,8 @@ nums = [
     30
 ]
 [first-item, ..tail-items] = nums
-assert-eq (first-item, tail-items, nth 1 tail-items, nums ++ [40]) (10, [20, 30], 30, [10, 20, 30, 40])
+single-tuple = (42,)
+assert-eq (first-item, tail-items, nth 1 tail-items, nums ++ [40], single-tuple.0) (10, [20, 30], 30, [10, 20, 30, 40], 42)
 
 ;; Declared nominal records: constant field defaults, explicit `, ..` opt-in,
 ;; field punning, FBIP update, and `.field` access.
@@ -432,7 +442,7 @@ type Expr =
     | Add (Expr, Expr)
     | Mul (Expr, Expr)
 
-eval = match do
+eval = expr -> match expr do
     | Num n      -> n
     | Add (a, b) -> eval a + eval b
     | Mul (a, b) -> eval a * eval b
@@ -658,7 +668,7 @@ cluster :: Map[Keyword, Map[Keyword, Leaf]] = {
 }
 bumped = cluster
     |> assoc-in [:net/ingress, :net.tls/mode] 'mutual-tls'
-    |> update-in [:db/primary, :db/pool] 8 (match do
+    |> update-in [:db/primary, :db/pool] 8 #(match % do
         | n if is-int n -> n * 2
         | _             -> 8
     end)
@@ -756,17 +766,18 @@ User-Id 99
 ```
 
 For precise lookup tables (similar to Raku `multi sub` literal overloads),
-functions support zero-duplication **`name :: <&>`** Castagna multi-dispatch
-equations (synthesizing the exact intersection signature directly from the
-clauses) as well as **adjacent stacked `name :: ...` overload declarations**
+functions support zero-duplication **`name :: multi`** Castagna multi-dispatch
+blocks (synthesizing the exact intersection signature directly from the `| pat -> body`
+arms, with optional recited `name | pat -> body` layout selectable via `[fmt] multi-recite-name`
+in `Umibudo.toml`) as well as **adjacent stacked `name :: ...` overload declarations**
 with singleton literals (`:http`, `'http'`, `80`) and `not A` negation:
 
 ```kk
-default-port :: <&>
-default-port :http = 80
-default-port :https = 443
-default-port :ssh = 22
-default-port (_ :: Keyword) = 8080
+default-port :: multi
+    | :http -> 80
+    | :https -> 443
+    | :ssh -> 22
+    | (_ :: Keyword) -> 8080
 
 p-http :: 80    = default-port :http
 p-https :: 443  = default-port :https
@@ -1029,17 +1040,17 @@ assert-eq tmp 32
 ```
 
 ```kk
-;; Ad-hoc Raku `/regex/` literals (with inline `:adverbs`, `;` line comments, and
+;; Ad-hoc Raku `/regex/` literals (with inline `:adverbs`, `;;` line comments, and
 ;; `'...'` literals avoiding `\/` escapes; quote literal `;` as `';'`, `\;`, or `<[;]>`).
 ;; Ruby whitespace disambiguation keeps `a / b` division distinct from `regex-match /pat/ s`.
-assert-eq (regex-match /:i cat ; case-insensitive/ 'CAT' |> map-option .text) (Some 'CAT')
+assert-eq (regex-match /:i cat ;; case-insensitive/ 'CAT' |> map-option .text) (Some 'CAT')
 assert-eq (regex-match /^'/nix/store/' <[a..z0..9]>+/ '/nix/store/abc123' |> map-option .text) (Some '/nix/store/abc123')
 ;; Raku S05 conjunction (`&` declarative, `&&` sequential) and goal matching (`~`)
 assert-eq ('abc12' ~~ /^ <[a..z0..9]> ** 4..8 & .* <digit> .* $/) true
 
 ;; Zero-dep Raku `grammar Name do ... end` blocks (`token` = ratchet, `rule` = ratchet + sigspace,
 ;; `regex` = backtracking, `flags #{:a}` grammar-level strict ASCII, in-body `:a`/`:!a`/`:i`/`:!i`
-;; modifiers, `;` line comments, S05 LTM `|` vs. `||`, conjunction `&` vs. `&&`, goal matching `~`,
+;; modifiers, `;;` line comments, S05 LTM `|` vs. `||`, conjunction `&` vs. `&&`, goal matching `~`,
 ;; `::` cuts, custom `<ws>`, parameterized rules), `..Base` spread composition, `Name.rule`
 ;; exports, and pure `Actions`.
 grammar Base-Ini do
@@ -1085,7 +1096,7 @@ parsed = "[net]\nport = 443" |> parse-with-result Ini 'top' actions (_ -> '')
 assert-eq parsed (Ok '[net] port=443')
 ```
 
-See [Language Reference — Differences From Raku](./reference.md#differences-from-raku) for a full list of intentional differences between KikkoScript's lex-time S05 subset and full Raku (no runtime interpolation or embedded code blocks, `;` comments, pure record grammars + post-parse `Actions`, bounded ReDoS limits).
+See [Language Reference — Differences From Raku](./reference.md#differences-from-raku) for a full list of intentional differences between KikkoScript's lex-time S05 subset and full Raku (no runtime interpolation or embedded code blocks, `;;` comments, pure record grammars + post-parse `Actions`, bounded ReDoS limits).
 
 ---
 
@@ -1097,7 +1108,7 @@ Once you know the language, if you are already familiar with embedding Lua via
 
 | Concept | Lua (`mlua`) | KikkoScript (`kikkoscript`) |
 |---|---|---|
-| Comments | `-- line`, `--[[ block ]]` | `;` / `;;` line (including inside `/regex/` & `grammar`), `;;;` / `;;;;` doc-comment, `#_` discard |
+| Comments | `-- line`, `--[[ block ]]` | `;;` line (including inside `/regex/`, `grammar`, and `.ii`), `;;;` / `;;;;` doc-comment, `#_` discard |
 | Bindings | `local x = 1` (mutable by default) | `x = 1` (immutable), `mut x = 1` and `x := 2` |
 | Blocks | `do ... end`, `function ... end` | `do ... end` everywhere; `-> do ... end` thunks |
 | Indexing | 1-based (`t[1]`) | 0-based (`list-get 0 xs`, raising `nth 0 xs`) |
@@ -1200,7 +1211,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Numbers** | `i8..i128`, `u8..u128`, `f32`, `f64` | 64-bit `Int`, wrapping `u64-*`, `Float`, exact 128-bit `Rat` (`0.1 + 0.2 == 0.3`) |
 | **Type Inference** | Local Hindley-Milner; function signatures require explicit types | Global HM + Leijen/Rémy open rows + Koka effect rows; optional standalone `::` signatures |
 | **Records / Maps** | Nominal `struct User { ... }` (closed) + `BTreeMap` | Declared nominal `record Name = { f :: T = default, ... }` with explicit `Name { f = v, .. }` default fill, FBIP `Name { ..r, k = v }`, and `Name { k, .. }` patterns, plus `:ns/name` keywords, `#{...}` sets (duplicate-literal checked), `{ :k v }` persistent `Map`s, and `#_` discard |
-| **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Mandatory declared `type` ADTs (`Option`/`Result` in prelude) + opt-in untagged `A \| B` unions (with optional leading `\|`) + `:prod \| :dev` singletons + stacked `::` & `<&>` intersections |
+| **Sum Types & Unions** | Nominal closed `enum` (`Val::Int(i64)`) | Mandatory declared `type` ADTs (`Option`/`Result` in prelude) + opt-in untagged `A \| B` unions (with optional leading `\|`) + `:prod \| :dev` singletons + stacked `::` & `multi` intersections |
 | **Refinement / Validation** | Newtype wrappers + smart constructors | `opaque type` / `opaque record` + Nickel/Raku `where` boundary contracts (predicates or `/regex/`) |
 | **Error Handling** | `Result<T, E>` + `?`, panics for unrecoverable bugs | `Option`/`Result` + Common Lisp `raise`/`warn`/`on-restart`/`on-raise` (`:ns/name` conditions, `:keyword` restarts, row-typed `can raise :tag`) |
 | **Side Effects & IO** | Ambient via `std` (untracked in types) | Zero ambient IO; generative `effect` + `on-effect`/`handle`/`handler` tracked in pure-by-default effect rows (`A -> B` vs. `A -> B can Eff`) + shell-free `std.os.cmd` / `cmd-in` / `exec-proc` |
@@ -1208,7 +1219,7 @@ systems host; KikkoScript is the sandboxed functional guest:
 | **Modules & Sealing** | Compile-time `mod` / `pub` / `use` crate graph; private struct fields | Private-by-default `.kk` files with `@pub { ... }` / `@pub use ...`, Rust-native `src/lib.kk` + `src/net.kk`/`src/net/http.kk`, zero ambient siblings, explicit `use`, plus inline `module do ... end` for functors and single-file `opaque` vaults |
 | **Concurrency** | `std::thread`, `Send`/`Sync`, `async`/`await` + external executor (`tokio`, `smol`) | `Send` fibers + pure-`.kk` `std.concurrency` (`scope`/`fork`/`await`/`race`/`make-queue`) + `std.supervisor` + host `par_call` |
 | **Macros** | `macro_rules!` + external proc-macro crates | Pure compile-time token-tree `macro` + hygienic `quote do ... end` (`$x`, `..$xs`) |
-| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` / `${= expr =}` interpolation via prelude `To-String` (`to-string`), strict `~` (strings) / `++` (sequences) / `+`,`-` (numeric) with whitespace-sensitive spacing, `str-concat`, universal `inspect`, `std.fmt` builders, trait-extensible `~~` & `std.pred` (`Accepts`), Unicode 15.1 `str-graphemes`/`str-display-width`; callable `/regex/` (`;` comments, `Regex <: String -> Bool`) + `grammar Name do ... end` |
+| **Strings & Regex** | `&str`/`String` (UTF-8); regex via external `regex` crate | `"""`/`'''` multi-quote dedenting, `${expr}` / `${= expr =}` interpolation via prelude `To-String` (`to-string`), strict `~` (strings) / `++` (sequences) / `+`,`-` (numeric) with whitespace-sensitive spacing, `str-concat`, universal `inspect`, `std.fmt` builders, trait-extensible `~~` & `std.pred` (`Accepts`), Unicode 17.0 `str-graphemes`/`str-display-width`; callable `/regex/` (`;;` comments, `Regex <: String -> Bool`) + `grammar Name do ... end` |
 | **CLI, TUI & Packaging** | `clap` / `ratatui` / `cargo build` | `#!` shebangs, on-demand `std.io`/`std.cli`/`std.term`/`std.path`, and `kk build` standalone verified `.kkb` v2 executables |
 | **Resource Sandboxing** | OS processes / cgroups / WASM | Built-in VM `step_budget`, `max_frames`, `memory_budget`, jailed `Host` capabilities |
 
