@@ -2014,3 +2014,1977 @@ outer | :b -> 20
         assert_eq!(rec.key, decl.key, "rename key mismatch for `{needle}`");
     }
 }
+
+#[test]
+fn wave13b15_audit_r4_linear_perf_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input, parse_syntax};
+
+    let host = Host::new();
+
+    // R4-A-HIGH-1: O(1) `needs_following_do_lookahead` + Clean `Follow` Theorem
+    // across K = 2,000 paired `some-pipe cond do | _ -> 1 end` forms.
+    let mut r4_h1 = String::from("if false do\n    0\nelse if ");
+    for i in 0..2000 {
+        if i > 0 {
+            r4_h1.push_str(" + ");
+        }
+        r4_h1.push_str("some-pipe cond do | _ -> 1 end + some-pipe cond do | _ -> 1 end do 1 end");
+    }
+    r4_h1.push_str(" do\n    1\nelse\n    2\nend\n");
+    let t1 = std::time::Instant::now();
+    assert!(is_balanced_input(&r4_h1), "R4-A-HIGH-1 balancer failed");
+    check_lex(Source::named(&r4_h1, "r4_h1.kk")).expect("R4-A-HIGH-1 lex");
+    check_read(Source::named(&r4_h1, "r4_h1.kk")).expect("R4-A-HIGH-1 read");
+    let h1_f1 = format_source(&r4_h1).expect("R4-A-HIGH-1 format");
+    let h1_f2 = format_source(&h1_f1).expect("R4-A-HIGH-1 reformat");
+    assert_eq!(h1_f1, h1_f2);
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(4),
+        "R4-A-HIGH-1 paired some-pipe cond took {:?}",
+        t1.elapsed()
+    );
+
+    // R4-A-HIGH-2 (part 1): 5,000 chained `#_` + 5,000 `|` inside `f :: multi`
+    // formats in strictly linear time under both `false` and `true` and re-parses cleanly.
+    let mut r4_h2 = String::from("f :: multi\n    | 0 -> 1\n");
+    for _ in 0..5000 {
+        r4_h2.push_str("    #_\n");
+    }
+    for _ in 0..5000 {
+        r4_h2.push_str("    |\n");
+    }
+    r4_h2.push_str("    | 1 -> 2\n");
+    let t2 = std::time::Instant::now();
+    for recite in [false, true] {
+        let opts = FormatOptions {
+            multi_recite_name: recite,
+        };
+        let f1 = format_source_with_options(&r4_h2, opts).expect("R4-A-HIGH-2 format pass 1");
+        let f2 = format_source_with_options(&f1, opts).expect("R4-A-HIGH-2 format pass 2");
+        assert_eq!(f1, f2, "R4-A-HIGH-2 non-idempotent (recite={recite})");
+        parse_syntax(Source::named(&f1, "r4_h2_fmt.kk")).expect("R4-A-HIGH-2 re-parse");
+    }
+    assert!(
+        t2.elapsed() < std::time::Duration::from_secs(4),
+        "R4-A-HIGH-2 5,000 chained discards took {:?}",
+        t2.elapsed()
+    );
+
+    // R4-A-HIGH-2 (part 2): unclosed EOF `#_` / `do` chains must cache all pending
+    // entries on EOF without dropping `do_stack` or `discard_stack` entries.
+    let mut r4_h2_eof = String::from("if false do 0 else if ");
+    for _ in 0..3000 {
+        r4_h2_eof.push_str("#_ ");
+    }
+    let t2_eof = std::time::Instant::now();
+    assert!(
+        !is_balanced_input(&r4_h2_eof),
+        "unclosed else-if EOF discard chain must report unbalanced"
+    );
+    assert!(
+        t2_eof.elapsed() < std::time::Duration::from_secs(2),
+        "R4-A-HIGH-2 EOF discard chain took {:?}",
+        t2_eof.elapsed()
+    );
+
+    // R4-A-HIGH-4 & R4-B-MED-2: single-pass O(N) `precompute_cond_is_form` and
+    // O(1) `handle_before_with_indices` across 3,000 `if match cond`, 3,000
+    // `handle match cond`, and 2,000 `match` + 2,000 `cond` under `handle`.
+    let r4_h4_if = format!(
+        "cond = true\n{}\n",
+        vec!["if match cond do | true -> true | false -> false end do 1 else 0 end"; 3000]
+            .join(" + ")
+    );
+    let r4_h4_handle = format!(
+        "cond = true\nhandle\n    {}\nwith do\n    | _ -> 0\nend\n",
+        vec!["match cond do | true -> 1 | false -> 0 end"; 3000].join(" + ")
+    );
+    let mut r4_med2 = String::from("cond = true\nhandle\n    ");
+    for _ in 0..2000 {
+        r4_med2.push_str("match ");
+    }
+    r4_med2.push_str("cond ");
+    for _ in 0..2000 {
+        r4_med2.push_str("do | _ -> 1 end ");
+    }
+    r4_med2.push_str("\nwith do\n    | _ -> 0\nend\n");
+    let t4 = std::time::Instant::now();
+    for (label, code) in [
+        ("if-match-cond-3000", &r4_h4_if),
+        ("handle-match-cond-3000", &r4_h4_handle),
+        ("handle-nested-match-cond-2000", &r4_med2),
+    ] {
+        let f1 = format_source(code).unwrap_or_else(|e| panic!("{label}: format failed: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label}: reformat failed: {e}"));
+        assert_eq!(f1, f2, "{label}: non-idempotent");
+    }
+    assert!(
+        t4.elapsed() < std::time::Duration::from_secs(5),
+        "R4-A-HIGH-4 / R4-B-MED-2 format perf took {:?}",
+        t4.elapsed()
+    );
+
+    // R4-A-HIGH-6: macro-expanded list `[comment 0, match cond ..., (3,000x)]`
+    // and flat 3,000-element tuple `(comment 0, match cond ..., (3,000x))`
+    // (where `trees[0]` carries synthetic `macro_origin`) must hit
+    // `match_owner_cache` via monotonic `cur_slice_id` in O(N).
+    let mut r4_h6_list = String::from("cond = true\n[comment 0");
+    for _ in 0..3000 {
+        r4_h6_list.push_str(", match cond do | true -> () | false -> () end");
+    }
+    r4_h6_list.push_str("]\n");
+    let mut r4_h6_tuple = String::from("cond = true\n(comment 0");
+    for _ in 0..3000 {
+        r4_h6_tuple.push_str(", match cond do | true -> 1 | false -> 0 end");
+    }
+    r4_h6_tuple.push_str(")\n");
+    let t6 = std::time::Instant::now();
+    host.check_str(&r4_h6_list)
+        .expect("R4-A-HIGH-6 comma list check");
+    host.check_str(&r4_h6_tuple)
+        .expect("R4-A-HIGH-6 macro-expanded 3,000-tuple check");
+    assert!(
+        t6.elapsed() < std::time::Duration::from_secs(5),
+        "R4-A-HIGH-6 macro-expanded slice parse took {:?}",
+        t6.elapsed()
+    );
+
+    // R4-A-HIGH-7: 5,000 `x :: Int` + `x :: Int + 1` + 5,000 `x :: Int` + `x :: multi`
+    // must run in strictly O(N) via `all_stacked_sigs_valid` bounded by `m_idx`.
+    let mut r4_h7 = String::new();
+    for _ in 0..5000 {
+        r4_h7.push_str("x :: Int\n");
+    }
+    r4_h7.push_str("x :: Int + 1\n");
+    for _ in 0..5000 {
+        r4_h7.push_str("x :: Int\n");
+    }
+    r4_h7.push_str("x :: multi\n    | 0 -> 1\n");
+    let t7 = std::time::Instant::now();
+    let err7 = parse_syntax(Source::named(&r4_h7, "r4_h7.kk"))
+        .expect_err("R4-A-HIGH-7 must reject stacked sigs before multi")
+        .to_string();
+    assert!(
+        err7.contains("Cannot combine `multi` with stacked overload signatures"),
+        "unexpected R4-A-HIGH-7 diagnostic: {err7}"
+    );
+    assert!(
+        t7.elapsed() < std::time::Duration::from_secs(3),
+        "R4-A-HIGH-7 10,000 sig lines took {:?}",
+        t7.elapsed()
+    );
+
+    // R4-A-HIGH-8: 10,000x `if comment + ` AND 3,000-element list of
+    // `if some-pipe cond do | x -> Some x end == Some true do 1 else 0 end`.
+    let mut r4_h8_default = String::with_capacity(13 * 10_000 + 2);
+    for _ in 0..10_000 {
+        r4_h8_default.push_str("if comment + ");
+    }
+    r4_h8_default.push('\n');
+    let mut r4_h8_list = String::from("cond = Some true\n[");
+    for i in 0..3000 {
+        if i > 0 {
+            r4_h8_list.push_str(", ");
+        }
+        r4_h8_list.push_str("if some-pipe cond do | x -> Some x end == Some true do 1 else 0 end");
+    }
+    r4_h8_list.push_str("]\n");
+    let t8 = std::time::Instant::now();
+    assert!(
+        host.check_str(&r4_h8_default).is_err(),
+        "R4-A-HIGH-8 10,000x `if comment + ` must reject cleanly"
+    );
+    // All 3,000 elements must expand and parse in strictly O(N) time (no syntax/parse
+    // failure; if the typechecker's per-module complexity cap triggers after expansion,
+    // verify the full 3,000-element list finishes within the O(N) time budget AND verify
+    // a 500-element slice passes full typechecking cleanly).
+    if let Err(err) = host.check_str(&r4_h8_list) {
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Type resolution exceeded maximum complexity limit"),
+            "R4-A-HIGH-8 3,000-element list failed before typechecking: {msg}"
+        );
+    }
+    let mut r4_h8_list_small = String::from("cond = Some true\n[");
+    for i in 0..500 {
+        if i > 0 {
+            r4_h8_list_small.push_str(", ");
+        }
+        r4_h8_list_small
+            .push_str("if some-pipe cond do | x -> Some x end == Some true do 1 else 0 end");
+    }
+    r4_h8_list_small.push_str("]\n");
+    host.check_str(&r4_h8_list_small)
+        .expect("R4-A-HIGH-8 500-element some-pipe list must typecheck cleanly");
+    assert!(
+        t8.elapsed() < std::time::Duration::from_secs(5),
+        "R4-A-HIGH-8 expand perf took {:?}",
+        t8.elapsed()
+    );
+}
+
+#[test]
+fn wave13b15_audit_r4_correctness_regressions() {
+    use kikkoscript::{
+        check_lex, check_read,
+        inspect::{analyze_document, byte_to_utf16_line_col, OccurrenceRole},
+        is_balanced_input, parse_syntax,
+    };
+
+    let mut host = Host::new();
+
+    // R4-B-HIGH-3: tentative-bar `match` and `grammar` / `actions` owners in
+    // `DoEndElseTracker` (both construct forms and variable uses).
+    let r4_b_h3_cases: &[(&str, &str, i64)] = &[
+        (
+            "else-if-match-cond-var",
+            "cond = true\nif false do 1 else if match cond do | true -> true | false -> false end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-match-cond-do",
+            "if false do 1 else if match cond do | true -> 1 | else -> 0 end do | 1 -> true | _ -> false end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-nested-match-match-cond-var",
+            "cond = true\nif false do 1 else if match match cond do | true -> true | false -> false end do | true -> true | false -> false end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-if-match-cond-var",
+            "cond = true\nif false do 1 else if if match cond do | true -> true | false -> false end do 10 else 20 end == 10 do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-grammar-expr",
+            "if false do 1 else if is-some (grammar-parse (grammar do token a { 'a' } end) \"a\" \"a\") do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-grammar-unparen-after-arrow",
+            "if false do 1 else if (x -> grammar do token a { 'a' } end) 0 |> (g -> is-some (grammar-parse g \"a\" \"a\")) do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-grammar-unparen-lambda",
+            "run-g = f -> is-some (grammar-parse (f 0) \"a\" \"a\")\nif false do 1 else if run-g (x -> grammar do token a { 'a' } end) do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-grammar-direct-do-eq",
+            "grammar = n -> n\nif false do 1 else if grammar do 1 end == 1 do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-grammar-named-do-eq",
+            "grammar = a -> b -> a + b\ng = 1\nif false do 1 else if grammar g do 1 end == 2 do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-grammar-var-eq",
+            "grammar = 1\ng = 1\nif false do 1 else if grammar == g do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-grammar-var-bool",
+            "grammar = true\nif false do 1 else if grammar do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-actions-expr",
+            "grammar G do\n    token top { 'a' }\nend\nif false do 1 else if (actions Eval for G do\n    top = ctx -> 1\nend) == () do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-actions-in-cond-branch",
+            "grammar G do\n    token top { 'a' }\nend\nif false do 1 else if if true do\n    actions Eval for G do\n        top = ctx -> 1\n    end\nelse\n    ()\nend == () do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-actions-var-eq",
+            "actions = 1\na = 1\nif false do 1 else if actions == a do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-actions-var-bool",
+            "actions = true\nif false do 1 else if actions do 2 else 3 end\n",
+            2,
+        ),
+    ];
+    for &(label, src, expected) in r4_b_h3_cases {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: non-idempotent:\n{fmt1}");
+        let val2: i64 = host
+            .eval_str_as(&fmt1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{fmt1}\nerr: {e}"));
+        assert_eq!(val2, expected, "{label}: post-fmt eval mismatch");
+    }
+
+    // R4-B-HIGH-3 syntax/balance/format coverage for unparenthesized `grammar` and
+    // `actions` headers directly at depth 0 of `else if` conditions.
+    let r4_b_h3_unparen_syntax: &[(&str, &str)] = &[
+        (
+            "else-if-unparen-grammar-after-arrow",
+            "if false do 1 else if x -> grammar do\n    token a { 'a' }\nend do 2 else 3 end\n",
+        ),
+        (
+            "else-if-unparen-actions-after-arrow",
+            "grammar G do\n    token top { 'a' }\nend\nif false do 1 else if x -> actions Eval for G do\n    top = ctx -> 1\nend do 2 else 3 end\n",
+        ),
+    ];
+    for &(label, src) in r4_b_h3_unparen_syntax {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        parse_syntax(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: parse failed: {e}"));
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: non-idempotent:\n{fmt1}");
+        parse_syntax(Source::named(&fmt1, label))
+            .unwrap_or_else(|e| panic!("{label}: post-fmt parse failed:\n{fmt1}\nerr: {e}"));
+    }
+    // Literal `else if grammar do ... end == g do ...` and `else if actions ... do ... end == () do ...`
+    // in `is_balanced_input` and `format_source` (both closed and unclosed forms).
+    let lit_grammar_else_if = "if false do\n    1\nelse if grammar do\n    token a { 'a' }\nend == g do\n    2\nelse\n    3\nend\n";
+    assert!(is_balanced_input(lit_grammar_else_if));
+    assert!(!is_balanced_input(
+        "if false do 1 else if grammar do token a { 'a' } end == g do 2"
+    ));
+    assert_eq!(
+        format_source(lit_grammar_else_if).expect("format literal grammar else-if"),
+        lit_grammar_else_if
+    );
+    let lit_actions_else_if = "if false do\n    1\nelse if actions Eval for G do\n    top = ctx -> 1\nend == () do\n    2\nelse\n    3\nend\n";
+    assert!(is_balanced_input(lit_actions_else_if));
+    assert!(!is_balanced_input(
+        "if false do 1 else if actions Eval for G do top = ctx -> 1 end == () do 2"
+    ));
+    assert_eq!(
+        format_source(lit_actions_else_if).expect("format literal actions else-if"),
+        lit_actions_else_if
+    );
+
+    // R4-A-HIGH-3: `/regex/` inside delimiters and spaced `#_ ..` inside `else if` lookahead.
+    let r4_a_h3_cases: &[(&str, &str, i64)] = &[
+        (
+            "else-if-cond-discard-regex-delim",
+            "if false do 1 else if cond do #_ (/\\)/) | true -> true | else -> false end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-cond-discard-regex-charclass-delim",
+            "if false do 1 else if cond do #_ (/<[)]>/) | true -> true | else -> false end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-some-pipe-regex-delim",
+            "cond = Some 1\nif false do 1 else if some-pipe cond do | x -> Some x end == Some 1 and (\")\" ~~ (/\\)/)) do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-cond-discard-spaced-dots",
+            "if false do 1 else if cond do #_ .. | true -> true | else -> false end do 2 else 3 end\n",
+            2,
+        ),
+    ];
+    for &(label, src, expected) in r4_a_h3_cases {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: non-idempotent:\n{fmt1}");
+        let val2: i64 = host
+            .eval_str_as(&fmt1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{fmt1}\nerr: {e}"));
+        assert_eq!(val2, expected, "{label}: post-fmt eval mismatch");
+    }
+    // Also verify raw source scanners (`is_balanced_input`) on literal `(/)/)`.
+    let raw_unquoted_rx =
+        "if false do 1 else if cond do #_ (/)/) | true -> true | else -> false end do 2 else 3 end\n";
+    assert!(is_balanced_input(raw_unquoted_rx));
+    assert!(!is_balanced_input(
+        "if false do 1 else if cond do #_ (/)/) | true -> true | else -> false end do 2"
+    ));
+
+    // R4-A-HIGH-4 correctness: cross-comma, cross-else, and nested `match match cond`.
+    let r4_h4_fmt_cases: &[(&str, &str, i64)] = &[
+        (
+            "cross-comma-match-cond",
+            "cond = 1\np = (match cond do\n    | 1 -> 2\n    | _ -> 0\nend + match cond do\n    | 1 -> 2\n    | _ -> 0\nend, some-pipe (Some 1) do\n    | x -> Some x\nend)\nmatch p do\n    | (n, Some m) -> n + m\n    | _ -> 0\nend\n",
+            5,
+        ),
+        (
+            "cross-else-match-cond",
+            "cond = true\na = true\nr = if a do\n    match cond do\n        | true -> Some 1\n        | false -> None\n    end\nelse\n    some-pipe (Some 2) do\n        | x -> Some x\n    end\nend\nmatch r do\n    | Some v -> v\n    | None -> 0\nend\n",
+            1,
+        ),
+        (
+            "nested-match-match-cond-var",
+            "cond = 1\nmatch match cond do\n    | 1 -> 10\n    | _ -> 0\nend do\n    | 10 -> 100\n    | _ -> 0\nend\n",
+            100,
+        ),
+        (
+            "nested-match-match-cond-form",
+            "match match cond do\n    | true -> 1\n    | else -> 0\nend do\n    | 1 -> 10\n    | _ -> 0\nend do\n    | 10 -> 100\n    | _ -> 0\nend\n",
+            100,
+        ),
+    ];
+    for &(label, src, expected) in r4_h4_fmt_cases {
+        let f1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(f1, f2, "{label}: non-idempotent:\n{f1}");
+        let v1: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: orig eval failed: {e}"));
+        let v2: i64 = host
+            .eval_str_as(&f1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{f1}\nerr: {e}"));
+        assert_eq!(v1, expected, "{label}: orig eval mismatch");
+        assert_eq!(v2, expected, "{label}: post-fmt eval mismatch");
+    }
+    // Also check literal `(match cond ..., g do | x -> x end)` and cross-`else`
+    // `g do | x -> x end` formatting idempotence (neither leaks across `,` or `else`).
+    let cross_comma_g = "cond = 1\n(match cond do\n    | 1 -> 2\n    | _ -> 0\nend + match cond do\n    | 1 -> 2\n    | _ -> 0\nend, g do\n    | x -> x\nend)\n";
+    let ccg1 = format_source(cross_comma_g).expect("format cross_comma_g");
+    let ccg2 = format_source(&ccg1).expect("format cross_comma_g pass 2");
+    assert_eq!(ccg1, cross_comma_g);
+    assert_eq!(ccg1, ccg2);
+    let cross_else_g = "cond = true\nif a do\n    match cond do\n        | true -> 1\n        | false -> 0\n    end\nelse\n    g do\n        | x -> x\n    end\nend\n";
+    let ceg1 = format_source(cross_else_g).expect("format cross_else_g");
+    let ceg2 = format_source(&ceg1).expect("format cross_else_g pass 2");
+    assert_eq!(ceg1, cross_else_g);
+    assert_eq!(ceg1, ceg2);
+
+    // R4-A-HIGH-5 & R4-B-HIGH-4: `#_` discard precision and continuation-line `multi`
+    // fidelity (verify parse, eval equivalence, and format idempotence under both
+    // `multi_recite_name: false` and `true`).
+    let r4_h5_cases: &[(&str, &str, i64)] = &[
+        (
+            "trailing-discard-after-plus",
+            "x = 1 + #_ dead\n    2\nx\n",
+            3,
+        ),
+        (
+            "blank-line-after-do-discard",
+            "do #_ dead\n\n    7\nend\n",
+            7,
+        ),
+        (
+            "multi-cont-after-trailing-discard",
+            "f :: multi\n    | 0 -> 1 + #_ dead\n        2\n    | 1 -> 5\n(f 0 :: Int) + (f 1 :: Int)\n",
+            8,
+        ),
+        (
+            "multi-cont-after-if-kw",
+            "f :: multi\n    | 0 -> if\n        true do 10 else 20 end\n    | 1 -> 3\n(f 0 :: Int) + (f 1 :: Int)\n",
+            13,
+        ),
+        (
+            "multi-cont-after-if-with-second-arm",
+            "f :: multi\n    | 0 -> if\n        true do 10 else 20 end | 1 -> 3\n(f 0 :: Int) + (f 1 :: Int)\n",
+            13,
+        ),
+        (
+            "multi-cont-after-comma-pair",
+            "f :: multi\n    | 0 -> 4,\n        5\n    | 1 -> 1, 1\nmatch f 0 do | (a, b) -> (a :: Int) + (b :: Int) end + match f 1 do | (a, b) -> (a :: Int) + (b :: Int) end\n",
+            11,
+        ),
+        (
+            "multi-cont-leading-pipe",
+            "f :: multi\n    | 0 -> 4\n        |> (x -> x + 5)\n    | 1 -> 2\n(f 0 :: Int) + (f 1 :: Int)\n",
+            11,
+        ),
+        (
+            "multi-cont-after-colon-colon",
+            "f :: multi\n    | 0 -> 4 ::\n        Int\n    | 1 -> 5\n(f 0 :: Int) + (f 1 :: Int)\n",
+            9,
+        ),
+        (
+            "multi-leading-discard-header",
+            "#_ dead f :: multi\n    | 0 -> 1\n    | 1 -> 2\n(f 0 :: Int) + (f 1 :: Int)\n",
+            3,
+        ),
+        (
+            "multi-inlaid-discard-before-colon",
+            "f #_ dead :: multi\n    | 0 -> 1\n    | 1 -> 2\n(f 0 :: Int) + (f 1 :: Int)\n",
+            3,
+        ),
+        (
+            "multi-inlaid-discard-before-multi",
+            "f :: #_ dead multi\n    | 0 -> 1\n    | 1 -> 2\n(f 0 :: Int) + (f 1 :: Int)\n",
+            3,
+        ),
+        (
+            "multi-recited-inlaid-discard",
+            "f :: multi\nf #_ dead | 0 -> 1\nf | 1 -> 2\n(f 0 :: Int) + (f 1 :: Int)\n",
+            3,
+        ),
+        (
+            "multi-recited-leading-discard",
+            "f :: multi\n#_ dead f | 0 -> 1\nf | 1 -> 2\n(f 0 :: Int) + (f 1 :: Int)\n",
+            3,
+        ),
+        (
+            "multi-omitted-leading-discard",
+            "f :: multi\n    #_ dead | 0 -> 1\n    | 1 -> 2\n(f 0 :: Int) + (f 1 :: Int)\n",
+            3,
+        ),
+    ];
+    for &(label, src, expected) in r4_h5_cases {
+        let orig_val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: orig eval failed: {e}"));
+        assert_eq!(orig_val, expected, "{label}: orig eval mismatch");
+        for recite in [false, true] {
+            let opts = FormatOptions {
+                multi_recite_name: recite,
+            };
+            let fmt1 = format_source_with_options(src, opts)
+                .unwrap_or_else(|e| panic!("{label} (recite={recite}): fmt1 failed: {e}"));
+            let fmt2 = format_source_with_options(&fmt1, opts)
+                .unwrap_or_else(|e| panic!("{label} (recite={recite}): fmt2 failed: {e}"));
+            assert_eq!(
+                fmt1, fmt2,
+                "{label} (recite={recite}): non-idempotent:\n--- pass1 ---\n{fmt1}\n--- pass2 ---\n{fmt2}"
+            );
+            parse_syntax(Source::named(&fmt1, label)).unwrap_or_else(|e| {
+                panic!("{label} (recite={recite}): Parser::parse failed:\n{fmt1}\nerr: {e}")
+            });
+            let after_val: i64 = host.eval_str_as(&fmt1).unwrap_or_else(|e| {
+                panic!("{label} (recite={recite}): post-fmt eval failed:\n{fmt1}\nerr: {e}")
+            });
+            assert_eq!(
+                after_val, expected,
+                "{label} (recite={recite}): post-fmt eval mismatch"
+            );
+        }
+    }
+    // Verify trailing `#_ dead` preserves continuation indent on `x = 1 + #_ dead\n2`.
+    let trailing_disc_fmt = format_source("x = 1 + #_ dead\n2\n").expect("format trailing disc");
+    assert_eq!(trailing_disc_fmt, "x = 1 + #_dead\n    2\n");
+    // Verify blank line right after `do #_ dead` stays suppressed.
+    let do_disc_fmt = format_source("do #_ dead\n\n    7\nend\n").expect("format do disc");
+    assert_eq!(do_disc_fmt, "do #_dead\n    7\nend\n");
+
+    // R4-B-HIGH-1: upward `tentative` transfer on nested `match` pop in both
+    // `parse/control.rs::find_owner_block` and `expand.rs::find_block_terminated_end`.
+    let r4_b_h1_cases: &[(&str, &str, i64)] = &[
+        (
+            "if-match-match-cond-var",
+            "cond = true\nif match match cond do | true -> true | false -> false end do | true -> true | false -> false end do 1 else 2 end\n",
+            1,
+        ),
+        (
+            "if-match-match-cond-form",
+            "if match match cond do | true -> true | else -> false end do | true -> true | false -> false end do | true -> true | false -> false end do 1 else 2 end\n",
+            1,
+        ),
+        (
+            "match-match-match-cond-var",
+            "cond = 1\nmatch match match cond do | 1 -> 2 | _ -> 0 end do | 2 -> 3 | _ -> 0 end do | 3 -> 4 | _ -> 0 end\n",
+            4,
+        ),
+        (
+            "match-match-match-cond-form",
+            "match match match cond do | true -> 1 | else -> 0 end do | 1 -> 2 | _ -> 0 end do | 2 -> 3 | _ -> 0 end do | 3 -> 4 | _ -> 0 end\n",
+            4,
+        ),
+        (
+            "if-some-pipe-match-match-cond-var",
+            "cond = Some 1\nif some-pipe match match cond do | Some x -> Some x | None -> None end do | Some x -> Some x | None -> None end do | x -> Some (x + 1) end == Some 2 do 10 else 20 end\n",
+            10,
+        ),
+        (
+            "if-some-pipe-match-match-cond-form",
+            "if some-pipe match match cond do | true -> Some 1 | else -> None end do | Some x -> Some x | None -> None end do | Some x -> Some x | None -> None end do | x -> Some (x + 1) end == Some 2 do 10 else 20 end\n",
+            10,
+        ),
+    ];
+    for &(label, src, expected) in r4_b_h1_cases {
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+    }
+
+    // R4-B-HIGH-2: structural `if-let` / `when-match` hygiene across lambdas,
+    // `if` conditions, single-line `else`, `cond` / `match` guards, and genuine
+    // bindings named `if-let` / `when-match`.
+    let r4_b_h2_src = r#"
+record Boxed = { target :: Int }
+
+macro m-lam = [] -> quote do
+    x -> if-let Boxed { target } = x do target + 1 else 0 end
+end
+
+macro m-if-cond = [v] -> quote do
+    if if-let y = $v do y else false end do 10 else 20 end
+end
+
+macro m-else-and-guard = [flag, free, opt] -> quote do
+    a = if $flag do $free else if-let y = $opt do y else 0 end
+    b = cond do
+        | when-match Some y = $opt do $free == 77 and y > 0 else false end -> 5
+        | else -> 0
+    end
+    c = match $free do
+        | v if if-let y = $opt do v == 77 and y > 0 else false end -> 3
+        | _ -> 0
+    end
+    a + b + c
+end
+
+macro m-genuine-bind = [x] -> quote do
+    if-let :: Int = 10
+    when-match, b = (20, 30)
+    if-let + when-match + b + $x
+end
+
+target = 999
+y = 888
+b = 555
+
+r1 = (m-lam) (Some (Boxed { target = 41 }))
+r2 = m-if-cond (Some true)
+r3 = m-else-and-guard true 77 (Some 5)
+r4 = m-else-and-guard false 77 (Some 12)
+
+if-let = 777
+when-match = 666
+r5 = m-genuine-bind 5
+[r1, r2, r3, r4, r5, target, y, if-let, when-match, b]
+"#;
+    let h2_out: Vec<i64> = host
+        .eval_str_as(r4_b_h2_src)
+        .expect("R4-B-HIGH-2 structural if-let / when-match hygiene");
+    assert_eq!(h2_out, vec![42, 10, 85, 20, 65, 999, 888, 777, 666, 555]);
+
+    // R4-A-MED-1 & R4-B-MED-1: multiline `"${ ... }"` splices (both `do ... end`
+    // and semicolon-delimited `Delim::DoEnd` wrap) containing recited `multi`
+    // followed by 30 trailing tokens keep token `.span.start()` strictly monotonic
+    // so LSP `SymbolOccurrence`, hover, go-to-definition, and semantic tokens all
+    // resolve recited heads inside the interpolation cleanly.
+    for (case_name, splice_body) in [
+        (
+            "r4_med1_interp_do_multi.kk",
+            "s = \"${do\nf :: multi\nf | 0 -> 1\nf | 1 -> 2\nf 1 :: Int\nend}\"\n",
+        ),
+        (
+            "r4_med1_interp_semi_multi.kk",
+            "s = \"${\nx = 0;\nf :: multi\nf | 0 -> 1\nf | 1 -> 2\nf 1 :: Int\n}\"\n",
+        ),
+    ] {
+        let mut interp_src = String::from(splice_body);
+        for i in 0..30 {
+            interp_src.push_str(&format!("t{i} = {i}\n"));
+        }
+        let analysis = analyze_document(Source::named(&interp_src, case_name));
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{case_name}: unexpected R4-A-MED-1 diagnostics: {:?}",
+            analysis.diagnostics
+        );
+        let f_decl = analysis
+            .occurrences
+            .iter()
+            .find(|o| o.name == "f" && o.role == OccurrenceRole::Declaration)
+            .unwrap_or_else(|| {
+                panic!("{case_name}: missing declaration occurrence for `f` inside interpolation")
+            });
+        for needle in ["f | 0 -> 1", "f | 1 -> 2"] {
+            let off = interp_src.find(needle).expect("recited needle offset");
+            let (line, col) = byte_to_utf16_line_col(&interp_src, off);
+            let occ = analysis
+                .occurrence_at(line, col)
+                .unwrap_or_else(|| panic!("{case_name}: missing SymbolOccurrence at `{needle}`"));
+            assert_eq!(occ.name, "f");
+            assert_eq!(occ.key, f_decl.key, "{case_name}: key mismatch at `{needle}`");
+            assert!(
+                analysis.hover_at(line, col).is_some(),
+                "{case_name}: missing hover at `{needle}`"
+            );
+            let def = analysis
+                .definition_at(line, col)
+                .unwrap_or_else(|| panic!("{case_name}: missing go-to-definition at `{needle}`"));
+            assert_eq!(
+                def.target.start_byte, f_decl.range.start_byte,
+                "{case_name}: go-to-definition target mismatch at `{needle}`"
+            );
+        }
+        let sem_data = analysis.encode_semantic_tokens();
+        assert!(
+            !sem_data.is_empty(),
+            "{case_name}: semantic tokens must be emitted for multiline interpolation with recited multi"
+        );
+    }
+}
+
+#[test]
+fn wave13b15_audit_r5_correctness_regressions() {
+    use kikkoscript::{
+        check_lex, check_read, is_balanced_input, parse_syntax,
+    };
+
+    let mut host = Host::new();
+
+    // R5-A-CRIT-1 / R5-B-CRIT-1: complete `with_slice_scope` isolation across
+    // `parse_impl`, `parse_grammar`, `expr_in_type_mode`, and
+    // `parse_refutable_pattern_expr` (zero panics and zero cache-collision misparses).
+    // 1. Malformed pattern slice matching outer `match` slice length (Panel B repro).
+    let crit_pat_repro = "match x do | match a + 1 do | 1 -> 2 end -> 0 end + 1\n";
+    assert!(
+        parse_syntax(Source::named(crit_pat_repro, "r5_crit_pat_repro")).is_err(),
+        "malformed match inside arm pattern must return a Syntax error without panicking"
+    );
+
+    // 2. Malformed type slice inside `record` matching outer `match` slice length.
+    let crit_type_repro =
+        "match record R = { a :: match f x do | 1 -> Int end + 1 } do | _ -> 0 end\n";
+    assert!(
+        parse_syntax(Source::named(crit_type_repro, "r5_crit_type_repro")).is_err(),
+        "malformed match inside record field type must return a Syntax error without panicking"
+    );
+
+    // 3. `impl` method RHS slice matching outer `match` slice length (panic repro
+    //    where index 7 is `1`, not `Block`, AND valid-code misparse repro where
+    //    index 7 is a second `Block`).
+    let crit_impl_panic_repro =
+        "a + match impl T for Int do\n    f = match g 1 do | 1 -> 42 | _ -> 0 end + 1\nend do | _ -> 99 end\n";
+    let _ = parse_syntax(Source::named(crit_impl_panic_repro, "r5_crit_impl_panic"));
+
+    let crit_impl_misparse_repro = r#"
+trait R5Show[a] = do
+    r5-show :: a -> Int
+end
+g = n -> n
+a = 1
+_ = a + match (impl R5Show for Int do
+    r5-show = x -> match g x do | 1 -> 42 | _ -> 0 end + do 10 end
+end) do | _ -> 99 end
+r5-show 1
+"#;
+    let impl_val: i64 = host
+        .eval_str_as(crit_impl_misparse_repro)
+        .expect("impl match expression must evaluate cleanly");
+    assert_eq!(impl_val, 52);
+
+    // Direct `match ..., impl ...` on the same line so outer `match` populates
+    // `(slice_id, 11, 3) -> Some(4)` while inner `impl` method RHS has length 11
+    // with `match` at index 2 (`scrut_start = 3`, `line[4]` is `1`, not `Block`).
+    let crit_impl_direct_src = r#"
+trait R5Val[a] = do
+    r5-val :: a -> Int
+end
+g = a b -> a + b
+_ = (match 1 do | 1 -> 0 | _ -> 0 end)
+a = match 1 do | 1 -> 0 | _ -> 0 end, impl R5Val for Int do
+    r5-val = match g 1 2 + 3 + 4 do | 10 -> (n -> n + 40) | _ -> (n -> n) end
+end
+r5-val 2
+"#;
+    let impl_direct_val: i64 = host
+        .eval_str_as(crit_impl_direct_src)
+        .expect("impl method RHS must not collide with outer match_owner_cache entry");
+    assert_eq!(impl_direct_val, 42);
+
+    // Same-length collision where `line[6]` inside `impl` is a real expression
+    // `Block` (`do 2 end`) while `line[12]` is the actual `match` arms `Block`
+    // (before fix: silent misparse using `Some(6)` instead of `Some(12)`).
+    let crit_impl_two_blocks = r#"
+trait R5Two[a] = do
+    r5-two :: a -> Int
+end
+f = n -> n
+g = n -> n
+a = match 1 + 0 do | 1 -> 0 | _ -> 0 end, impl R5Two for Int do
+    r5-two = match f 1 + do 2 end + g 3 + 4 do | 10 -> (n -> n + 15) | _ -> (n -> n) end
+end
+r5-two 3
+"#;
+    let impl_two_val: i64 = host
+        .eval_str_as(crit_impl_two_blocks)
+        .expect("impl method with expression block at colliding index must not misparse");
+    assert_eq!(impl_two_val, 18);
+
+    // 4. `grammar` `.. <expr>` spread slice matching outer `match` slice length
+    //    (outer len 8, `scrut_start = 2`, cached `(id, 8, 2) -> Some(3)`, while
+    //    inner `.. match 1 + 2 + 3 do ... end` has len 8, `scrut_start = 2`,
+    //    `toks[3]` is `+`).
+    let crit_grammar_panic_repro =
+        "f match 1 do | 1 -> 0 | _ -> 0 end, grammar G do\n    .. match 1 + 2 + 3 do | 6 -> g | _ -> g end\n    token a { 'a' }\nend\n";
+    let _ = parse_syntax(Source::named(
+        crit_grammar_panic_repro,
+        "r5_crit_grammar_panic",
+    ));
+
+    let crit_grammar_valid_repro = r#"
+base-g = grammar do
+    token a { 'a' }
+end
+f = x -> x
+_ = f match 1 do | 1 -> 0 | _ -> 0 end, grammar R5Sub do
+    .. match 1 + 2 + 3 do | 6 -> base-g | _ -> base-g end
+    token b { 'b' }
+end
+if is-some (grammar-parse R5Sub "a" "a") do 1 else 0 end
+"#;
+    let gram_val: i64 = host
+        .eval_str_as(crit_grammar_valid_repro)
+        .expect("grammar spread match with colliding slice len must parse and evaluate cleanly");
+    assert_eq!(gram_val, 1);
+
+    // Valid-code misparse collision in anonymous `grammar do .. match ... end`:
+    // outer len 9, `match` at 1 (`scrut_start = 2`, cached `(id, 9, 2) -> Some(5)`),
+    // inner `.. match 1 + 2 + do 3 end + 4 do ... end` has `Block1` at index 5 and
+    // actual arms `Block2` at index 8.
+    let crit_grammar_two_blocks = r#"
+base-g = grammar do
+    token a { 'a' }
+end
+f = x -> x
+pair = f match 1 + 2 do | 3 -> 0 | _ -> 0 end, grammar do
+    .. match 1 + 2 + do 3 end + 4 do | 10 -> base-g | _ -> base-g end
+    token b { 'b' }
+end
+res = match pair do
+    | (_, g) -> is-some (grammar-parse g "a" "a")
+end
+if res do 1 else 0 end
+"#;
+    let gram_two_val: i64 = host
+        .eval_str_as(crit_grammar_two_blocks)
+        .expect("grammar spread match with expression block at colliding index must not misparse");
+    assert_eq!(gram_two_val, 1);
+
+    // R5-A-HIGH-1: `GrammarHeader` balance + semantics in `else if` conditions.
+    let r5_a_h1_eval: &[(&str, &str, i64)] = &[
+        (
+            "else-if-if-grammar-var",
+            "grammar = true\nif false do 1 else if if grammar do true else false end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-if-grammar-var-cmp",
+            "grammar = true\nif false do 1 else if if grammar do 2 else 0 end == 2 do 3 else 4 end\n",
+            3,
+        ),
+        (
+            "else-if-grammar-literal-parse",
+            "if false do 1 else if is-some (grammar-parse (grammar do token a { 'a' } end) \"a\" \"a\") do 2 else 3 end\n",
+            2,
+        ),
+    ];
+    for &(label, src, expected) in r5_a_h1_eval {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: non-idempotent:\n{fmt1}");
+        let val2: i64 = host
+            .eval_str_as(&fmt1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed: {e}"));
+        assert_eq!(val2, expected, "{label}: post-fmt eval mismatch");
+    }
+    let lit_if_grammar = "if false do 1 else if if grammar do 2 end do 3 end\n";
+    assert!(is_balanced_input(lit_if_grammar));
+    assert!(!is_balanced_input(
+        "if false do 1 else if if grammar do 2 end do 3"
+    ));
+    let lit_grammar_eq = "if false do\n    1\nelse if grammar do\n    token a { 'a' }\nend == g do\n    2\nelse\n    3\nend\n";
+    assert!(is_balanced_input(lit_grammar_eq));
+    assert_eq!(
+        format_source(lit_grammar_eq).expect("format literal grammar eq"),
+        lit_grammar_eq
+    );
+
+    // R5-B-HIGH-2: `BarBodyMode::Disallow { tentative }` and upward transfer on
+    // `!next_is_bar` across `if`, `some-pipe`, and `when-pipe`.
+    let r5_b_h2_eval: &[(&str, &str, i64)] = &[
+        (
+            "else-if-if-when-pipe-cond-var",
+            "cond = true\nif false do 1 else if if when-pipe cond do | true -> (b -> b) end do true else false end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-if-when-pipe-cond-form",
+            "if false do 1 else if if when-pipe cond do | true -> true | else -> false end do | true -> (b -> b) end do true else false end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-when-pipe-when-pipe-cond-var",
+            "cond = true\nif false do 1 else if when-pipe when-pipe cond do | true -> (b -> b) end do true -> (b -> b) end do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "else-if-if-some-pipe-eq-cond-var",
+            "cond = Some true\nif false do 1 else if if some-pipe cond do | b -> Some b end == Some true do true else false end do 2 else 3 end\n",
+            2,
+        ),
+    ];
+    for &(label, src, expected) in r5_b_h2_eval {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: non-idempotent:\n{fmt1}");
+        let val2: i64 = host
+            .eval_str_as(&fmt1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed: {e}"));
+        assert_eq!(val2, expected, "{label}: post-fmt eval mismatch");
+    }
+    // Literal Panel B R5-B-HIGH-2 syntax/balance/format repros.
+    for (label, src) in [
+        (
+            "r5-b-h2-lit-if-some-pipe",
+            "if false do 1 else if if some-pipe cond do | Some b -> b | None -> false end do true else false end do 2 else 3 end\n",
+        ),
+        (
+            "r5-b-h2-lit-when-pipe-some-pipe",
+            "if false do 1 else if when-pipe some-pipe cond do | Some b -> b | None -> false end do true end do 2 else 3 end\n",
+        ),
+    ] {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: non-idempotent:\n{fmt1}");
+    }
+
+    // R5-A-MED-1: `#_ ++1`, `#_ --1`, `#_ +/abc/` in raw source discard scanner.
+    let r5_a_m1_cases: &[(&str, &str, i64)] = &[
+        (
+            "discard-plus-plus-before-do",
+            "if false do 1 else if true #_ ++do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "discard-minus-minus-before-do",
+            "if false do 1 else if true #_ --do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "discard-plus-slash-before-do",
+            "if false do 1 else if true #_ +/do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "discard-plus-plus-num",
+            "if false do 1 else if #_ ++1 == 1 do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "discard-minus-minus-num",
+            "if false do 1 else if #_ --1 == 1 do 2 else 3 end\n",
+            2,
+        ),
+    ];
+    for &(label, src, expected) in r5_a_m1_cases {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+    }
+    assert!(is_balanced_input(
+        "if false do 1 else if cond do #_ +/abc/ | true -> true | else -> false end do 2 else 3 end\n"
+    ));
+
+    // R5-B-HIGH-1: asymmetric `Disallow + tentative` finalization on `is_bar`
+    // across all 4 owner-stack engines AND `reserve_outer_block` bar swallow fix.
+    let r5_b_h1_cases: &[(&str, &str, i64)] = &[
+        (
+            "match-if-when-pipe-cond-var",
+            "cond = true\nmatch if when-pipe cond do | true -> (b -> b) end do true else false end do | true -> 10 | false -> 20 end\n",
+            10,
+        ),
+        (
+            "match-if-when-pipe-cond-form",
+            "match if when-pipe cond do | true -> true | else -> false end do | true -> (b -> b) end do true else false end do | true -> 10 | false -> 20 end\n",
+            10,
+        ),
+        (
+            "match-if-when-pipe-when-pipe-cond-var",
+            "cond = true\nmatch if when-pipe when-pipe cond do | true -> (b -> b) end do true -> (b -> b) end do true else false end do | true -> 10 | false -> 20 end\n",
+            10,
+        ),
+        (
+            "if-match-if-when-pipe-cond-var",
+            "cond = true\nif match if when-pipe cond do | true -> (b -> b) end do true else false end do | true -> true | false -> false end do 42 else 0 end\n",
+            42,
+        ),
+    ];
+    for &(label, src, expected) in r5_b_h1_cases {
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+        let fmt1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let fmt2 = format_source(&fmt1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(fmt1, fmt2, "{label}: non-idempotent:\n{fmt1}");
+        let val2: i64 = host
+            .eval_str_as(&fmt1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{fmt1}\nerr: {e}"));
+        assert_eq!(val2, expected, "{label}: post-fmt eval mismatch");
+    }
+    // Also exercise `cond_scan_on_block` inside a macro `quote do ... end` for
+    // `match if when-pipe cond do | ... end do ... end do | ... end`.
+    let r5_b_h1_macro = r#"
+macro m-r5-h1 = [c] -> quote do
+    match if when-pipe cond do | true -> $c | else -> false end do | true -> (b -> b) end do
+        true
+    else
+        false
+    end do
+        | true -> 77
+        | false -> 0
+    end
+end
+m-r5-h1 true
+"#;
+    let h1_macro_val: i64 = host
+        .eval_str_as(r5_b_h1_macro)
+        .expect("R5-B-HIGH-1 macro cond_scan_on_block eval");
+    assert_eq!(h1_macro_val, 77);
+
+    // R5-A-HIGH-2 & R5-B-MED-2: `#_` discard isolation in `format_tokens`,
+    // `build_open_to_close_map`, and `precompute_cond_is_form`, plus `grammar`
+    // in `precompute_cond_is_form` and `update_do_owners_for_token`.
+    let r5_a_h2_cases: &[(&str, &str, i64)] = &[
+        (
+            "else-discard-group-if",
+            "a = false\nb = true\nif a do\n    1\nelse #_ (foo) if b do\n    2\nelse\n    3\nend\n",
+            2,
+        ),
+        (
+            "else-if-discard-match",
+            "if false do\n    1\nelse if true #_ match do\n    2\nelse\n    3\nend\n",
+            2,
+        ),
+        (
+            "else-if-discard-grammar",
+            "if false do\n    1\nelse if true #_ grammar do\n    2\nelse\n    3\nend\n",
+            2,
+        ),
+        (
+            "match-discard-do-block",
+            "x = 1\nmatch #_ do 99 end x do\n    | 1 -> 42\n    | _ -> 0\nend\n",
+            42,
+        ),
+        (
+            "discard-match-before-cond-form",
+            "#_ match cond do\n    | true -> 19\n    | else -> 0\nend\n",
+            19,
+        ),
+        (
+            "discard-do-with-inner-else-if",
+            "#_ do\n    if true do\n        1\n    else if false do\n        2\n    else\n        3\n    end\nend\n88\n",
+            88,
+        ),
+    ];
+    for &(label, src, expected) in r5_a_h2_cases {
+        let v1: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: orig eval failed: {e}"));
+        assert_eq!(v1, expected, "{label}: orig eval mismatch");
+        let f1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(f1, f2, "{label}: non-idempotent:\n{f1}");
+        let v2: i64 = host
+            .eval_str_as(&f1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{f1}\nerr: {e}"));
+        assert_eq!(v2, expected, "{label}: post-fmt eval mismatch");
+    }
+    // Verify `#_ match cond do | true -> 19 | else -> 0 end` formats `cond` arms
+    // at match-arm indent (NOT broken by the discarded `match`).
+    let disc_match_cond = format_source("#_ match cond do\n| true -> 19\n| else -> 0\nend\n")
+        .expect("format discarded match before cond");
+    assert_eq!(
+        disc_match_cond,
+        "#_match cond do\n    | true -> 19\n    | else -> 0\nend\n"
+    );
+
+    // R5-B-MED-2: `some-pipe grammar do it end + cond do | true -> 9 end` must
+    // treat `grammar` as a variable completing `some-pipe` so `cond` is a genuine
+    // `cond` form.
+    let r5_b_m2_src = "some-pipe grammar do\n    it\nend + cond do\n    | true -> 9\n    | else -> 0\nend\n";
+    let r5_b_m2_f1 = format_source(r5_b_m2_src).expect("format some-pipe grammar + cond");
+    let r5_b_m2_f2 = format_source(&r5_b_m2_f1).expect("format some-pipe grammar + cond pass 2");
+    assert_eq!(r5_b_m2_f1, r5_b_m2_src);
+    assert_eq!(r5_b_m2_f1, r5_b_m2_f2);
+    let r5_b_m2_eval = "grammar = 1\nwhen-pipe grammar do true -> (x -> x + 1) end + cond do\n    | true -> 9\n    | else -> 0\nend\n";
+    let m2_val: i64 = host
+        .eval_str_as(r5_b_m2_eval)
+        .expect("when-pipe grammar var + cond eval");
+    assert_eq!(m2_val, 11);
+    let m2_f1 = format_source(r5_b_m2_eval).expect("format when-pipe grammar var + cond");
+    assert_eq!(
+        format_source(&m2_f1).expect("format when-pipe grammar var + cond pass 2"),
+        m2_f1
+    );
+
+    // R5-B-MED-1: line-start semantic `;` canonicalizes idempotently to trailing
+    // `;` on the previous statement, preserving exact evaluation semantics.
+    let r5_b_m1_cases: &[(&str, &str, &str, i64)] = &[
+        (
+            "line-start-semi-same-line",
+            "f x = 1\n; f x = 2\nf 0\n",
+            "f x = 1;\nf x = 2\nf 0\n",
+            2,
+        ),
+        (
+            "line-start-semi-own-line",
+            "f x = 1\n;\nf x = 2\nf 0\n",
+            "f x = 1;\nf x = 2\nf 0\n",
+            2,
+        ),
+        (
+            "line-start-semi-after-inline-comment",
+            "f x = 1 ;; note\n; f x = 2\nf 0\n",
+            "f x = 1; ;; note\nf x = 2\nf 0\n",
+            2,
+        ),
+        (
+            "line-start-semi-after-intervening-comment",
+            "f x = 1\n;; mid\n; f x = 2\nf 0\n",
+            "f x = 1;\n;; mid\nf x = 2\nf 0\n",
+            2,
+        ),
+        (
+            "line-start-semi-inside-do",
+            "do\n    f x = 1\n    ; f x = 2\n    f 0\nend\n",
+            "do\n    f x = 1;\n    f x = 2\n    f 0\nend\n",
+            2,
+        ),
+        (
+            "line-start-semi-after-multi",
+            "f :: multi\n    | 0 -> 1\n; f x = 2\nf 0\n",
+            "f :: multi\n    | 0 -> 1;\nf x = 2\nf 0\n",
+            2,
+        ),
+    ];
+    for &(label, src, expected_fmt, expected_val) in r5_b_m1_cases {
+        let v1: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: orig eval failed: {e}"));
+        assert_eq!(v1, expected_val, "{label}: orig eval mismatch");
+        let f1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        assert_eq!(f1, expected_fmt, "{label}: formatted output mismatch");
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(f1, f2, "{label}: non-idempotent:\n{f1}");
+        let v2: i64 = host
+            .eval_str_as(&f1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{f1}\nerr: {e}"));
+        assert_eq!(v2, expected_val, "{label}: post-fmt eval mismatch");
+    }
+
+    // R5-B-LOW-2: leading `->` after `multi` does NOT continue the `multi`
+    // clause and formats at indent level 0.
+    let r5_b_l2_src = "f :: multi\n| 0 -> 1\n-> 42\n";
+    let r5_b_l2_fmt = format_source(r5_b_l2_src).expect("format leading arrow after multi");
+    assert_eq!(r5_b_l2_fmt, "f :: multi\n    | 0 -> 1\n-> 42\n");
+    assert_eq!(
+        format_source(&r5_b_l2_fmt).expect("format leading arrow pass 2"),
+        r5_b_l2_fmt
+    );
+
+    // R5-A-MED-2: `propagate_block_end_cache` must not poison the unreserved
+    // (`reserve_outer_block = false`) cache entry when a reserved call stops at `,`.
+    let r5_a_m2_src = r#"
+cond = Some 1
+p = (if some-pipe cond do | x -> Some x end == Some 1 do 10 else 0 end, some-pipe cond do | x -> Some (x + 2) end)
+match p do
+    | (a, Some b) -> a + b
+    | _ -> 0
+end
+"#;
+    let a_m2_val: i64 = host
+        .eval_str_as(r5_a_m2_src)
+        .expect("R5-A-MED-2 reserved comma cache isolation eval");
+    assert_eq!(a_m2_val, 13);
+
+    // R5-B-HIGH-3: `raw_find_cond_block_indices` and `find_cond_block_indices`
+    // truncate satisfied tentative owners on `,`, `=`, `->`, and `else`.
+    let r5_b_h3_src = r#"
+macro m-r5-h3 = [c] -> quote do
+    pair = (match cond do | true -> 1 | false -> 2 end, cond do | true -> 10 | else -> 20 end)
+    branch = if $c do match cond do | true -> 3 | false -> 4 end else cond do | true -> 30 | else -> 40 end end
+    lam = (x -> match cond do | true -> x | false -> 0 end) 5
+    match pair do | (a, b) -> a + b + branch + lam end
+end
+cond = true
+direct_pair = (match cond do | true -> 1 | false -> 2 end, cond do | true -> 10 | else -> 20 end)
+direct_branch = if false do match cond do | true -> 3 | false -> 4 end else cond do | true -> 30 | else -> 40 end end
+match direct_pair do | (a, b) -> a + b + direct_branch + (m-r5-h3 false) end
+"#;
+    let b_h3_val: i64 = host
+        .eval_str_as(r5_b_h3_src)
+        .expect("R5-B-HIGH-3 cond block boundary truncation eval");
+    assert_eq!(b_h3_val, 1 + 10 + 30 + (1 + 10 + 30 + 5));
+
+    // R5-B-HIGH-4: `split_arm_ranges` and `split_raw_arm_ranges` do not split
+    // on `|` inside `if-let` / `when-match` or-patterns in arm bodies.
+    let r5_b_h4_src = r#"
+type R5Bit = | R5Zero | R5One
+macro m-r5-h4 = [x, b, y] -> quote do
+    match $x do
+        | 1 -> if-let R5Zero | R5One = $b do 10 else 20 end | 2 -> when-match Some 3 | Some 4 = $y do 30 else 40 end
+        | _ -> 0
+    end
+end
+direct = match 1 do
+    | 1 -> if-let R5Zero | R5One = Some R5One do 10 else 20 end | 2 -> 99
+    | _ -> 0
+end
+direct + (m-r5-h4 1 (Some R5Zero) None) + (m-r5-h4 2 None (Some 4)) + (m-r5-h4 2 None (Some 9))
+"#;
+    let b_h4_val: i64 = host
+        .eval_str_as(r5_b_h4_src)
+        .expect("R5-B-HIGH-4 or-pattern inside if-let/when-match in match arm body");
+    assert_eq!(b_h4_val, 10 + 10 + 30 + 40);
+
+    // R5-B-HIGH-5: `collect_seq_pattern_ranges` collects lambda patterns after
+    // conditional-bind body blocks across `|>`, `|?>`, `,`, `else`, `=`, `:=`.
+    let r5_b_h5_src = r#"
+record R5Box = { target :: Int }
+
+macro m-r5-h5 = [opt, boxed] -> quote do
+    a = if-let x = $opt do x else 0 end |> y -> y + 1
+    b = when-match Some x = $boxed do x else R5Box { target = 0 } end |> R5Box { target } -> target + 2
+    p = (if-let x = $opt do x else 0 end, y -> y + 3)
+    c = match p do | (v, f) -> f v end
+    a + b + c
+end
+
+y = 999
+target = 888
+r = m-r5-h5 (Some 10) (Some (R5Box { target = 20 }))
+[r, y, target]
+"#;
+    let b_h5_val: Vec<i64> = host
+        .eval_str_as(r5_b_h5_src)
+        .expect("R5-B-HIGH-5 hygiene for lambdas after conditional-bind block");
+    assert_eq!(b_h5_val, vec![11 + 22 + 13, 999, 888]);
+
+    // R5-B-LOW-1: `extract_line_binding_shadows` passes `&tokens[..=eq_idx]` so
+    // `if-let` / `when-match` conditional binds do not shadow user bindings and
+    // genuine `if-let = ...` bindings DO shadow the macro in subsequent lines.
+    let r5_b_l1_src = r#"
+do
+    if-let = 55
+    x = if-let + 1
+    x
+end + do
+    if-let v = Some 7 do v else 0 end
+end
+"#;
+    let b_l1_val: i64 = host
+        .eval_str_as(r5_b_l1_src)
+        .expect("R5-B-LOW-1 extract_line_binding_shadows eval");
+    assert_eq!(b_l1_val, 63);
+}
+
+#[test]
+fn wave13b15_audit_r5_linear_perf_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input};
+
+    let mut host = Host::new();
+
+    // R5-A-HIGH-1: 5,000x `grammar do end` in `else if` (both direct and under
+    // `handle ... with`) must remain strictly O(N) across balance, lex, read,
+    // and format.
+    let mut gram_direct = String::from("if false do 1 else if ");
+    for i in 0..5_000 {
+        if i > 0 {
+            gram_direct.push_str(" + ");
+        }
+        gram_direct.push_str("grammar do end");
+    }
+    gram_direct.push_str(" do 2 end\n");
+
+    let t1 = std::time::Instant::now();
+    assert!(is_balanced_input(&gram_direct));
+    check_lex(Source::named(&gram_direct, "r5_a_h1_direct"))
+        .expect("R5-A-HIGH-1 direct 5k grammar lex");
+    check_read(Source::named(&gram_direct, "r5_a_h1_direct"))
+        .expect("R5-A-HIGH-1 direct 5k grammar read");
+    let _ = format_source(&gram_direct).expect("R5-A-HIGH-1 direct 5k grammar format");
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(5),
+        "R5-A-HIGH-1 direct 5k grammar took {:?}",
+        t1.elapsed()
+    );
+
+    let mut gram_handle = String::from("if false do 1 else if handle ");
+    for i in 0..5_000 {
+        if i > 0 {
+            gram_handle.push_str(" + ");
+        }
+        gram_handle.push_str("grammar do end");
+    }
+    gram_handle.push_str(" with do | _ -> true end do 2 end\n");
+
+    let t2 = std::time::Instant::now();
+    assert!(is_balanced_input(&gram_handle));
+    check_lex(Source::named(&gram_handle, "r5_a_h1_handle"))
+        .expect("R5-A-HIGH-1 handle 5k grammar lex");
+    check_read(Source::named(&gram_handle, "r5_a_h1_handle"))
+        .expect("R5-A-HIGH-1 handle 5k grammar read");
+    let _ = format_source(&gram_handle).expect("R5-A-HIGH-1 handle 5k grammar format");
+    assert!(
+        t2.elapsed() < std::time::Duration::from_secs(5),
+        "R5-A-HIGH-1 handle 5k grammar took {:?}",
+        t2.elapsed()
+    );
+
+    // R5-A-HIGH-3: 5,000x `if-let` without `=` (and with trailing `= 1` but no
+    // `Block`) inside a macro `quote do ... end` must expand in O(N).
+    let mut cb_no_eq = String::from("macro m-r5-h3-perf = [] -> quote do\n    ");
+    for i in 0..5_000 {
+        if i > 0 {
+            cb_no_eq.push(' ');
+        }
+        cb_no_eq.push_str("if-let x");
+    }
+    cb_no_eq.push_str("\nend\n1\n");
+    let t3 = std::time::Instant::now();
+    let v3: i64 = host
+        .eval_str_as(&cb_no_eq)
+        .expect("R5-A-HIGH-3 5k if-let without eq eval");
+    assert_eq!(v3, 1);
+    assert!(
+        t3.elapsed() < std::time::Duration::from_secs(5),
+        "R5-A-HIGH-3 5k if-let without eq took {:?}",
+        t3.elapsed()
+    );
+
+    let mut cb_no_block = String::from("macro m-r5-h3-perf2 = [] -> quote do\n    ");
+    for i in 0..5_000 {
+        if i > 0 {
+            cb_no_block.push(' ');
+        }
+        cb_no_block.push_str("if-let x");
+    }
+    cb_no_block.push_str(" = 1\nend\n2\n");
+    let t3b = std::time::Instant::now();
+    let v3b: i64 = host
+        .eval_str_as(&cb_no_block)
+        .expect("R5-A-HIGH-3 5k if-let without block eval");
+    assert_eq!(v3b, 2);
+    assert!(
+        t3b.elapsed() < std::time::Duration::from_secs(5),
+        "R5-A-HIGH-3 5k if-let without block took {:?}",
+        t3b.elapsed()
+    );
+
+    // R5-A-HIGH-4: repeated `+ some-pipe -> 1` and `else some-pipe -> 1` in a
+    // long line must check `is_lambda_or_eq_lhs` in O(1) before scanning blocks.
+    let mut infix_lam = String::from("if true do 1");
+    for _ in 0..1_500 {
+        infix_lam.push_str(" else some-pipe -> 1");
+    }
+    infix_lam.push_str(" end\n");
+    let t4 = std::time::Instant::now();
+    let _ = host.check_str(&infix_lam);
+    assert!(
+        t4.elapsed() < std::time::Duration::from_secs(5),
+        "R5-A-HIGH-4 branch lambda perf took {:?}",
+        t4.elapsed()
+    );
+
+    let mut plus_lam = String::from("0");
+    for _ in 0..1_500 {
+        plus_lam.push_str(" + some-pipe -> 1");
+    }
+    plus_lam.push('\n');
+    let t4b = std::time::Instant::now();
+    let _ = host.check_str(&plus_lam);
+    assert!(
+        t4b.elapsed() < std::time::Duration::from_secs(5),
+        "R5-A-HIGH-4 infix lambda perf took {:?}",
+        t4b.elapsed()
+    );
+}
+
+#[test]
+fn wave13b15_audit_r6_correctness_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input, Session};
+
+    let mut host = Host::new();
+
+    // 1. R6-B-CRIT-1 & R6-A-HIGH-3: unified grammar-body eligibility and exact
+    //    tentative disambiguation across parser, expander, formatter, and
+    //    DoEndElseTracker.
+    let r6_grammar_eval: &[(&str, &str, i64)] = &[
+        (
+            "if-grammar-else-plus-if",
+            "grammar = true\nif grammar do 1 else 2 end + if true do 10 else 20 end\n",
+            11,
+        ),
+        (
+            "if-grammar-no-else-plus-expr-do",
+            "grammar = true\nval = _ -> 1\nval (if grammar do () end) + do 5 end\n",
+            6,
+        ),
+        (
+            "match-grammar-bar-plus-match",
+            "grammar = 1\nmatch grammar do | 1 -> 10 | _ -> 20 end + match 1 do | 1 -> 100 | _ -> 200 end\n",
+            110,
+        ),
+        (
+            "if-some-pipe-grammar-bar",
+            "grammar = Some 1\nif some-pipe grammar do | x -> Some (x + 1) end == Some 2 do 10 else 20 end\n",
+            10,
+        ),
+        (
+            "if-if-let-grammar-else",
+            "grammar = Some true\nif if-let x = grammar do x else false end do 10 else 20 end\n",
+            10,
+        ),
+        (
+            "if-when-match-grammar-else",
+            "grammar = Some true\nif when-match Some true = grammar do true else false end do 10 else 20 end\n",
+            10,
+        ),
+        (
+            "if-let-if-grammar-else",
+            "grammar = true\nif-let x = Some (if grammar do 1 else 2 end) do x else 0 end\n",
+            1,
+        ),
+        (
+            "if-let-direct-if-grammar-else",
+            "grammar = true\nif-let x = if grammar do Some 7 else None end do x else 0 end\n",
+            7,
+        ),
+        (
+            "if-some-pipe-grammar-var-non-bar",
+            "grammar = Some 1\nif some-pipe grammar do x -> Some (x + 1) end == Some 2 do 10 else 20 end\n",
+            10,
+        ),
+        (
+            "if-grammar-literal-in-cond",
+            "if is-some (grammar-parse (grammar do token a { 'a' } end) \"a\" \"a\") do 1 else 2 end\n",
+            1,
+        ),
+        (
+            "if-grammar-literal-via-lambda-in-cond",
+            "run = f -> is-some (grammar-parse (f 0) \"a\" \"a\")\nif run (x -> grammar do token a { 'a' } end) do 1 else 2 end\n",
+            1,
+        ),
+        (
+            "match-grammar-fn-and-arms",
+            "grammar = n -> n\nmatch grammar do 1 end do | 1 -> 10 | _ -> 20 end\n",
+            10,
+        ),
+        (
+            "match-grammar-literal-scrutinee",
+            "match (grammar do token a { 'a' } end) do | _ -> 10 end\n",
+            10,
+        ),
+        (
+            "else-if-if-grammar-var-nested",
+            "grammar = true\nif false do 1 else if if grammar do true else false end do 42 else 99 end\n",
+            42,
+        ),
+    ];
+    for &(label, src, expected) in r6_grammar_eval {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+        let f1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(f1, f2, "{label}: non-idempotent:\n{f1}");
+        let val2: i64 = host
+            .eval_str_as(&f1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{f1}\nerr: {e}"));
+        assert_eq!(val2, expected, "{label}: post-fmt eval mismatch");
+    }
+
+    // Also verify the exact literal `if grammar do 1 end + do 5 end` balances,
+    // lexes, reads, formats idempotently, and parses `if grammar do 1 end` as
+    // the LHS of `+` (reporting the branch-type mismatch on `if`, not a parse
+    // error).
+    let lit_if_gram_plus_do = "grammar = true\nif grammar do 1 end + do 5 end\n";
+    assert!(is_balanced_input(lit_if_gram_plus_do));
+    check_lex(Source::named(lit_if_gram_plus_do, "lit_if_gram_plus_do"))
+        .expect("lit_if_gram_plus_do lex");
+    check_read(Source::named(lit_if_gram_plus_do, "lit_if_gram_plus_do"))
+        .expect("lit_if_gram_plus_do read");
+    let lit_fmt1 = format_source(lit_if_gram_plus_do).expect("lit_if_gram_plus_do fmt1");
+    assert_eq!(
+        format_source(&lit_fmt1).expect("lit_if_gram_plus_do fmt2"),
+        lit_fmt1
+    );
+    let err = host
+        .check_str(lit_if_gram_plus_do)
+        .expect_err("branchless `if grammar do 1 end` returns Int vs ()");
+    assert!(
+        err.to_string().contains("Type mismatch"),
+        "expected type mismatch (confirming clean parse), got: {err}"
+    );
+
+    // R6-A-HIGH-3: `else if` balance, lex, read, and format checks for nested
+    // `if` / `grammar` headers.
+    for &(label, src, unbalanced) in &[
+        (
+            "else-if-if-grammar-body-do-true",
+            "if false do 1 else if if grammar do a = /a/ end do true end do 42 else 99 end\n",
+            "if false do 1 else if if grammar do a = /a/ end do true end do 42 else 99",
+        ),
+        (
+            "else-if-grammar-plus-if-grammar",
+            "if false do 1 else if grammar do a = /a/ end + if grammar do 2 end do 3 end\n",
+            "if false do 1 else if grammar do a = /a/ end + if grammar do 2 end do 3",
+        ),
+        (
+            "else-if-if-grammar-2-do-3",
+            "if false do 1 else if if grammar do 2 end do 3 end\n",
+            "if false do 1 else if if grammar do 2 end do 3",
+        ),
+    ] {
+        assert!(is_balanced_input(src), "{label}: balanced check failed");
+        assert!(
+            !is_balanced_input(unbalanced),
+            "{label}: unbalanced prefix must not report balanced"
+        );
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let f1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(f1, f2, "{label}: non-idempotent:\n{f1}");
+    }
+
+    // 2. R6-B-HIGH-1: multi-frame tentative cascade and mixed-kind shielding
+    //    across all 4 owner-stack engines (eval, balance, format, macro quote).
+    let r6_cascade_eval: &[(&str, &str, i64)] = &[
+        (
+            "match-match-cond-plus-match-cond",
+            "cond = 1\nmatch match cond do | 1 -> 1 | _ -> 0 end + match cond do | 1 -> 1 | _ -> 0 end do | 2 -> 10 | _ -> 20 end\n",
+            10,
+        ),
+        (
+            "else-if-match-match-cond-plus-match-cond",
+            "cond = 1\nif false do 0 else if match match cond do | 1 -> 1 | _ -> 0 end + match cond do | 1 -> 1 | _ -> 0 end do | 2 -> true | _ -> false end do 10 else 20 end\n",
+            10,
+        ),
+        (
+            "when-pipe-match-cond-plus-match-cond",
+            "cond = 1\nwhen-pipe match cond do | 1 -> 1 | _ -> 0 end + match cond do | 1 -> 1 | _ -> 0 end do | true -> (x -> x + 10) end\n",
+            12,
+        ),
+        (
+            "match-if-when-pipe-cond-eq-match-cond",
+            "cond = true\nmatch if when-pipe cond do | true -> (b -> b) end == match cond do | true -> true | false -> false end do true else false end do | true -> 10 | false -> 20 end\n",
+            10,
+        ),
+        (
+            "else-if-match-if-when-pipe-cond-eq-match-cond",
+            "cond = true\nif false do 0 else if match if when-pipe cond do | true -> (b -> b) end == match cond do | true -> true | false -> false end do true else false end do | true -> true | false -> false end do 10 else 20 end\n",
+            10,
+        ),
+        (
+            "mixed-kind-shielding-if-blocks-match",
+            "cond = true\nmatch if when-pipe cond do | true -> 1 | else -> 0 end + match cond do | true -> 1 | false -> 0 end do | true -> (x -> x) end == 2 do true else false end do | true -> 10 | false -> 20 end\n",
+            10,
+        ),
+    ];
+    for &(label, src, expected) in r6_cascade_eval {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+        let f1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(f1, f2, "{label}: non-idempotent:\n{f1}");
+        let val2: i64 = host
+            .eval_str_as(&f1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{f1}\nerr: {e}"));
+        assert_eq!(val2, expected, "{label}: post-fmt eval mismatch");
+    }
+    let r6_cascade_macro = r#"
+macro m-r6-h1 = [v, b] -> quote do
+    cond = $v
+    a = match match cond do | 1 -> 1 | _ -> 0 end + match cond do | 1 -> 1 | _ -> 0 end do | 2 -> 10 | _ -> 20 end
+    w = when-pipe match cond do | 1 -> 1 | _ -> 0 end + match cond do | 1 -> 1 | _ -> 0 end do | true -> (x -> x + 10) end
+    do
+        cond = $b
+        m = match if when-pipe cond do | true -> (z -> z) end == match cond do | true -> true | false -> false end do true else false end do | true -> 30 | false -> 40 end
+        a + w + m
+    end
+end
+m-r6-h1 1 true
+"#;
+    let r6_h1_macro_val: i64 = host
+        .eval_str_as(r6_cascade_macro)
+        .expect("R6-B-HIGH-1 macro cascade eval");
+    assert_eq!(r6_h1_macro_val, 10 + 12 + 30);
+
+    // 3. R6-B-HIGH-2 & R5-B-HIGH-3: no over-truncation on `->` or `Require` `,`,
+    //    while preserving `Optional`/`Disallow` `,` truncation.
+    let r6_trunc_cases: &[(&str, &str, i64)] = &[
+        (
+            "match-cond-comma-tuple-scrutinee",
+            "match cond do | true -> 1 | else -> 2 end, 2 do | (1, 2) -> 10 | _ -> 20 end\n",
+            10,
+        ),
+        (
+            "match-cond-pipe-lambda-scrutinee",
+            "match cond do | true -> 1 | else -> 2 end |> x -> x + 1 do | 2 -> 10 | _ -> 20 end\n",
+            10,
+        ),
+        (
+            "when-pipe-cond-pipe-lambda-scrutinee",
+            "when-pipe cond do | true -> 1 | else -> 2 end |> x -> x + 1 do | true -> (n -> n + 10) end\n",
+            12,
+        ),
+        (
+            "r5-b-h3-some-pipe-cond-var-comma-block",
+            "record R6Box = { a :: Int }\nf = v -> v\ncond = Some (R6Box { a = 5 })\np = (some-pipe cond do | R6Box { a } -> Some a end, f do 2 end)\nmatch p do | (Some x, y) -> x + y | _ -> 0 end\n",
+            7,
+        ),
+        (
+            "r5-b-h3-match-cond-var-comma-cond-form",
+            "cond = true\np = (match cond do | true -> 1 | false -> 2 end, cond do | true -> 10 | else -> 20 end)\nmatch p do | (a, b) -> a + b end\n",
+            11,
+        ),
+    ];
+    for &(label, src, expected) in r6_trunc_cases {
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+        let f1 = format_source(src).unwrap_or_else(|e| panic!("{label}: fmt1 failed: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label}: fmt2 failed: {e}"));
+        assert_eq!(f1, f2, "{label}: non-idempotent:\n{f1}");
+        let val2: i64 = host
+            .eval_str_as(&f1)
+            .unwrap_or_else(|e| panic!("{label}: post-fmt eval failed:\n{f1}\nerr: {e}"));
+        assert_eq!(val2, expected, "{label}: post-fmt eval mismatch");
+    }
+    let r6_trunc_macro = r#"
+record R6B2 = { a :: Int }
+macro m-r6-h2 = [c] -> quote do
+    r1 = match cond do | true -> 1 | else -> 2 end, 2 do | (1, 2) -> 10 | _ -> 20 end
+    r2 = match cond do | true -> 1 | else -> 2 end |> x -> x + 1 do | 2 -> 30 | _ -> 40 end
+    f = v -> v
+    cond = $c
+    p = (some-pipe cond do | R6B2 { a } -> Some a end, f do 2 end)
+    r3 = match p do | (Some v, w) -> v + w | _ -> 0 end
+    r1 + r2 + r3
+end
+m-r6-h2 (Some (R6B2 { a = 5 }))
+"#;
+    let r6_h2_macro_val: i64 = host
+        .eval_str_as(r6_trunc_macro)
+        .expect("R6-B-HIGH-2 macro quote eval");
+    assert_eq!(r6_h2_macro_val, 10 + 30 + 7);
+
+    // 4. R6-B-HIGH-3: `collect_seq_pattern_ranges` uniform `scan_lambda_pat_ranges`
+    //    across piped lambdas, chained lambdas in `if-let` RHS, and `else` lambdas
+    //    before `first_cb_kw`.
+    let r6_h3_macro = r#"
+record R6Target = { target :: Int }
+
+macro m-r6-h3 = [flag, box_val] -> quote do
+    a = $box_val |> R6Target { target } -> target + 1
+    b = do
+        $box_val |> R6Target { target } -> target + 2
+    end
+    c = if-let f = Some (x -> y -> x + y) do f 3 4 else 0 end
+    d = (if $flag do x -> x + 10 else y -> if-let z = Some y do z + 20 else 0 end end) 5
+    a + b + c + d
+end
+
+target = 999
+x = 888
+y = 777
+z = 666
+res = m-r6-h3 false (R6Target { target = 10 })
+[res, target, x, y, z]
+"#;
+    let r6_h3_val: Vec<i64> = host
+        .eval_str_as(r6_h3_macro)
+        .expect("R6-B-HIGH-3 lambda hygiene eval");
+    assert_eq!(r6_h3_val, vec![11 + 12 + 7 + 25, 999, 888, 777, 666]);
+
+    // 5. R6-B-MED-1: `has_eq_before_arrow_or_block`, `Block` clearing `in_type_ann`,
+    //    `extract_line_binding_shadows` for `if-let x = x + 1` and
+    //    `if-let x = do x + 1 end`, and `Session::needs_signature_continuation`.
+    let r6_m1_src = r#"
+macro m = [v] -> quote do 999 end
+
+direct-arm = do
+    if-let = n -> n + 10
+    match 2 do
+        | 1 -> if-let 5 | 2 -> 20
+        | _ -> 0
+    end
+end
+
+block-ann = match 2 do
+    | 1 -> if (1 :: Int) == 1 do 10 else 11 end | 2 -> 20
+    | _ -> 0
+end
+
+fn-eq-plain = do
+    if-let = 0
+    do
+        if-let m = m + 1
+        if-let 41
+    end
+end
+
+fn-eq-block = do
+    if-let = 0
+    do
+        if-let m = do m + 1 end
+        if-let 41
+    end
+end
+
+macro m-r6-m1 = [v] -> quote do
+    if-let = n -> n + 10
+    match $v do
+        | 1 -> if-let 5 | 2 -> 30
+        | _ -> 0
+    end
+end
+
+[direct-arm, block-ann, fn-eq-plain, fn-eq-block, m-r6-m1 2]
+"#;
+    let r6_m1_val: Vec<i64> = host
+        .eval_str_as(r6_m1_src)
+        .expect("R6-B-MED-1 eval");
+    assert_eq!(r6_m1_val, vec![20, 20, 42, 42, 30]);
+
+    let sess = Session::new();
+    assert!(
+        !sess.needs_signature_continuation(
+            "f :: multi | 0 -> if-let Some 1 | Some 2 = x do 10 else 20 end"
+        ),
+        "R6-B-MED-1 session continuation must not split inside if-let or-pattern"
+    );
+    assert!(
+        !sess.needs_signature_continuation("f :: multi | 0 -> if-let x | 1 -> 2"),
+        "R6-B-MED-1 session continuation must split shadowed if-let call without eq"
+    );
+
+    // 6. R6-B-MED-2: semantic line-start `;` after multi-line `#_ (...)` discard.
+    let r6_m2_src = "f 0 = 1 #_ (\n    ignored\n)\n;\nf 1 = 2\nf 1\n";
+    let r6_m2_v1: i64 = host.eval_str_as(r6_m2_src).expect("R6-B-MED-2 orig eval");
+    assert_eq!(r6_m2_v1, 2);
+    let r6_m2_f1 = format_source(r6_m2_src).expect("R6-B-MED-2 fmt1");
+    let r6_m2_f2 = format_source(&r6_m2_f1).expect("R6-B-MED-2 fmt2");
+    assert_eq!(r6_m2_f1, r6_m2_f2, "R6-B-MED-2 non-idempotent:\n{r6_m2_f1}");
+    assert!(
+        r6_m2_f1.contains(");"),
+        "R6-B-MED-2 must preserve semantic semicolon after discarded group:\n{r6_m2_f1}"
+    );
+    let r6_m2_v2: i64 = host
+        .eval_str_as(&r6_m2_f1)
+        .unwrap_or_else(|e| panic!("R6-B-MED-2 post-fmt eval failed:\n{r6_m2_f1}\nerr: {e}"));
+    assert_eq!(r6_m2_v2, 2);
+
+    // 7. R6-A-LOW-1: `#_ (1)` before `f :: multi` and before recited `f | 0 -> 1`.
+    let r6_l1_a = format_source("#_ (1) f :: multi\n| 0 -> 1\n").expect("R6-A-LOW-1a fmt");
+    assert_eq!(r6_l1_a, "#_(1) f :: multi\n    | 0 -> 1\n");
+    assert_eq!(format_source(&r6_l1_a).expect("R6-A-LOW-1a fmt2"), r6_l1_a);
+
+    let r6_l1_b = format_source("f :: multi\n#_ (1) f | 0 -> 1\n").expect("R6-A-LOW-1b fmt");
+    assert_eq!(r6_l1_b, "f :: multi\n    #_(1) | 0 -> 1\n");
+    assert_eq!(format_source(&r6_l1_b).expect("R6-A-LOW-1b fmt2"), r6_l1_b);
+
+    // 8. R6-A-LOW-2: standalone `,` in `step_src_discard_base` and Unicode whitespace
+    //    after `-`/`+`/`..` in raw source discard scanning.
+    for &(label, src, expected) in &[
+        (
+            "discard-op-before-comma",
+            "if false do 1 else if [1, #_ +, 2] == [1, 2] do 2 else 3 end\n",
+            2,
+        ),
+        (
+            "discard-minus-unicode-nbsp-before-do",
+            "if false do 1 else if true #_ -\u{00A0}do 2 else 3 end\n",
+            2,
+        ),
+    ] {
+        assert!(is_balanced_input(src), "{label}: is_balanced_input failed");
+        check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label}: lex failed: {e}"));
+        check_read(Source::named(src, label))
+            .unwrap_or_else(|e| panic!("{label}: read failed: {e}"));
+        let val: i64 = host
+            .eval_str_as(src)
+            .unwrap_or_else(|e| panic!("{label}: eval failed: {e}"));
+        assert_eq!(val, expected, "{label}: eval mismatch");
+    }
+}
+
+#[test]
+fn wave13b15_audit_r6_linear_perf_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input};
+
+    let host = Host::new();
+
+    // R6-A-HIGH-1 & R6-A-HIGH-3: 5,000x `if if grammar do a = /a/ end do true end do 1 end`
+    let mut nested_if_gram = String::new();
+    for i in 0..5_000 {
+        if i > 0 {
+            nested_if_gram.push_str(" + ");
+        }
+        nested_if_gram.push_str("if if grammar do a = /a/ end do true end do 1 end");
+    }
+    nested_if_gram.push('\n');
+    let t1 = std::time::Instant::now();
+    assert!(is_balanced_input(&nested_if_gram));
+    check_lex(Source::named(&nested_if_gram, "r6_a_h1_if_gram"))
+        .expect("R6-A-HIGH-1 lex");
+    check_read(Source::named(&nested_if_gram, "r6_a_h1_if_gram"))
+        .expect("R6-A-HIGH-1 read");
+    let _ = format_source(&nested_if_gram).expect("R6-A-HIGH-1 format");
+    let _ = host.check_str(&nested_if_gram);
+    assert!(
+        t1.elapsed() < std::time::Duration::from_secs(5),
+        "R6-A-HIGH-1 5k nested if-grammar took {:?}",
+        t1.elapsed()
+    );
+
+    // R6-A-HIGH-2: M = 3,000 copies of `match cond do | _ -> 1 end + f do 1 end + ...`
+    // ending with `+ match cond do | _ -> 1 end + match cond do | _ -> 1 end do | _ -> 2 end`.
+    let mut match_chain = String::from("cond = 0\nf = x -> x\n");
+    for _ in 0..3_000 {
+        match_chain.push_str("match cond do | _ -> 1 end + f do 1 end + ");
+    }
+    match_chain.push_str("match cond do | _ -> 1 end + match cond do | _ -> 1 end do | _ -> 2 end\n");
+    let t2 = std::time::Instant::now();
+    let _ = host.check_str(&match_chain);
+    assert!(
+        t2.elapsed() < std::time::Duration::from_secs(5),
+        "R6-A-HIGH-2 3k match-cond chain took {:?}",
+        t2.elapsed()
+    );
+
+    // R6-A-HIGH-4: M = 2,000 sequential `f :: Int -> Int\n#_ do ... end\n;\nf x = x`
+    // plus 100-deep nested `f :: Int -> Int\n#_ do ... end\n;\nf x = x` around 2,000 lines.
+    let mut seq_semi = String::new();
+    for _ in 0..2_000 {
+        seq_semi.push_str("f :: Int -> Int\n#_ do\n    1\nend\n;\nf x = x\n");
+    }
+    let t4a = std::time::Instant::now();
+    let f4a = format_source(&seq_semi).expect("R6-A-HIGH-4 format 2k sequential semi");
+    assert!(
+        t4a.elapsed() < std::time::Duration::from_secs(5),
+        "R6-A-HIGH-4 2k sequential semi format took {:?}",
+        t4a.elapsed()
+    );
+    assert!(!f4a.is_empty());
+
+    let mut nested_semi = String::new();
+    for _ in 0..100 {
+        nested_semi.push_str("f :: Int -> Int\n#_ do\n");
+    }
+    for _ in 0..2_000 {
+        nested_semi.push_str("x = 1\n");
+    }
+    for _ in 0..100 {
+        nested_semi.push_str("end\n;\nf x = x\n");
+    }
+    let t4b = std::time::Instant::now();
+    let f4b = format_source(&nested_semi).expect("R6-A-HIGH-4 format nested semi");
+    assert!(
+        t4b.elapsed() < std::time::Duration::from_secs(5),
+        "R6-A-HIGH-4 nested semi format took {:?}",
+        t4b.elapsed()
+    );
+    assert!(!f4b.is_empty());
+
+    // R6-A-HIGH-5: 5,000x `defer when ` and 5,000x `1 mod when ` in `is_lambda_or_eq_lhs`.
+    let mut defer_when = String::new();
+    for _ in 0..5_000 {
+        defer_when.push_str("defer when ");
+    }
+    defer_when.push_str("1\n");
+    let t5a = std::time::Instant::now();
+    let _ = host.check_str(&defer_when);
+    assert!(
+        t5a.elapsed() < std::time::Duration::from_secs(5),
+        "R6-A-HIGH-5 5k defer-when took {:?}",
+        t5a.elapsed()
+    );
+
+    let mut mod_when = String::new();
+    for _ in 0..5_000 {
+        mod_when.push_str("1 mod when ");
+    }
+    mod_when.push_str("1\n");
+    let t5b = std::time::Instant::now();
+    let _ = host.check_str(&mod_when);
+    assert!(
+        t5b.elapsed() < std::time::Duration::from_secs(5),
+        "R6-A-HIGH-5 5k mod-when took {:?}",
+        t5b.elapsed()
+    );
+
+    // R6-A-HIGH-6: 3,000x `when grammar do a = /a/ end do 1 end` + 10k trailing tokens.
+    let mut when_gram = String::new();
+    for i in 0..3_000 {
+        if i > 0 {
+            when_gram.push_str(" + ");
+        }
+        when_gram.push_str("when grammar do a = /a/ end do 1 end");
+    }
+    for _ in 0..10_000 {
+        when_gram.push_str(" + 1");
+    }
+    when_gram.push('\n');
+    let t6 = std::time::Instant::now();
+    let _ = host.check_str(&when_gram);
+    assert!(
+        t6.elapsed() < std::time::Duration::from_secs(5),
+        "R6-A-HIGH-6 3k when-grammar + 10k trailing tokens took {:?}",
+        t6.elapsed()
+    );
+}

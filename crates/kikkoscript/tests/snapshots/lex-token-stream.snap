@@ -33,8 +33,8 @@
 82..86: Iden("to-string")
 82..86: Open(Paren)
 82..86: Iden("name")
-82..86: Close(Paren)
-82..86: Close(Paren)
+86..86: Close(Paren)
+86..86: Close(Paren)
 87..88: Close(Square)
 87..88: Close(Paren)
 88..89: Sep

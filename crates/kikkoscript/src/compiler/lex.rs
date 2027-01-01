@@ -2791,12 +2791,13 @@ impl Lexer {
             Delim::Paren
         };
         self.tokens
-            .push(Spanned::new(Token::Open(wrap_delim.clone()), expr_span.clone()));
+            .push(Spanned::new(Token::Open(wrap_delim.clone()), expr_span));
         self.tokens.extend(inner_tokens);
+        let close_span = Span::point(&self.source, expr_end);
         self.tokens
-            .push(Spanned::new(Token::Close(wrap_delim), expr_span.clone()));
+            .push(Spanned::new(Token::Close(wrap_delim), close_span.clone()));
         self.tokens
-            .push(Spanned::new(Token::Close(Delim::Paren), expr_span));
+            .push(Spanned::new(Token::Close(Delim::Paren), close_span));
         *part_count += 1;
 
         Ok(after_close)
@@ -5142,7 +5143,11 @@ pub fn scan_ad_hoc_regex_span(src: &str, start: usize) -> Option<Option<usize>> 
     }
     if start > 0 {
         let prev = bytes[start - 1];
-        if !(prev.is_ascii_whitespace() || matches!(prev, b'(' | b'[' | b'{' | b',' | b';' | b'=' | b'|' | b'>')) {
+        let after_discard = start >= 2 && bytes[start - 2] == b'#' && bytes[start - 1] == b'_';
+        if !(after_discard
+            || prev.is_ascii_whitespace()
+            || matches!(prev, b'(' | b'[' | b'{' | b',' | b';' | b'=' | b'|' | b'>'))
+        {
             return None;
         }
     }
@@ -6605,6 +6610,27 @@ end
             assert!(
                 toks.iter().any(|t| matches!(t.item, Token::Lit(Lit::Regex(_)))),
                 "expected compiled grammar rule for `{edge}`"
+            );
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r4_interpolation_splice_monotonic_spans() {
+        let mut src = String::from("s = \"${\nf :: multi\nf | 0 -> 1\nf | 1 -> 2\nf 1\n}\"\n");
+        for i in 0..30 {
+            src.push_str(&format!("t{i} = {i}\n"));
+        }
+        let toks = Lexer::lex(Source::source(&src))
+            .expect("multiline interpolation with recited multi must lex")
+            .item;
+        for pair in toks.windows(2) {
+            assert!(
+                pair[0].span.start() <= pair[1].span.start(),
+                "token span.start() regressed from {} ({:?}) to {} ({:?})",
+                pair[0].span.start(),
+                pair[0].item,
+                pair[1].span.start(),
+                pair[1].item
             );
         }
     }

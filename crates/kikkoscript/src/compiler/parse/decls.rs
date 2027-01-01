@@ -629,7 +629,7 @@ impl Parser {
                         p.in_type_expr = false;
                         p.in_pattern = false;
                         let mut def_cur = Cursor::new(def_slice);
-                        let res = p.expr(&mut def_cur, Prec::None).and_then(|expr| {
+                        let res = p.expr_in_slice(&mut def_cur, Prec::None).and_then(|expr| {
                             if !def_cur.is_eof() {
                                 return Err(Syntax::error(
                                     &format!(
@@ -836,7 +836,7 @@ impl Parser {
                         ));
                     }
                     let mut cur = Cursor::at(toks, 1);
-                    let base_expr = self.expr(&mut cur, Prec::None)?;
+                    let base_expr = self.expr_in_slice(&mut cur, Prec::None)?;
                     if !cur.is_eof() {
                         return Err(Syntax::error(
                             "Unexpected trailing tokens after `..` grammar spread",
@@ -1190,7 +1190,7 @@ impl Parser {
             }
             let rhs_expr = self.with_lexical_schema_scope(|p| {
                 let mut rhs_cur = Cursor::at(toks, 2);
-                let rhs = p.expr(&mut rhs_cur, Prec::None)?;
+                let rhs = p.expr_in_slice(&mut rhs_cur, Prec::None)?;
                 if !rhs_cur.is_eof() {
                     return Err(Syntax::error(
                         &format!(
@@ -2438,7 +2438,7 @@ impl Parser {
             }
             let impl_ast = self.with_lexical_schema_scope(|p| {
                 let mut impl_cur = Cursor::at(line, start + 2);
-                let ast = p.expr(&mut impl_cur, Prec::None)?;
+                let ast = p.expr_in_slice(&mut impl_cur, Prec::None)?;
                 if !impl_cur.is_eof() {
                     return Err(Syntax::error(
                         &format!(

@@ -221,9 +221,12 @@ fn grammar_block_offset(
         return None;
     }
     match next1 {
-        Some(TokenTree::Block(_)) => Some(1),
+        Some(blk @ TokenTree::Block(_)) if macro_block_is_eligible_grammar_body(blk) => Some(1),
         Some(TokenTree::Label(_) | TokenTree::Iden(_))
-            if matches!(next2, Some(TokenTree::Block(_))) =>
+            if matches!(
+                next2,
+                Some(blk @ TokenTree::Block(_)) if macro_block_is_eligible_grammar_body(blk)
+            ) =>
         {
             Some(2)
         }
@@ -1194,10 +1197,12 @@ impl<'a> ExpanderState<'a> {
         let Some((name, macro_fn, head_len)) = self.lookup_call_head(tokens) else {
             return Ok(None);
         };
-        let is_binding_lhs = is_lambda_or_eq_lhs(&name, tokens, head_len);
-        let end_idx = find_macro_arg_end(&name, tokens, head_len, false, true, None);
+        if is_lambda_or_eq_lhs(&name, tokens, head_len) {
+            return Ok(None);
+        }
+        let end_idx = find_macro_arg_end(&name, tokens, head_len, false, true, None, None);
         let has_args = end_idx > head_len;
-        if is_binding_lhs || !(has_args || macro_fn.accepts_zero_args) {
+        if !(has_args || macro_fn.accepts_zero_args) {
             return Ok(None);
         }
         let call_span = Spanned::build(&tokens[..end_idx]).unwrap_or_else(|| line_span.clone());
@@ -1927,7 +1932,11 @@ impl<'a> ExpanderState<'a> {
         depth: usize,
     ) -> Result<TokenTrees, Syntax> {
         let mut out = Vec::with_capacity(tokens.len());
-        let arm_ranges = crate::compiler::parse::split_arm_ranges(&tokens);
+        let arm_ranges = crate::compiler::parse::split_arm_ranges_with_cond_bind(
+            &tokens,
+            self.lookup("if-let").is_some(),
+            self.lookup("when-match").is_some(),
+        );
 
         if arm_ranges.len() == 1 && arm_ranges[0] == (0, tokens.len()) {
             // Fast move path: avoids O(N^2) cloning of nested `match` blocks across
@@ -2168,7 +2177,11 @@ impl<'a> ExpanderState<'a> {
                     out_lines.push(Spanned::new(walked, line_span));
                     continue;
                 }
-                let arm_ranges = crate::compiler::parse::split_arm_ranges(&tokens);
+                let arm_ranges = crate::compiler::parse::split_arm_ranges_with_cond_bind(
+            &tokens,
+            self.lookup("if-let").is_some(),
+            self.lookup("when-match").is_some(),
+        );
                 let mut line_out = Vec::with_capacity(tokens.len());
                 for (start, end) in arm_ranges {
                     let slice = &tokens[start..end];
@@ -2234,42 +2247,43 @@ impl<'a> ExpanderState<'a> {
         let lowered = self.lower_quotes_in_tokens(tokens)?;
         if self.has_any_macro_in_scope() {
             if let Some((name, macro_fn, head_len)) = self.lookup_call_head(&lowered) {
-                let arg_start = head_len;
-                let end_idx =
-                    find_if_cond_macro_end(&name, &lowered, arg_start, None).unwrap_or(lowered.len());
-                let has_args = end_idx > arg_start;
-                if !is_lambda_or_eq_lhs(&name, &lowered, head_len)
-                    && (has_args || macro_fn.accepts_zero_args)
-                {
-                    let call_slice = &lowered[..end_idx];
-                    let call_span = Spanned::build(call_slice).unwrap_or_else(|| span.clone());
-                    let expanded = self.invoke_macro(
-                        &name,
-                        macro_fn,
-                        &lowered[arg_start..end_idx],
-                        &call_span,
-                        depth,
-                    )?;
-                    let expanded = self.walk(expanded, depth + 1)?;
-                    if end_idx < lowered.len() {
-                        let expr_tok = if matches!(expanded.item, TokenTree::Block(_)) {
-                            let sp = expanded.span.clone();
-                            Spanned::new(TokenTree::Form(vec![expanded]), sp)
-                        } else {
-                            expanded
-                        };
-                        out.push(expr_tok);
-                        self.expand_inline_macros_into(
-                            out,
-                            lowered[end_idx..].to_vec(),
-                            span,
+                if !is_lambda_or_eq_lhs(&name, &lowered, head_len) {
+                    let arg_start = head_len;
+                    let end_idx =
+                        find_if_cond_macro_end(&name, &lowered, arg_start, None, None, None)
+                            .unwrap_or(lowered.len());
+                    let has_args = end_idx > arg_start;
+                    if has_args || macro_fn.accepts_zero_args {
+                        let call_slice = &lowered[..end_idx];
+                        let call_span = Spanned::build(call_slice).unwrap_or_else(|| span.clone());
+                        let expanded = self.invoke_macro(
+                            &name,
+                            macro_fn,
+                            &lowered[arg_start..end_idx],
+                            &call_span,
                             depth,
-                            InlineExpandCtx::AFTER_HEAD,
                         )?;
-                    } else {
-                        out.push(expanded);
+                        let expanded = self.walk(expanded, depth + 1)?;
+                        if end_idx < lowered.len() {
+                            let expr_tok = if matches!(expanded.item, TokenTree::Block(_)) {
+                                let sp = expanded.span.clone();
+                                Spanned::new(TokenTree::Form(vec![expanded]), sp)
+                            } else {
+                                expanded
+                            };
+                            out.push(expr_tok);
+                            self.expand_inline_macros_into(
+                                out,
+                                lowered[end_idx..].to_vec(),
+                                span,
+                                depth,
+                                InlineExpandCtx::AFTER_HEAD,
+                            )?;
+                        } else {
+                            out.push(expanded);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
         }
@@ -2427,6 +2441,8 @@ impl<'a> ExpanderState<'a> {
             lowered,
             arg_start,
             Some(&mut state.block_end_cache),
+            Some(&mut state.default_if_cond_stop),
+            Some(state.cond_blocks),
         ) else {
             return Ok(None);
         };
@@ -2479,6 +2495,7 @@ impl<'a> ExpanderState<'a> {
             false,
             false,
             Some(&mut state.block_end_cache),
+            Some(state.cond_blocks),
         );
         let has_args = end_idx > arg_start;
         if !(has_args || macro_fn.accepts_zero_args) {
@@ -2515,6 +2532,9 @@ impl<'a> ExpanderState<'a> {
         let Some((name, macro_fn, head_len)) = self.lookup_call_head(&lowered[i + 1..]) else {
             return Ok(None);
         };
+        if is_lambda_or_eq_lhs(&name, &lowered[i + 1..], head_len) {
+            return Ok(None);
+        }
         let arg_start = i + 1 + head_len;
         let end_idx = find_macro_arg_end(
             &name,
@@ -2523,11 +2543,10 @@ impl<'a> ExpanderState<'a> {
             true,
             true,
             Some(&mut state.block_end_cache),
+            Some(state.cond_blocks),
         );
         let has_args = end_idx > arg_start;
-        if is_lambda_or_eq_lhs(&name, &lowered[i + 1..], head_len)
-            || !(has_args || macro_fn.accepts_zero_args)
-        {
+        if !(has_args || macro_fn.accepts_zero_args) {
             return Ok(None);
         }
         let call_tokens = &lowered[i + 1..end_idx];
@@ -2605,6 +2624,7 @@ impl<'a> ExpanderState<'a> {
             true,
             true,
             Some(&mut state.block_end_cache),
+            Some(state.cond_blocks),
         );
         let has_args = end_idx > arg_start;
         let zero_arg_ok = !is_comma_trigger && macro_fn.accepts_zero_args;
@@ -2633,15 +2653,24 @@ impl<'a> ExpanderState<'a> {
         i: usize,
         prev_op: &str,
         block_end_cache: &mut BlockEndCache,
+        cond_blocks: &[bool],
     ) -> Result<(), Syntax> {
         if let Some((name, macro_fn, head_len)) = self.lookup_call_head(&lowered[i..]) {
+            if is_lambda_or_eq_lhs(&name, &lowered[i..], head_len) {
+                return Ok(());
+            }
             let arg_start = i + head_len;
-            let end_idx =
-                find_macro_arg_end(&name, lowered, arg_start, true, true, Some(block_end_cache));
+            let end_idx = find_macro_arg_end(
+                &name,
+                lowered,
+                arg_start,
+                true,
+                true,
+                Some(block_end_cache),
+                Some(cond_blocks),
+            );
             let has_args = end_idx > arg_start;
-            if !is_lambda_or_eq_lhs(&name, &lowered[i..], head_len)
-                && (has_args || macro_fn.accepts_zero_args)
-            {
+            if has_args || macro_fn.accepts_zero_args {
                 return Err(Syntax::error(
                     &format!(
                         "Unparenthesized macro `{0}` cannot appear directly after infix operator `{1}`; parenthesize the macro call (e.g. `... {1} ({0} ...)`)",
@@ -2672,6 +2701,8 @@ impl<'a> ExpanderState<'a> {
             depth,
             block_end_cache: HashMap::new(),
             last_block_idx: None,
+            default_if_cond_stop: None,
+            cond_blocks: &cond_blocks,
         };
         let mut i = 0;
         let mut expr_start = 0usize;
@@ -2799,6 +2830,7 @@ impl<'a> ExpanderState<'a> {
                         i,
                         prev_op,
                         &mut state.block_end_cache,
+                        state.cond_blocks,
                     )?;
                 }
             }
@@ -2862,7 +2894,7 @@ impl<'a> ExpanderState<'a> {
                 lowered.get(head_len).map(|t| &t.item),
                 Some(TokenTree::Op(op, _)) if matches!(op.as_str(), "=" | ":=" | "::" | "->")
             );
-            let end_idx = find_macro_arg_end(&name, &lowered, head_len, true, false, None);
+            let end_idx = find_macro_arg_end(&name, &lowered, head_len, true, false, None, None);
             if !is_binding_lhs && end_idx > head_len {
                 let call_span = Spanned::build(&lowered[..end_idx]).unwrap_or_else(|| span.clone());
                 let expanded = self.invoke_macro(
@@ -2897,7 +2929,7 @@ impl<'a> ExpanderState<'a> {
         if let Some((name, macro_fn, head_len)) = self.lookup_call_head(&form) {
             let is_binding_lhs = is_lambda_or_eq_lhs(&name, &form, head_len);
             if !is_binding_lhs {
-                let end_idx = find_macro_arg_end(&name, &form, head_len, true, false, None);
+                let end_idx = find_macro_arg_end(&name, &form, head_len, true, false, None, None);
                 // Avoid misreading `(cmd, x) -> ...` (0-arg name before `,`) as a macro call.
                 let is_bare_tuple_elem = end_idx == head_len
                     && end_idx < form.len()
@@ -2941,7 +2973,7 @@ impl<'a> ExpanderState<'a> {
         if let Some((name, macro_fn, head_len)) = self.lookup_call_head(&form) {
             let is_binding_lhs = is_lambda_or_eq_lhs(&name, &form, head_len);
             if !is_binding_lhs {
-                let end_idx = find_macro_arg_end(&name, &form, head_len, true, false, None);
+                let end_idx = find_macro_arg_end(&name, &form, head_len, true, false, None, None);
                 let is_bare_tuple_elem = end_idx == head_len
                     && end_idx < form.len()
                     && matches!(&form[end_idx].item, TokenTree::Op(op, _) if op == ",");
@@ -3904,10 +3936,30 @@ fn split_raw_arm_ranges(tokens: &[RawTree]) -> Vec<(usize, usize)> {
     } else {
         Vec::new()
     };
+    let has_cond_bind_kw = tokens
+        .iter()
+        .any(|t| matches!(&t.kind, RawKind::Iden { name, .. } if name == "if-let" || name == "when-match"));
+    let has_eq_before_arrow_or_block = if has_cond_bind_kw {
+        let mut arr = vec![false; tokens.len()];
+        let mut seen_eq = false;
+        for i in (0..tokens.len()).rev() {
+            arr[i] = seen_eq;
+            match &tokens[i].kind {
+                RawKind::Op(op, _) if op == "=" => seen_eq = true,
+                RawKind::Op(op, _) if op == "->" => seen_eq = false,
+                RawKind::Block(_) => seen_eq = false,
+                _ => {}
+            }
+        }
+        arr
+    } else {
+        Vec::new()
+    };
     let mut arm_ranges: Vec<(usize, usize)> = Vec::new();
     let mut cur_start: Option<usize> = None;
     let mut in_type_ann = false;
     let mut in_body = false;
+    let mut in_cond_bind_pat = false;
 
     for (idx, tok) in tokens.iter().enumerate() {
         match &tok.kind {
@@ -3922,10 +3974,44 @@ fn split_raw_arm_ranges(tokens: &[RawTree]) -> Vec<(usize, usize)> {
                     cur_start = Some(idx);
                 }
                 in_type_ann = false;
+                in_cond_bind_pat = false;
                 in_body = true;
+            }
+            RawKind::Op(op, _) if op == "=" => {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                }
+                if in_cond_bind_pat {
+                    in_cond_bind_pat = false;
+                    in_type_ann = false;
+                }
+            }
+            RawKind::Block(_) => {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                }
+                in_cond_bind_pat = false;
+                in_type_ann = false;
             }
             RawKind::Op(op, _) if op == "," && in_body => {
                 in_type_ann = false;
+            }
+            RawKind::Iden { name, .. } if name == "if-let" || name == "when-match" => {
+                if cur_start.is_none() {
+                    cur_start = Some(idx);
+                }
+                let prev_is_dot =
+                    idx > 0 && matches!(&tokens[idx - 1].kind, RawKind::Op(op, _) if op == ".");
+                let next_disqualifies = tokens.get(idx + 1).is_none_or(|t| {
+                    matches!(
+                        &t.kind,
+                        RawKind::Op(op, _)
+                            if matches!(op.as_str(), "=" | "::" | "," | "->" | "|")
+                    )
+                });
+                if !prev_is_dot && !next_disqualifies && has_eq_before_arrow_or_block[idx] {
+                    in_cond_bind_pat = true;
+                }
             }
             RawKind::Iden { name, .. } if name == "if" => {
                 if cur_start.is_none() {
@@ -3938,7 +4024,8 @@ fn split_raw_arm_ranges(tokens: &[RawTree]) -> Vec<(usize, usize)> {
                     cur_start = Some(idx);
                     in_type_ann = false;
                     in_body = false;
-                } else if in_body {
+                    in_cond_bind_pat = false;
+                } else if in_body && !in_cond_bind_pat {
                     let starts_next = if !in_type_ann {
                         true
                     } else {
@@ -3949,6 +4036,7 @@ fn split_raw_arm_ranges(tokens: &[RawTree]) -> Vec<(usize, usize)> {
                         cur_start = Some(idx);
                         in_type_ann = false;
                         in_body = false;
+                        in_cond_bind_pat = false;
                     }
                 }
             }
@@ -3963,6 +4051,41 @@ fn split_raw_arm_ranges(tokens: &[RawTree]) -> Vec<(usize, usize)> {
         arm_ranges.push((s, tokens.len()));
     }
     arm_ranges
+}
+
+fn raw_block_is_eligible_grammar_body(lines: &[Spanned<Vec<RawTree>>]) -> bool {
+    let mut any_non_empty = false;
+    let mut all_have_arrow = true;
+    for line in lines {
+        if line.item.is_empty() {
+            continue;
+        }
+        if all_have_arrow && matches!(&line.item[0].kind, RawKind::Op(op, _) if op == "|") {
+            return false;
+        }
+        any_non_empty = true;
+        let mut line_has_arrow = false;
+        for (idx, tok) in line.item.iter().enumerate() {
+            match &tok.kind {
+                RawKind::Op(op, _) if op == "->" => line_has_arrow = true,
+                RawKind::Iden { name, .. }
+                    if name == "else"
+                        && !(idx > 0
+                            && matches!(&line.item[idx - 1].kind, RawKind::Op(op, _) if op == "."))
+                        && !line.item.get(idx + 1).is_some_and(|n| {
+                            matches!(&n.kind, RawKind::Op(op, _) if op == "=" || op == "::")
+                        }) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if !line_has_arrow {
+            all_have_arrow = false;
+        }
+    }
+    !(any_non_empty && all_have_arrow)
 }
 
 fn raw_block_can_be_match_arms(lines: &[Spanned<Vec<RawTree>>]) -> bool {
@@ -4024,7 +4147,7 @@ struct PendingRange {
 }
 
 struct PendingCondArena {
-    nodes: Vec<(usize, Option<usize>)>,
+    nodes: Vec<(Option<usize>, Option<usize>)>,
 }
 
 impl PendingCondArena {
@@ -4033,7 +4156,7 @@ impl PendingCondArena {
     }
 
     #[inline]
-    fn singleton(&mut self, flag_idx: usize) -> PendingRange {
+    fn singleton(&mut self, flag_idx: Option<usize>) -> PendingRange {
         let id = self.nodes.len();
         self.nodes.push((flag_idx, None));
         PendingRange { head: id, tail: id }
@@ -4049,7 +4172,7 @@ impl PendingCondArena {
     }
 
     #[inline]
-    fn pop_front(&self, q: PendingRange) -> (usize, Option<PendingRange>) {
+    fn pop_front(&self, q: PendingRange) -> (Option<usize>, Option<PendingRange>) {
         let (flag_idx, next) = self.nodes[q.head];
         (
             flag_idx,
@@ -4070,6 +4193,130 @@ enum CondScanOwner {
         bar_kind: BarBodyKind,
         tentative: Option<(usize, PendingRange)>,
     },
+}
+
+impl CondScanOwner {
+    #[inline]
+    fn is_unsatisfied(self) -> bool {
+        match self {
+            CondScanOwner::HandleBeforeWith | CondScanOwner::BindBeforeEq => true,
+            CondScanOwner::ExpectDo { tentative, .. } => tentative.is_none(),
+        }
+    }
+}
+
+#[inline]
+fn bar_body_accepts(bar_kind: BarBodyKind, is_bar: bool) -> bool {
+    match bar_kind {
+        BarBodyKind::Disallow => !is_bar,
+        BarBodyKind::Require => is_bar,
+        BarBodyKind::Optional => true,
+    }
+}
+
+#[derive(Default)]
+struct CondScanState {
+    owners: Vec<CondScanOwner>,
+    unsat_indices: Vec<usize>,
+    handle_stack: Vec<usize>,
+}
+
+impl CondScanState {
+    #[inline]
+    fn push_owner(&mut self, owner: CondScanOwner) {
+        let idx = self.owners.len();
+        if owner.is_unsatisfied() {
+            self.unsat_indices.push(idx);
+        }
+        if matches!(owner, CondScanOwner::HandleBeforeWith) {
+            self.handle_stack.push(idx);
+        }
+        self.owners.push(owner);
+    }
+
+    #[inline]
+    fn pop_owner(&mut self) {
+        let Some(idx) = self.owners.len().checked_sub(1) else {
+            return;
+        };
+        if self.unsat_indices.last().copied() == Some(idx) {
+            self.unsat_indices.pop();
+        }
+        if self.handle_stack.last().copied() == Some(idx) {
+            self.handle_stack.pop();
+        }
+        self.owners.pop();
+    }
+
+    #[inline]
+    fn no_unsat_above_handle(&self) -> bool {
+        self.unsat_indices.last().copied() <= self.handle_stack.last().copied()
+    }
+
+    #[inline]
+    fn truncate_above_handle(&mut self) {
+        let base = self.handle_stack.last().map_or(0, |&p| p + 1);
+        self.owners.truncate(base);
+        while self.unsat_indices.last().is_some_and(|&u| u >= base) {
+            self.unsat_indices.pop();
+        }
+    }
+
+    #[inline]
+    fn on_with(&mut self) {
+        if let Some(pos) = self.handle_stack.pop() {
+            self.owners.truncate(pos + 1);
+            while self.unsat_indices.last().is_some_and(|&u| u > pos) {
+                self.unsat_indices.pop();
+            }
+            *self.owners.last_mut().unwrap() = CondScanOwner::ExpectDo {
+                min_expr_start: None,
+                bar_kind: BarBodyKind::Require,
+                tentative: None,
+            };
+        } else if self.no_unsat_above_handle() {
+            self.truncate_above_handle();
+        }
+    }
+
+    #[inline]
+    fn on_eq(&mut self, next_k: usize) {
+        if matches!(self.owners.last(), Some(CondScanOwner::BindBeforeEq)) {
+            *self.owners.last_mut().unwrap() = CondScanOwner::ExpectDo {
+                min_expr_start: Some(next_k),
+                bar_kind: BarBodyKind::Disallow,
+                tentative: None,
+            };
+        } else if self.no_unsat_above_handle() {
+            self.truncate_above_handle();
+        }
+    }
+
+    #[inline]
+    fn on_comma(&mut self) {
+        let base = self.handle_stack.last().map_or(0, |&p| p + 1);
+        while self.owners.len() > base {
+            if matches!(
+                self.owners.last(),
+                Some(CondScanOwner::ExpectDo {
+                    bar_kind: BarBodyKind::Optional | BarBodyKind::Disallow,
+                    tentative: Some(_),
+                    ..
+                })
+            ) {
+                self.pop_owner();
+            } else {
+                break;
+            }
+        }
+    }
+
+    #[inline]
+    fn on_boundary(&mut self) {
+        if self.no_unsat_above_handle() {
+            self.truncate_above_handle();
+        }
+    }
 }
 
 fn cond_scan_merge_top_tentative(
@@ -4105,7 +4352,7 @@ fn cond_scan_merge_top_tentative(
 }
 
 fn cond_scan_on_cond_bar_block(
-    stack: &mut Vec<CondScanOwner>,
+    state: &mut CondScanState,
     arena: &mut PendingCondArena,
     flags: &mut [bool],
     block_idx: usize,
@@ -4115,43 +4362,65 @@ fn cond_scan_on_cond_bar_block(
         bar_kind: BarBodyKind::Require | BarBodyKind::Optional,
         tentative: ref mut tent @ None,
         ..
-    }) = stack.last_mut()
+    }) = state.owners.last_mut()
     {
-        *tent = Some((block_idx, arena.singleton(flag_idx)));
-        cond_scan_merge_top_tentative(stack, arena);
+        *tent = Some((block_idx, arena.singleton(Some(flag_idx))));
+        state.unsat_indices.pop();
+        cond_scan_merge_top_tentative(&mut state.owners, arena);
     } else {
         flags[flag_idx] = true;
     }
 }
 
+fn cond_scan_on_grammar_block(
+    state: &mut CondScanState,
+    arena: &mut PendingCondArena,
+    block_idx: usize,
+) {
+    if let Some(CondScanOwner::ExpectDo {
+        min_expr_start: Some(_),
+        bar_kind: BarBodyKind::Disallow | BarBodyKind::Optional,
+        tentative: ref mut tent @ None,
+    }) = state.owners.last_mut()
+    {
+        *tent = Some((block_idx, arena.singleton(None)));
+        state.unsat_indices.pop();
+        cond_scan_merge_top_tentative(&mut state.owners, arena);
+    }
+}
+
 fn cond_scan_on_block(
-    stack: &mut Vec<CondScanOwner>,
+    state: &mut CondScanState,
     arena: &mut PendingCondArena,
     flags: &mut [bool],
     k: usize,
     is_bar: bool,
     can_be_arms: bool,
 ) {
-    // Finalize inner tentative `match` frames on a non-`|` block when an
-    // enclosing owner exists (restricting the `!is_bar && can_be_arms`
-    // fallback strictly to `stack.len() == 1`).
-    while stack.len() > 1
-        && matches!(
-            stack.last(),
+    while state.owners.len() > 1
+        && (matches!(
+            state.owners.last(),
             Some(CondScanOwner::ExpectDo {
                 bar_kind: BarBodyKind::Require,
                 tentative: Some(_),
                 ..
             }) if !is_bar
-        )
+        ) || matches!(
+            state.owners.last(),
+            Some(CondScanOwner::ExpectDo {
+                bar_kind: BarBodyKind::Disallow,
+                tentative: Some(_),
+                ..
+            }) if is_bar
+        ))
     {
-        stack.pop();
+        state.pop_owner();
     }
-    if stack.is_empty() {
+    if state.owners.is_empty() {
         return;
     }
-    if stack.len() == 1 {
-        match stack[0] {
+    if state.owners.len() == 1 {
+        match state.owners[0] {
             CondScanOwner::ExpectDo {
                 bar_kind,
                 tentative: Some((b, q)),
@@ -4163,14 +4432,16 @@ fn cond_scan_on_block(
                     BarBodyKind::Disallow => !is_bar,
                 };
                 if accepts {
-                    let (flag_idx, rest) = arena.pop_front(q);
-                    flags[flag_idx] = true;
+                    let (opt_flag, rest) = arena.pop_front(q);
+                    if let Some(fi) = opt_flag {
+                        flags[fi] = true;
+                    }
                     if let Some(rq) = rest {
-                        if let CondScanOwner::ExpectDo { tentative, .. } = &mut stack[0] {
+                        if let CondScanOwner::ExpectDo { tentative, .. } = &mut state.owners[0] {
                             *tentative = Some((k, rq));
                         }
                     } else {
-                        stack.pop();
+                        state.pop_owner();
                     }
                 }
             }
@@ -4184,7 +4455,7 @@ fn cond_scan_on_block(
                     BarBodyKind::Require | BarBodyKind::Optional => true,
                 };
                 if accepts {
-                    stack.pop();
+                    state.pop_owner();
                 }
             }
             CondScanOwner::HandleBeforeWith | CondScanOwner::BindBeforeEq => {}
@@ -4192,14 +4463,14 @@ fn cond_scan_on_block(
         return;
     }
 
-    match stack.last().copied() {
+    match state.owners.last().copied() {
         Some(CondScanOwner::ExpectDo {
             bar_kind,
             tentative: None,
             ..
         }) => {
             if !(bar_kind == BarBodyKind::Disallow && is_bar) {
-                stack.pop();
+                state.pop_owner();
             }
         }
         Some(CondScanOwner::ExpectDo {
@@ -4207,57 +4478,82 @@ fn cond_scan_on_block(
             tentative: Some((_, q)),
             ..
         }) => {
-            let below_accepts = match stack[stack.len() - 2] {
-                CondScanOwner::ExpectDo {
-                    bar_kind: b_bk, ..
-                } => match b_bk {
-                    BarBodyKind::Disallow => !is_bar,
-                    BarBodyKind::Require => is_bar,
-                    BarBodyKind::Optional => true,
-                },
-                _ => false,
-            };
-            if below_accepts {
-                stack.pop();
-                match stack.last_mut().unwrap() {
+            let unsat_accept = state.unsat_indices.last().copied().filter(|&a| {
+                matches!(
+                    state.owners[a],
                     CondScanOwner::ExpectDo {
-                        tentative: ref mut bt @ None,
+                        bar_kind: a_bk,
+                        tentative: None,
                         ..
-                    } => {
-                        *bt = Some((k, q));
+                    } if bar_body_accepts(a_bk, is_bar)
+                )
+            });
+            if let Some(a) = unsat_accept {
+                let mut merged_q: Option<PendingRange> = None;
+                for frame in &state.owners[a + 1..] {
+                    if let CondScanOwner::ExpectDo {
+                        bar_kind: f_bk,
+                        tentative: Some((_, fq)),
+                        ..
+                    } = *frame
+                    {
+                        if bar_body_accepts(f_bk, is_bar) {
+                            merged_q = Some(match merged_q {
+                                Some(acc) => arena.append(acc, fq),
+                                None => fq,
+                            });
+                        }
                     }
+                }
+                state.owners.truncate(a + 1);
+                state.unsat_indices.pop();
+                let final_q = merged_q.unwrap_or(q);
+                if let CondScanOwner::ExpectDo { tentative, .. } = &mut state.owners[a] {
+                    *tentative = Some((k, final_q));
+                }
+                cond_scan_merge_top_tentative(&mut state.owners, arena);
+            } else {
+                let below_accepts = matches!(
+                    state.owners[state.owners.len() - 2],
                     CondScanOwner::ExpectDo {
+                        bar_kind: b_bk,
+                        tentative: Some(_),
+                        ..
+                    } if bar_body_accepts(b_bk, is_bar)
+                );
+                if below_accepts {
+                    state.pop_owner();
+                    if let Some(CondScanOwner::ExpectDo {
                         tentative: Some((ref mut bb, ref mut bq)),
                         ..
-                    } => {
+                    }) = state.owners.last_mut()
+                    {
                         let combined = arena.append(*bq, q);
-                        let (flag_idx, rest) = arena.pop_front(combined);
-                        flags[flag_idx] = true;
+                        let (opt_flag, rest) = arena.pop_front(combined);
+                        if let Some(fi) = opt_flag {
+                            flags[fi] = true;
+                        }
                         if let Some(rq) = rest {
                             *bb = k;
                             *bq = rq;
                         } else {
-                            stack.pop();
+                            state.pop_owner();
                         }
                     }
-                    _ => unreachable!(),
-                }
-                cond_scan_merge_top_tentative(stack, arena);
-            } else {
-                let top_accepts = match bar_kind {
-                    BarBodyKind::Require => is_bar,
-                    BarBodyKind::Optional => true,
-                    BarBodyKind::Disallow => !is_bar,
-                };
-                if top_accepts {
-                    let (flag_idx, rest) = arena.pop_front(q);
-                    flags[flag_idx] = true;
+                    cond_scan_merge_top_tentative(&mut state.owners, arena);
+                } else if bar_body_accepts(bar_kind, is_bar) {
+                    let (opt_flag, rest) = arena.pop_front(q);
+                    if let Some(fi) = opt_flag {
+                        flags[fi] = true;
+                    }
                     if let Some(rq) = rest {
-                        if let Some(CondScanOwner::ExpectDo { tentative, .. }) = stack.last_mut() {
+                        if let Some(CondScanOwner::ExpectDo { tentative, .. }) =
+                            state.owners.last_mut()
+                        {
                             *tentative = Some((k, rq));
                         }
                     } else {
-                        stack.pop();
+                        state.pop_owner();
                     }
                 }
             }
@@ -4278,9 +4574,7 @@ fn raw_find_cond_block_indices(seq: &[RawTree]) -> Vec<bool> {
     }
     let mut flags = vec![false; seq.len()];
     let mut arena = PendingCondArena::new();
-    let mut stack: Vec<CondScanOwner> = Vec::new();
-    let mut handle_before_with_count = 0usize;
-    let mut last_block_idx: Option<Option<usize>> = None;
+    let mut state = CondScanState::default();
 
     let mut k = 0usize;
     while k < seq.len() {
@@ -4291,7 +4585,7 @@ fn raw_find_cond_block_indices(seq: &[RawTree]) -> Vec<bool> {
         );
         match &seq[k].kind {
             RawKind::Block(lines) => {
-                let is_top_expr_block = match stack.last() {
+                let is_top_expr_block = match state.owners.last() {
                     Some(CondScanOwner::ExpectDo { min_expr_start, .. }) => {
                         *min_expr_start == Some(k)
                             || (min_expr_start.is_some()
@@ -4310,53 +4604,30 @@ fn raw_find_cond_block_indices(seq: &[RawTree]) -> Vec<bool> {
                 } else {
                     raw_block_can_be_match_arms(lines)
                 };
-                cond_scan_on_block(&mut stack, &mut arena, &mut flags, k, is_bar, can_be_arms);
+                cond_scan_on_block(&mut state, &mut arena, &mut flags, k, is_bar, can_be_arms);
             }
             RawKind::Op(op, _) if op == "=" => {
-                if matches!(stack.last(), Some(CondScanOwner::BindBeforeEq)) {
-                    *stack.last_mut().unwrap() = CondScanOwner::ExpectDo {
-                        min_expr_start: Some(k + 1),
-                        bar_kind: BarBodyKind::Disallow,
-                        tentative: None,
-                    };
-                }
+                state.on_eq(k + 1);
+            }
+            RawKind::Op(op, _) if op == "," => {
+                state.on_comma();
             }
             RawKind::Iden { name, .. } if !prev_is_dot && !next_is_field_op => match name.as_str() {
+                "else" => {
+                    state.on_boundary();
+                }
                 "handle" | "restart" => {
-                    stack.push(CondScanOwner::HandleBeforeWith);
-                    handle_before_with_count += 1;
+                    state.push_owner(CondScanOwner::HandleBeforeWith);
                 }
                 "with" => {
-                    if handle_before_with_count == 0 {
-                        while matches!(
-                            stack.last(),
-                            Some(CondScanOwner::ExpectDo {
-                                bar_kind: BarBodyKind::Require,
-                                tentative: Some(_),
-                                ..
-                            })
-                        ) {
-                            stack.pop();
-                        }
-                    } else if let Some(pos) = stack
-                        .iter()
-                        .rposition(|o| matches!(o, CondScanOwner::HandleBeforeWith))
-                    {
-                        stack.truncate(pos + 1);
-                        *stack.last_mut().unwrap() = CondScanOwner::ExpectDo {
-                            min_expr_start: None,
-                            bar_kind: BarBodyKind::Require,
-                            tentative: None,
-                        };
-                        handle_before_with_count -= 1;
-                    }
+                    state.on_with();
                 }
                 "if-let" | "when-match" => {
-                    stack.push(CondScanOwner::BindBeforeEq);
+                    state.push_owner(CondScanOwner::BindBeforeEq);
                 }
                 "if" => {
-                    if !matches!(stack.last(), Some(CondScanOwner::BindBeforeEq)) {
-                        stack.push(CondScanOwner::ExpectDo {
+                    if !matches!(state.owners.last(), Some(CondScanOwner::BindBeforeEq)) {
+                        state.push_owner(CondScanOwner::ExpectDo {
                             min_expr_start: Some(k + 1),
                             bar_kind: BarBodyKind::Disallow,
                             tentative: None,
@@ -4364,14 +4635,14 @@ fn raw_find_cond_block_indices(seq: &[RawTree]) -> Vec<bool> {
                     }
                 }
                 "match" => {
-                    stack.push(CondScanOwner::ExpectDo {
+                    state.push_owner(CondScanOwner::ExpectDo {
                         min_expr_start: Some(k + 1),
                         bar_kind: BarBodyKind::Require,
                         tentative: None,
                     });
                 }
                 "when-pipe" | "some-pipe" => {
-                    stack.push(CondScanOwner::ExpectDo {
+                    state.push_owner(CondScanOwner::ExpectDo {
                         min_expr_start: Some(k + 1),
                         bar_kind: BarBodyKind::Optional,
                         tentative: None,
@@ -4381,7 +4652,7 @@ fn raw_find_cond_block_indices(seq: &[RawTree]) -> Vec<bool> {
                     if let Some(RawKind::Block(lines)) = seq.get(k + 1).map(|t| &t.kind) {
                         if raw_block_starts_with_bar(lines) {
                             cond_scan_on_cond_bar_block(
-                                &mut stack,
+                                &mut state,
                                 &mut arena,
                                 &mut flags,
                                 k + 1,
@@ -4405,15 +4676,13 @@ fn raw_find_cond_block_indices(seq: &[RawTree]) -> Vec<bool> {
                         None
                     };
                     if let Some(gb) = gb {
-                        let last_blk = *last_block_idx.get_or_insert_with(|| {
-                            seq.iter().rposition(|t| matches!(t.kind, RawKind::Block(_)))
-                        });
-                        if last_blk.is_some_and(|last| last > gb) {
-                            stack.push(CondScanOwner::ExpectDo {
-                                min_expr_start: None,
-                                bar_kind: BarBodyKind::Disallow,
-                                tentative: None,
-                            });
+                        if matches!(
+                            &seq[gb].kind,
+                            RawKind::Block(lines) if raw_block_is_eligible_grammar_body(lines)
+                        ) {
+                            cond_scan_on_grammar_block(&mut state, &mut arena, gb);
+                            k = gb + 1;
+                            continue;
                         }
                     }
                 }
@@ -4426,7 +4695,7 @@ fn raw_find_cond_block_indices(seq: &[RawTree]) -> Vec<bool> {
                         Some(RawKind::Iden { name, .. }) if name == "for"
                     );
                     if has_hdr {
-                        stack.push(CondScanOwner::ExpectDo {
+                        state.push_owner(CondScanOwner::ExpectDo {
                             min_expr_start: None,
                             bar_kind: BarBodyKind::Disallow,
                             tentative: None,
@@ -4434,14 +4703,14 @@ fn raw_find_cond_block_indices(seq: &[RawTree]) -> Vec<bool> {
                     }
                 }
                 "handler" | "on-effect" | "on-raise" | "on-warn" | "on-restart" => {
-                    stack.push(CondScanOwner::ExpectDo {
+                    state.push_owner(CondScanOwner::ExpectDo {
                         min_expr_start: None,
                         bar_kind: BarBodyKind::Require,
                         tentative: None,
                     });
                 }
                 "module" => {
-                    stack.push(CondScanOwner::ExpectDo {
+                    state.push_owner(CondScanOwner::ExpectDo {
                         min_expr_start: None,
                         bar_kind: BarBodyKind::Disallow,
                         tentative: None,
@@ -4627,7 +4896,7 @@ fn collect_binders_in_seq(
                         Some(RawKind::Op(op, _)) if op == "|"
                     ) {
                         collect_binders_in_arm_slice(&line.item, binders);
-                    } else if let Some(eq) = find_op(&line.item, "=") {
+                    } else if let Some(eq) = find_outer_eq(&line.item) {
                         collect_binders_in_seq(&line.item[eq + 1..], binders, false);
                     } else {
                         collect_binders_in_seq(&line.item, binders, true);
@@ -4649,47 +4918,184 @@ fn collect_binders_in_seq(
         }
     }
 
-    if let Some(eq) = find_op(seq, "=") {
-        let lhs = &seq[..eq];
-        let pat_lhs = if lhs.len() >= 2
-            && matches!(
-                &lhs[0].kind,
-                RawKind::Iden { name, .. } if matches!(name.as_str(), "if-let" | "when-match")
-            )
-        {
-            match_arm_pattern_prefix(&lhs[1..])
-        } else if lhs.len() >= 3
-            && matches!(&lhs[0].kind, RawKind::Iden { name, .. } if name == "else")
-            && matches!(
-                &lhs[1].kind,
-                RawKind::Iden { name, .. } if matches!(name.as_str(), "if-let" | "when-match")
-            )
-        {
-            match_arm_pattern_prefix(&lhs[2..])
-        } else {
-            lhs
-        };
-        collect_pattern_binders(pat_lhs, binders, false);
-        let rhs = &seq[eq + 1..];
-        if let Some(rhs_eq) = find_op(rhs, "=") {
-            if rhs_eq >= 2
-                && matches!(
-                    &rhs[0].kind,
-                    RawKind::Iden { name, .. } if matches!(name.as_str(), "if-let" | "when-match")
-                )
-            {
-                collect_pattern_binders(match_arm_pattern_prefix(&rhs[1..rhs_eq]), binders, false);
-            }
-        } else if let Some(arrow) = find_op(rhs, "->") {
-            let pat_slice = match_arm_pattern_prefix(&rhs[..arrow]);
-            collect_pattern_binders(pat_slice, binders, false);
-        }
-    } else if let Some(arrow) = find_op(seq, "->") {
-        // For match arms `| pat if guard -> body`, stop extracting binders at `if`
-        // so functions/variables referenced inside the guard are never treated as binders.
-        let pat_slice = match_arm_pattern_prefix(&seq[..arrow]);
-        collect_pattern_binders(pat_slice, binders, false);
+    let pat_ranges = collect_seq_pattern_ranges(seq, at_block_line);
+    for (pat_start, pat_end) in pat_ranges {
+        collect_pattern_binders(&seq[pat_start..pat_end], binders, false);
     }
+}
+
+/// Structurally locates every `if-let` / `when-match` conditional-bind macro
+/// invocation in `seq`, returning `(kw_idx, pat_end_idx, eq_idx)` for each.
+/// Preserves genuine user bindings named `if-let` / `when-match` (such as
+/// `if-let :: Int = 10`, `if-let, b = (10, 20)`, `if-let = 10`, or function
+/// clauses without a trailing conditional-bind body block).
+fn find_cond_bind_spans(seq: &[RawTree]) -> Vec<(usize, usize, usize)> {
+    let Some(last_block) = seq
+        .iter()
+        .rposition(|t| matches!(t.kind, RawKind::Block(_)))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k < seq.len() && k + 3 <= last_block {
+        let is_cb_kw = matches!(
+            &seq[k].kind,
+            RawKind::Iden { name, .. } if matches!(name.as_str(), "if-let" | "when-match")
+        );
+        let prev_is_dot = k > 0 && matches!(&seq[k - 1].kind, RawKind::Op(op, _) if op == ".");
+        let next_disqualifies = seq.get(k + 1).is_none_or(|t| {
+            matches!(
+                &t.kind,
+                RawKind::Op(op, _) if matches!(op.as_str(), "::" | "," | "=" | "->")
+            )
+        });
+        if is_cb_kw && !prev_is_dot && !next_disqualifies {
+            let mut eq_opt = None;
+            let mut stop_j = seq.len();
+            for (j, tok) in seq.iter().enumerate().skip(k + 1) {
+                match &tok.kind {
+                    RawKind::Op(op, _) if op == "=" => {
+                        eq_opt = Some(j);
+                        break;
+                    }
+                    RawKind::Block(_) => {
+                        stop_j = j;
+                        break;
+                    }
+                    RawKind::Op(op, _) if op == "->" => {
+                        stop_j = j;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(eq_k) = eq_opt {
+                if eq_k + 2 > last_block {
+                    break;
+                }
+                if eq_k > k + 1 {
+                    let pat_len = match_arm_pattern_prefix(&seq[k + 1..eq_k]).len();
+                    out.push((k, k + 1 + pat_len, eq_k));
+                    k = eq_k + 1;
+                    continue;
+                }
+            } else {
+                if stop_j >= seq.len() {
+                    break;
+                }
+                k = stop_j + 1;
+                continue;
+            }
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Returns the first top-level `=` index in `seq` that belongs to an enclosing
+/// assignment rather than an `if-let` / `when-match` conditional-bind form.
+fn find_outer_eq(seq: &[RawTree]) -> Option<usize> {
+    let cond_binds = find_cond_bind_spans(seq);
+    let limit = cond_binds.first().map_or(seq.len(), |&(kw, _, _)| kw);
+    find_op(&seq[..limit], "=")
+}
+
+fn scan_lambda_pat_ranges(
+    seq: &[RawTree],
+    start: usize,
+    end: usize,
+    initial_seg_start: Option<usize>,
+    allow_comma_before_first_arrow: bool,
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    let mut seg_start = initial_seg_start;
+    let mut seen_arrow = false;
+    for k in start..end {
+        let prev_is_dot =
+            k > start && matches!(&seq[k - 1].kind, RawKind::Op(op, _) if op == ".");
+        match &seq[k].kind {
+            RawKind::Op(op, _) if op == "->" => {
+                if let Some(s) = seg_start {
+                    if k > s {
+                        let pat_len = match_arm_pattern_prefix(&seq[s..k]).len();
+                        if pat_len > 0 {
+                            ranges.push((s, s + pat_len));
+                        }
+                    }
+                }
+                seen_arrow = true;
+                seg_start = Some(k + 1);
+            }
+            RawKind::Op(op, _) if matches!(op.as_str(), "|>" | "|?>" | "=" | ":=") => {
+                seg_start = Some(k + 1);
+            }
+            RawKind::Op(op, _) if op == "," => {
+                if allow_comma_before_first_arrow || seen_arrow {
+                    seg_start = Some(k + 1);
+                }
+            }
+            RawKind::Iden { name, .. } if !prev_is_dot && name == "else" => {
+                seg_start = Some(k + 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Computes all pattern token sub-ranges `(start, end)` inside `seq` for
+/// top-level assignments, lambdas, unbarred match arms, and structural
+/// `if-let` / `when-match` conditional-bind forms without ever marking
+/// `"if-let"` / `"when-match"` or preceding free variables as patterns.
+fn collect_seq_pattern_ranges(seq: &[RawTree], at_block_line: bool) -> Vec<(usize, usize)> {
+    let cond_binds = find_cond_bind_spans(seq);
+    let first_cb_kw = cond_binds.first().map_or(seq.len(), |&(kw, _, _)| kw);
+    let mut ranges = Vec::new();
+
+    if let Some(eq) = find_op(&seq[..first_cb_kw], "=") {
+        if eq > 0 {
+            ranges.push((0, eq));
+        }
+        let rhs_start = eq + 1;
+        scan_lambda_pat_ranges(seq, rhs_start, first_cb_kw, Some(rhs_start), true, &mut ranges);
+    } else if find_op(&seq[..first_cb_kw], "->").is_some() {
+        scan_lambda_pat_ranges(
+            seq,
+            0,
+            first_cb_kw,
+            Some(0),
+            !at_block_line,
+            &mut ranges,
+        );
+    } else if let Some(&(_, _, last_eq)) = cond_binds.last() {
+        // Unbarred match arm with a conditional-bind guard:
+        // `pat if <... if-let pat2 = expr do ... end> -> body`.
+        if let Some(if_pos) = seq[..first_cb_kw]
+            .iter()
+            .position(|tok| matches!(&tok.kind, RawKind::Iden { name, .. } if name == "if"))
+        {
+            if if_pos > 0 && find_op(&seq[last_eq + 1..], "->").is_some() {
+                ranges.push((0, if_pos));
+            }
+        }
+    }
+
+    for (cb_idx, &(kw_idx, pat_end, eq_idx)) in cond_binds.iter().enumerate() {
+        if pat_end > kw_idx + 1 {
+            ranges.push((kw_idx + 1, pat_end));
+        }
+        let next_cb_kw = cond_binds
+            .get(cb_idx + 1)
+            .map_or(seq.len(), |&(next_kw, _, _)| next_kw);
+        let rhs_start = eq_idx + 1;
+        let rhs_end = seq[rhs_start..next_cb_kw]
+            .iter()
+            .position(|t| matches!(t.kind, RawKind::Block(_)))
+            .map_or(next_cb_kw, |rel| rhs_start + rel);
+        scan_lambda_pat_ranges(seq, rhs_start, rhs_end, Some(rhs_start), true, &mut ranges);
+        scan_lambda_pat_ranges(seq, rhs_end, next_cb_kw, None, true, &mut ranges);
+    }
+    ranges
 }
 
 /// Collects binders from a `handle` or `restart` arm line such as
@@ -5021,8 +5427,14 @@ fn is_fn_equation_lhs_tokens(lhs: &[Spanned<TokenTree>]) -> bool {
     }
     if matches!(
         &lhs[1].item,
-        TokenTree::Op(op, _) if matches!(op.as_str(), "::" | ",")
+        TokenTree::Op(op, _) if matches!(op.as_str(), "::" | "," | "->")
     ) || matches!(&lhs[1].item, TokenTree::Iden(s) if s == "as")
+    {
+        return false;
+    }
+    if lhs
+        .iter()
+        .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
     {
         return false;
     }
@@ -5102,7 +5514,29 @@ fn is_lambda_or_eq_lhs(name: &str, tokens: &[Spanned<TokenTree>], head_len: usiz
         match &tok.item {
             TokenTree::Op(op, _) if op == "->" || op == "=" => return saw_param,
             TokenTree::Iden(kw)
-                if matches!(kw.as_str(), "else" | "and" | "or" | "match" | "do") =>
+                if matches!(
+                    kw.as_str(),
+                    "else"
+                        | "and"
+                        | "or"
+                        | "match"
+                        | "do"
+                        | "defer"
+                        | "mod"
+                        | "rem"
+                        | "if"
+                        | "if-let"
+                        | "when-match"
+                        | "when-pipe"
+                        | "some-pipe"
+                        | "handle"
+                        | "restart"
+                        | "with"
+                        | "handler"
+                        | "module"
+                        | "grammar"
+                        | "actions"
+                ) =>
             {
                 return false;
             }
@@ -5164,6 +5598,26 @@ fn extract_line_binding_shadows<F: Fn(&str) -> bool>(
     };
     let eq_idx = start + eq_rel;
     let lhs = &tokens[start..eq_idx];
+    if lhs
+        .iter()
+        .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "->"))
+        || (eq_belongs_to_conditional_bind_tt(&tokens[..=eq_idx], InlineExpandCtx::BLOCK_LINE)
+            && find_block_terminated_end(
+                tokens,
+                eq_idx,
+                BlockTermOpts {
+                    starts_before_eq: true,
+                    stop_at_comma: false,
+                    stop_at_else: false,
+                    reserve_outer_block: false,
+                    cond_blocks: None,
+                },
+                None,
+            )
+            .is_some())
+    {
+        return (block_shadows, line_param_shadows, false);
+    }
     let rhs = &tokens[eq_idx + 1..];
     if !is_mut && is_fn_equation_lhs_tokens(lhs) {
         if let TokenTree::Iden(fn_name) = &lhs[0].item {
@@ -5867,20 +6321,15 @@ fn apply_hygiene_seq(
         Vec::new()
     };
 
-    // Identify pattern prefix ranges within statement / lambda / match-arm sequences
-    // so record patterns `{ target }` inside `pat = expr`, `pat -> body`, and
-    // `| pat if guard -> body` expand punned binders while preserving field names.
-    let eq_pos = if !in_pattern { find_op(&seq, "=") } else { None };
-    let arrow_pos = if !in_pattern {
-        let search_from = eq_pos.map(|p| p + 1).unwrap_or(0);
-        find_op(&seq[search_from..], "->").map(|rel| search_from + rel)
+    // Identify pattern prefix ranges within statement / lambda / match-arm /
+    // structural `if-let` / `when-match` sequences so record patterns `{ target }`
+    // expand punned binders while preserving field names and leaving free
+    // variables and `if-let` / `when-match` heads outside pattern mode.
+    let pat_ranges: Vec<(usize, usize)> = if !in_pattern {
+        collect_seq_pattern_ranges(&seq, at_block_line)
     } else {
-        None
+        Vec::new()
     };
-    let arrow_pat_end = arrow_pos.map(|ap| {
-        let start = eq_pos.map(|p| p + 1).unwrap_or(0);
-        start + match_arm_pattern_prefix(&seq[start..ap]).len()
-    });
 
     let mut out = Vec::with_capacity(seq.len());
     let mut prev_was_dot = false;
@@ -5888,11 +6337,9 @@ fn apply_hygiene_seq(
     for (idx, item) in seq.into_iter().enumerate() {
         let is_dot = matches!(&item.kind, RawKind::Op(op, _) if op == ".");
         let elem_in_pattern = in_pattern
-            || eq_pos.is_some_and(|eq| idx < eq)
-            || arrow_pat_end.is_some_and(|pe| {
-                let start = eq_pos.map(|p| p + 1).unwrap_or(0);
-                idx >= start && idx < pe
-            });
+            || pat_ranges
+                .iter()
+                .any(|&(start, end)| idx >= start && idx < end);
         if cond_flags.get(idx).copied().unwrap_or(false) {
             if let RawKind::Block(lines) = item.kind {
                 let new_lines = apply_hygiene_cond_block(lines, binders, expansion_id, qualify);
@@ -6476,6 +6923,8 @@ struct InlineExpandState<'a> {
     depth: usize,
     block_end_cache: BlockEndCache,
     last_block_idx: Option<Option<usize>>,
+    default_if_cond_stop: Option<(usize, Option<usize>)>,
+    cond_blocks: &'a [bool],
 }
 
 impl InlineExpandState<'_> {
@@ -6507,8 +6956,46 @@ enum MacroInnerOwner {
         min_expr_start: Option<usize>,
         bind_start: Option<usize>,
         bar_kind: BarBodyKind,
-        tentative: Option<usize>,
+        tentative: Option<(usize, usize)>,
     },
+}
+
+fn macro_block_is_eligible_grammar_body(tree: &TokenTree) -> bool {
+    let TokenTree::Block(lines) = tree else {
+        return false;
+    };
+    let mut any_non_empty = false;
+    let mut all_have_arrow = true;
+    for line in lines {
+        if line.item.is_empty() {
+            continue;
+        }
+        if all_have_arrow && matches!(&line.item[0].item, TokenTree::Op(op, _) if op == "|") {
+            return false;
+        }
+        any_non_empty = true;
+        let mut line_has_arrow = false;
+        for (idx, tok) in line.item.iter().enumerate() {
+            match &tok.item {
+                TokenTree::Op(op, _) if op == "->" => line_has_arrow = true,
+                TokenTree::Iden(kw)
+                    if kw == "else"
+                        && !(idx > 0
+                            && matches!(&line.item[idx - 1].item, TokenTree::Op(op, _) if op == "."))
+                        && !line.item.get(idx + 1).is_some_and(|n| {
+                            matches!(&n.item, TokenTree::Op(op, _) if op == "=" || op == "::")
+                        }) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        if !line_has_arrow {
+            all_have_arrow = false;
+        }
+    }
+    !(any_non_empty && all_have_arrow)
 }
 
 fn macro_block_can_be_match_arms(tree: &TokenTree) -> bool {
@@ -6558,9 +7045,7 @@ fn find_cond_block_indices(tokens: &[Spanned<TokenTree>]) -> Vec<bool> {
     }
     let mut flags = vec![false; tokens.len()];
     let mut arena = PendingCondArena::new();
-    let mut stack: Vec<CondScanOwner> = Vec::new();
-    let mut handle_before_with_count = 0usize;
-    let mut last_block_idx: Option<Option<usize>> = None;
+    let mut state = CondScanState::default();
 
     let mut k = 0usize;
     while k < tokens.len() {
@@ -6571,7 +7056,7 @@ fn find_cond_block_indices(tokens: &[Spanned<TokenTree>]) -> Vec<bool> {
         );
         match &tokens[k].item {
             TokenTree::Block(_) => {
-                let is_top_expr_block = match stack.last() {
+                let is_top_expr_block = match state.owners.last() {
                     Some(CondScanOwner::ExpectDo { min_expr_start, .. }) => {
                         *min_expr_start == Some(k)
                             || (min_expr_start.is_some()
@@ -6590,53 +7075,30 @@ fn find_cond_block_indices(tokens: &[Spanned<TokenTree>]) -> Vec<bool> {
                 } else {
                     macro_block_can_be_match_arms(&tokens[k].item)
                 };
-                cond_scan_on_block(&mut stack, &mut arena, &mut flags, k, is_bar, can_be_arms);
+                cond_scan_on_block(&mut state, &mut arena, &mut flags, k, is_bar, can_be_arms);
             }
             TokenTree::Op(op, _) if op == "=" => {
-                if matches!(stack.last(), Some(CondScanOwner::BindBeforeEq)) {
-                    *stack.last_mut().unwrap() = CondScanOwner::ExpectDo {
-                        min_expr_start: Some(k + 1),
-                        bar_kind: BarBodyKind::Disallow,
-                        tentative: None,
-                    };
-                }
+                state.on_eq(k + 1);
+            }
+            TokenTree::Op(op, _) if op == "," => {
+                state.on_comma();
             }
             TokenTree::Iden(s) if !prev_is_dot && !next_is_field_op => match s.as_str() {
+                "else" => {
+                    state.on_boundary();
+                }
                 "handle" | "restart" => {
-                    stack.push(CondScanOwner::HandleBeforeWith);
-                    handle_before_with_count += 1;
+                    state.push_owner(CondScanOwner::HandleBeforeWith);
                 }
                 "with" => {
-                    if handle_before_with_count == 0 {
-                        while matches!(
-                            stack.last(),
-                            Some(CondScanOwner::ExpectDo {
-                                bar_kind: BarBodyKind::Require,
-                                tentative: Some(_),
-                                ..
-                            })
-                        ) {
-                            stack.pop();
-                        }
-                    } else if let Some(pos) = stack
-                        .iter()
-                        .rposition(|o| matches!(o, CondScanOwner::HandleBeforeWith))
-                    {
-                        stack.truncate(pos + 1);
-                        *stack.last_mut().unwrap() = CondScanOwner::ExpectDo {
-                            min_expr_start: None,
-                            bar_kind: BarBodyKind::Require,
-                            tentative: None,
-                        };
-                        handle_before_with_count -= 1;
-                    }
+                    state.on_with();
                 }
                 "if-let" | "when-match" => {
-                    stack.push(CondScanOwner::BindBeforeEq);
+                    state.push_owner(CondScanOwner::BindBeforeEq);
                 }
                 "if" => {
-                    if !matches!(stack.last(), Some(CondScanOwner::BindBeforeEq)) {
-                        stack.push(CondScanOwner::ExpectDo {
+                    if !matches!(state.owners.last(), Some(CondScanOwner::BindBeforeEq)) {
+                        state.push_owner(CondScanOwner::ExpectDo {
                             min_expr_start: Some(k + 1),
                             bar_kind: BarBodyKind::Disallow,
                             tentative: None,
@@ -6644,14 +7106,14 @@ fn find_cond_block_indices(tokens: &[Spanned<TokenTree>]) -> Vec<bool> {
                     }
                 }
                 "match" => {
-                    stack.push(CondScanOwner::ExpectDo {
+                    state.push_owner(CondScanOwner::ExpectDo {
                         min_expr_start: Some(k + 1),
                         bar_kind: BarBodyKind::Require,
                         tentative: None,
                     });
                 }
                 "when-pipe" | "some-pipe" => {
-                    stack.push(CondScanOwner::ExpectDo {
+                    state.push_owner(CondScanOwner::ExpectDo {
                         min_expr_start: Some(k + 1),
                         bar_kind: BarBodyKind::Optional,
                         tentative: None,
@@ -6663,7 +7125,7 @@ fn find_cond_block_indices(tokens: &[Spanned<TokenTree>]) -> Vec<bool> {
                         .is_some_and(|t| macro_block_starts_with_bar(&t.item))
                     {
                         cond_scan_on_cond_bar_block(
-                            &mut stack,
+                            &mut state,
                             &mut arena,
                             &mut flags,
                             k + 1,
@@ -6691,17 +7153,10 @@ fn find_cond_block_indices(tokens: &[Spanned<TokenTree>]) -> Vec<bool> {
                         None
                     };
                     if let Some(gb) = gb {
-                        let last_blk = *last_block_idx.get_or_insert_with(|| {
-                            tokens
-                                .iter()
-                                .rposition(|t| matches!(t.item, TokenTree::Block(_)))
-                        });
-                        if last_blk.is_some_and(|last| last > gb) {
-                            stack.push(CondScanOwner::ExpectDo {
-                                min_expr_start: None,
-                                bar_kind: BarBodyKind::Disallow,
-                                tentative: None,
-                            });
+                        if macro_block_is_eligible_grammar_body(&tokens[gb].item) {
+                            cond_scan_on_grammar_block(&mut state, &mut arena, gb);
+                            k = gb + 1;
+                            continue;
                         }
                     }
                 }
@@ -6714,7 +7169,7 @@ fn find_cond_block_indices(tokens: &[Spanned<TokenTree>]) -> Vec<bool> {
                         Some(TokenTree::Iden(w)) if w == "for"
                     );
                     if has_hdr {
-                        stack.push(CondScanOwner::ExpectDo {
+                        state.push_owner(CondScanOwner::ExpectDo {
                             min_expr_start: None,
                             bar_kind: BarBodyKind::Disallow,
                             tentative: None,
@@ -6722,14 +7177,14 @@ fn find_cond_block_indices(tokens: &[Spanned<TokenTree>]) -> Vec<bool> {
                     }
                 }
                 "handler" | "on-effect" | "on-raise" | "on-warn" | "on-restart" => {
-                    stack.push(CondScanOwner::ExpectDo {
+                    state.push_owner(CondScanOwner::ExpectDo {
                         min_expr_start: None,
                         bar_kind: BarBodyKind::Require,
                         tentative: None,
                     });
                 }
                 "module" => {
-                    stack.push(CondScanOwner::ExpectDo {
+                    state.push_owner(CondScanOwner::ExpectDo {
                         min_expr_start: None,
                         bar_kind: BarBodyKind::Disallow,
                         tentative: None,
@@ -6777,20 +7232,28 @@ fn is_block_prefix_tok(tok: &TokenTree) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct BlockTermOpts {
+struct BlockTermOpts<'a> {
     starts_before_eq: bool,
     stop_at_comma: bool,
     stop_at_else: bool,
     reserve_outer_block: bool,
+    cond_blocks: Option<&'a [bool]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TentativeCacheProp {
+    None,
+    All,
+    ReservedOnly,
 }
 
 fn propagate_block_end_cache(
     cache: Option<&mut BlockEndCache>,
     key: (usize, usize, bool, bool, bool, bool),
-    opts: BlockTermOpts,
+    opts: BlockTermOpts<'_>,
     result: Option<usize>,
     inner: &[MacroInnerOwner],
-    can_propagate_tentative: bool,
+    prop: TentativeCacheProp,
     eof_last_stop_delim: Option<Option<usize>>,
 ) {
     let Some(cache) = cache else {
@@ -6798,26 +7261,41 @@ fn propagate_block_end_cache(
     };
     let slice_len = key.0;
     cache.insert(key, result);
-    if can_propagate_tentative {
+    if prop != TentativeCacheProp::None {
         for owner in inner {
             if let MacroInnerOwner::ExpectDo {
                 min_expr_start: Some(s),
                 bar_kind: BarBodyKind::Optional,
-                tentative: Some(t),
+                tentative: Some((t, _)),
                 ..
             } = *owner
             {
-                cache.insert(
-                    (
-                        slice_len,
-                        s,
-                        false,
-                        opts.stop_at_comma,
-                        opts.stop_at_else,
-                        false,
-                    ),
-                    Some(t + 1),
-                );
+                if prop == TentativeCacheProp::All {
+                    cache.insert(
+                        (
+                            slice_len,
+                            s,
+                            false,
+                            opts.stop_at_comma,
+                            opts.stop_at_else,
+                            false,
+                        ),
+                        Some(t + 1),
+                    );
+                }
+                if opts.reserve_outer_block {
+                    cache.insert(
+                        (
+                            slice_len,
+                            s,
+                            false,
+                            opts.stop_at_comma,
+                            opts.stop_at_else,
+                            true,
+                        ),
+                        Some(t + 1),
+                    );
+                }
             }
         }
     }
@@ -6890,10 +7368,251 @@ fn propagate_block_end_cache(
     }
 }
 
+struct MacroBlockTermState {
+    outer_bar: BarBodyKind,
+    waiting_eq: bool,
+    reserve_outer_block: bool,
+    outer_tentative: Option<(usize, usize)>,
+    outer_tentative_from_grammar: bool,
+    confirmed_second: Option<usize>,
+    inner: Vec<MacroInnerOwner>,
+    unsat_inner: Vec<usize>,
+}
+
+impl MacroBlockTermState {
+    #[inline]
+    fn push_inner(&mut self, owner: MacroInnerOwner) {
+        self.unsat_inner.push(self.inner.len());
+        self.inner.push(owner);
+    }
+
+    #[inline]
+    fn pop_inner(&mut self) {
+        if let Some(idx) = self.inner.len().checked_sub(1) {
+            if self.unsat_inner.last().copied() == Some(idx) {
+                self.unsat_inner.pop();
+            }
+            self.inner.pop();
+        }
+    }
+
+    /// Resolves a non-expression `TokenTree::Block` at index `k` against the active
+    /// `find_block_terminated_end` owner state, implementing multi-frame tentative
+    /// cascade and mixed-kind shielding in O(1) amortized time. Returns `Some(end)`
+    /// when the outer macro call terminates at `end`.
+    fn on_block(&mut self, k: usize, is_bar: bool) -> Option<usize> {
+        while matches!(
+            self.inner.last(),
+            Some(&MacroInnerOwner::ExpectDo {
+                bar_kind: BarBodyKind::Require,
+                tentative: Some(_),
+                ..
+            }) if !is_bar
+        ) || matches!(
+            self.inner.last(),
+            Some(&MacroInnerOwner::ExpectDo {
+                bar_kind: BarBodyKind::Disallow,
+                tentative: Some(_),
+                ..
+            }) if is_bar
+        ) {
+            self.pop_inner();
+        }
+
+        if !self.inner.is_empty() {
+            match self.inner.last().copied() {
+                Some(MacroInnerOwner::ExpectDo {
+                    bar_kind,
+                    tentative: None,
+                    ..
+                }) => {
+                    if !(bar_kind == BarBodyKind::Disallow && is_bar) {
+                        self.pop_inner();
+                    }
+                }
+                Some(MacroInnerOwner::ExpectDo {
+                    bar_kind,
+                    tentative: Some((_, top_cnt)),
+                    ..
+                }) => {
+                    if let Some(&a) = self.unsat_inner.last() {
+                        let a_accepts = matches!(
+                            self.inner[a],
+                            MacroInnerOwner::ExpectDo {
+                                bar_kind: a_bk,
+                                tentative: None,
+                                ..
+                            } if bar_body_accepts(a_bk, is_bar)
+                        );
+                        if a_accepts {
+                            let mut pending_sum = 0usize;
+                            for frame in &self.inner[a + 1..] {
+                                if let MacroInnerOwner::ExpectDo {
+                                    bar_kind: f_bk,
+                                    tentative: Some((_, fc)),
+                                    ..
+                                } = *frame
+                                {
+                                    if bar_body_accepts(f_bk, is_bar) {
+                                        pending_sum += fc;
+                                    }
+                                }
+                            }
+                            self.inner.truncate(a + 1);
+                            self.unsat_inner.pop();
+                            if let MacroInnerOwner::ExpectDo {
+                                ref mut tentative, ..
+                            } = self.inner[a]
+                            {
+                                *tentative = Some((k, pending_sum.max(1)));
+                            }
+                        } else {
+                            let parent_idx = self.inner.len() - 2;
+                            let parent_accepts = parent_idx > a
+                                && matches!(
+                                    self.inner[parent_idx],
+                                    MacroInnerOwner::ExpectDo {
+                                        bar_kind: p_bk,
+                                        tentative: Some(_),
+                                        ..
+                                    } if bar_body_accepts(p_bk, is_bar)
+                                );
+                            if parent_accepts {
+                                self.pop_inner();
+                                if let Some(MacroInnerOwner::ExpectDo {
+                                    tentative: Some((ref mut pb, ref mut pc)),
+                                    ..
+                                }) = self.inner.last_mut()
+                                {
+                                    *pb = k;
+                                    *pc = (*pc + top_cnt).saturating_sub(1).max(1);
+                                }
+                            } else if bar_body_accepts(bar_kind, is_bar) {
+                                if top_cnt > 1 {
+                                    if let Some(MacroInnerOwner::ExpectDo {
+                                        tentative: ref mut t,
+                                        ..
+                                    }) = self.inner.last_mut()
+                                    {
+                                        *t = Some((k, top_cnt - 1));
+                                    }
+                                } else {
+                                    self.pop_inner();
+                                }
+                            }
+                        }
+                    } else if !self.waiting_eq
+                        && self.outer_tentative.is_none()
+                        && bar_body_accepts(self.outer_bar, is_bar)
+                    {
+                        let mut pending_sum = 0usize;
+                        for frame in self.inner.iter() {
+                            if let MacroInnerOwner::ExpectDo {
+                                bar_kind: f_bk,
+                                tentative: Some((_, fc)),
+                                ..
+                            } = *frame
+                            {
+                                if bar_body_accepts(f_bk, is_bar) {
+                                    pending_sum += fc;
+                                }
+                            }
+                        }
+                        self.inner.clear();
+                        self.outer_tentative = Some((k, pending_sum.max(1)));
+                    } else if self.inner.len() >= 2
+                        && matches!(
+                            self.inner[self.inner.len() - 2],
+                            MacroInnerOwner::ExpectDo {
+                                bar_kind: p_bk,
+                                tentative: Some(_),
+                                ..
+                            } if bar_body_accepts(p_bk, is_bar)
+                        )
+                    {
+                        self.pop_inner();
+                        if let Some(MacroInnerOwner::ExpectDo {
+                            tentative: Some((ref mut pb, ref mut pc)),
+                            ..
+                        }) = self.inner.last_mut()
+                        {
+                            *pb = k;
+                            *pc = (*pc + top_cnt).saturating_sub(1).max(1);
+                        }
+                    } else if self.inner.len() == 1
+                        && !self.waiting_eq
+                        && self.outer_tentative.is_some()
+                        && bar_body_accepts(self.outer_bar, is_bar)
+                    {
+                        self.pop_inner();
+                        if self.reserve_outer_block && !is_bar && self.confirmed_second.is_none() {
+                            self.confirmed_second = Some(k);
+                        } else if let Some((ref mut ob, ref mut oc)) = self.outer_tentative {
+                            *ob = k;
+                            *oc = (*oc + top_cnt).saturating_sub(1).max(1);
+                        }
+                    } else if bar_body_accepts(bar_kind, is_bar) {
+                        if top_cnt > 1 {
+                            if let Some(MacroInnerOwner::ExpectDo {
+                                tentative: ref mut t,
+                                ..
+                            }) = self.inner.last_mut()
+                            {
+                                *t = Some((k, top_cnt - 1));
+                            }
+                        } else {
+                            self.pop_inner();
+                        }
+                    }
+                }
+                Some(MacroInnerOwner::HandleBeforeWith | MacroInnerOwner::BindBeforeEq(_))
+                | None => {}
+            }
+            return None;
+        }
+
+        if self.waiting_eq
+            || (self.outer_bar == BarBodyKind::Disallow && is_bar)
+            || (self.outer_bar == BarBodyKind::Require
+                && self.outer_tentative.is_some()
+                && !is_bar)
+        {
+            return None;
+        }
+        if let Some((prev_t, cnt)) = self.outer_tentative {
+            if self.reserve_outer_block
+                && matches!(self.outer_bar, BarBodyKind::Optional | BarBodyKind::Disallow)
+            {
+                if !is_bar {
+                    if let Some(prev_second) = self.confirmed_second {
+                        if cnt > 1 {
+                            self.outer_tentative = Some((prev_second, cnt - 1));
+                            self.confirmed_second = Some(k);
+                            return None;
+                        }
+                        return Some(prev_second + 1);
+                    }
+                    self.confirmed_second = Some(k);
+                    return None;
+                } else if self.confirmed_second.is_some() {
+                    return Some(prev_t + 1);
+                } else if cnt > 1 {
+                    self.outer_tentative = Some((k, cnt - 1));
+                    return None;
+                }
+            } else if cnt > 1 {
+                self.outer_tentative = Some((k, cnt - 1));
+                return None;
+            }
+        }
+        Some(k + 1)
+    }
+}
+
 fn find_block_terminated_end(
     tokens: &[Spanned<TokenTree>],
     arg_start: usize,
-    opts: BlockTermOpts,
+    opts: BlockTermOpts<'_>,
     cache: Option<&mut BlockEndCache>,
 ) -> Option<usize> {
     if arg_start >= tokens.len() {
@@ -6913,18 +7632,22 @@ fn find_block_terminated_end(
         }
     }
 
-    let outer_bar = if opts.starts_before_eq {
-        BarBodyKind::Disallow
-    } else {
-        BarBodyKind::Optional
+    let mut st = MacroBlockTermState {
+        outer_bar: if opts.starts_before_eq {
+            BarBodyKind::Disallow
+        } else {
+            BarBodyKind::Optional
+        },
+        waiting_eq: opts.starts_before_eq,
+        reserve_outer_block: opts.reserve_outer_block,
+        outer_tentative: None,
+        outer_tentative_from_grammar: false,
+        confirmed_second: None,
+        inner: Vec::new(),
+        unsat_inner: Vec::new(),
     };
-    let mut waiting_eq = opts.starts_before_eq;
     let mut expr_start = arg_start;
-    let mut outer_tentative: Option<usize> = None;
-    let mut confirmed_second: Option<usize> = None;
-    let mut inner: Vec<MacroInnerOwner> = Vec::new();
     let mut handle_before_with_count = 0usize;
-    let mut unsatisfied_inner = 0usize;
     let mut last_stop_delim: Option<usize> = None;
 
     let mut k = arg_start;
@@ -6933,8 +7656,10 @@ fn find_block_terminated_end(
         let prev_is_dot =
             k > arg_start && matches!(&tokens[k - 1].item, TokenTree::Op(op, _) if op == ".");
 
-        let is_comma_stop =
-            opts.stop_at_comma && matches!(&tok.item, TokenTree::Op(op, _) if op == ",");
+        let is_comma_stop = (opts.stop_at_comma
+            || (opts.reserve_outer_block
+                && (st.confirmed_second.is_some() || st.outer_tentative.is_some())))
+            && matches!(&tok.item, TokenTree::Op(op, _) if op == ",");
         let is_else_stop = opts.stop_at_else
             && !prev_is_dot
             && matches!(&tok.item, TokenTree::Iden(kw) if kw == "else");
@@ -6942,31 +7667,43 @@ fn find_block_terminated_end(
             last_stop_delim = Some(k);
         }
 
-        if unsatisfied_inner == 0 {
-            if is_comma_stop && (!waiting_eq || k == arg_start) {
-                let res = outer_tentative.map(|t| t + 1).or(Some(k));
-                propagate_block_end_cache(
-                    cache,
-                    cache_key,
-                    opts,
-                    res,
-                    &inner,
-                    handle_before_with_count == 0 && !waiting_eq && !opts.reserve_outer_block,
-                    None,
-                );
+        if st.unsat_inner.is_empty() {
+            if is_comma_stop && (!st.waiting_eq || k == arg_start) {
+                let res = if opts.reserve_outer_block {
+                    if st.outer_tentative_from_grammar && st.confirmed_second.is_none() {
+                        None
+                    } else {
+                        st.outer_tentative.map(|(t, _)| t + 1)
+                    }
+                } else {
+                    st.outer_tentative.map(|(t, _)| t + 1).or(Some(k))
+                };
+                let prop = if handle_before_with_count == 0
+                    && !st.waiting_eq
+                    && (!opts.reserve_outer_block || st.confirmed_second.is_none())
+                {
+                    if !opts.stop_at_comma && opts.reserve_outer_block {
+                        TentativeCacheProp::ReservedOnly
+                    } else {
+                        TentativeCacheProp::All
+                    }
+                } else {
+                    TentativeCacheProp::None
+                };
+                propagate_block_end_cache(cache, cache_key, opts, res, &st.inner, prop, None);
                 return res;
             }
             if is_else_stop {
-                let res = outer_tentative.map(|t| t + 1).or(Some(k));
-                propagate_block_end_cache(
-                    cache,
-                    cache_key,
-                    opts,
-                    res,
-                    &inner,
-                    handle_before_with_count == 0 && !waiting_eq && !opts.reserve_outer_block,
-                    None,
-                );
+                let res = st.outer_tentative.map(|(t, _)| t + 1).or(Some(k));
+                let prop = if handle_before_with_count == 0
+                    && !st.waiting_eq
+                    && !opts.reserve_outer_block
+                {
+                    TentativeCacheProp::All
+                } else {
+                    TentativeCacheProp::None
+                };
+                propagate_block_end_cache(cache, cache_key, opts, res, &st.inner, prop, None);
                 return res;
             }
         }
@@ -6976,13 +7713,13 @@ fn find_block_terminated_end(
                 let is_top_expr_block = if let Some(&MacroInnerOwner::ExpectDo {
                     min_expr_start,
                     ..
-                }) = inner.last()
+                }) = st.inner.last()
                 {
                     min_expr_start == Some(k)
                         || (min_expr_start.is_some()
                             && k > arg_start
                             && is_block_prefix_tok(&tokens[k - 1].item))
-                } else if inner.is_empty() && !waiting_eq {
+                } else if st.inner.is_empty() && !st.waiting_eq {
                     k == expr_start || (k > arg_start && is_block_prefix_tok(&tokens[k - 1].item))
                 } else {
                     false
@@ -6993,90 +7730,20 @@ fn find_block_terminated_end(
                 }
 
                 let is_bar = macro_block_starts_with_bar(&tok.item);
-
-                // Finalize any inner `match` frames (`BarBodyKind::Require`)
-                // that already hold a tentative block when the current block
-                // cannot be a `match` arms block.
-                while matches!(
-                    inner.last(),
-                    Some(&MacroInnerOwner::ExpectDo {
-                        bar_kind: BarBodyKind::Require,
-                        tentative: Some(_),
-                        ..
-                    }) if !is_bar
-                ) {
-                    inner.pop();
+                if let Some(done) = st.on_block(k, is_bar) {
+                    return Some(done);
                 }
-
-                if !inner.is_empty() {
-                    match inner.last().copied() {
-                        Some(MacroInnerOwner::ExpectDo {
-                            bar_kind,
-                            tentative,
-                            ..
-                        }) => {
-                            if bar_kind == BarBodyKind::Disallow && is_bar {
-                                k += 1;
-                                continue;
-                            }
-                            if unsatisfied_inner == 0 && !waiting_eq {
-                                let valid_for_outer = match outer_bar {
-                                    BarBodyKind::Disallow => !is_bar,
-                                    BarBodyKind::Require => is_bar,
-                                    BarBodyKind::Optional => true,
-                                };
-                                if valid_for_outer {
-                                    outer_tentative = Some(k);
-                                }
-                            }
-                            inner.pop();
-                            if tentative.is_none() {
-                                unsatisfied_inner = unsatisfied_inner.saturating_sub(1);
-                            }
-                        }
-                        Some(MacroInnerOwner::HandleBeforeWith | MacroInnerOwner::BindBeforeEq(_))
-                        | None => {}
-                    }
-                    k += 1;
-                    continue;
-                }
-
-                if waiting_eq {
-                    k += 1;
-                    continue;
-                }
-                if outer_bar == BarBodyKind::Disallow && is_bar {
-                    k += 1;
-                    continue;
-                }
-                if outer_bar == BarBodyKind::Require && outer_tentative.is_some() && !is_bar {
-                    k += 1;
-                    continue;
-                }
-                if opts.reserve_outer_block
-                    && matches!(outer_bar, BarBodyKind::Optional | BarBodyKind::Disallow)
-                    && outer_tentative.is_some()
-                    && !is_bar
-                {
-                    if let Some(prev_second) = confirmed_second {
-                        return Some(prev_second + 1);
-                    }
-                    confirmed_second = Some(k);
-                    k += 1;
-                    continue;
-                }
-                return Some(k + 1);
             }
             TokenTree::Op(op, _) if op == "=" => {
-                if let Some(&MacroInnerOwner::BindBeforeEq(bs)) = inner.last() {
-                    *inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
+                if let Some(&MacroInnerOwner::BindBeforeEq(bs)) = st.inner.last() {
+                    *st.inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
                         min_expr_start: Some(k + 1),
                         bind_start: Some(bs),
                         bar_kind: BarBodyKind::Disallow,
                         tentative: None,
                     };
-                } else if inner.is_empty() && waiting_eq {
-                    waiting_eq = false;
+                } else if st.inner.is_empty() && st.waiting_eq {
+                    st.waiting_eq = false;
                     expr_start = k + 1;
                 }
             }
@@ -7088,32 +7755,25 @@ fn find_block_terminated_end(
                     ) =>
             {
                 let in_bind_before_eq =
-                    matches!(inner.last(), Some(MacroInnerOwner::BindBeforeEq(_)))
-                        || (inner.is_empty() && waiting_eq);
+                    matches!(st.inner.last(), Some(MacroInnerOwner::BindBeforeEq(_)))
+                        || (st.inner.is_empty() && st.waiting_eq);
                 match s.as_str() {
                     "handle" | "restart" => {
-                        inner.push(MacroInnerOwner::HandleBeforeWith);
+                        st.push_inner(MacroInnerOwner::HandleBeforeWith);
                         handle_before_with_count += 1;
-                        unsatisfied_inner += 1;
                     }
                     "with" => {
                         if handle_before_with_count > 0 {
-                            if let Some(pos) = inner
+                            if let Some(pos) = st
+                                .inner
                                 .iter()
                                 .rposition(|o| matches!(o, MacroInnerOwner::HandleBeforeWith))
                             {
-                                for dropped in inner.drain(pos + 1..) {
-                                    if !matches!(
-                                        dropped,
-                                        MacroInnerOwner::ExpectDo {
-                                            tentative: Some(_),
-                                            ..
-                                        }
-                                    ) {
-                                        unsatisfied_inner = unsatisfied_inner.saturating_sub(1);
-                                    }
+                                st.inner.truncate(pos + 1);
+                                while st.unsat_inner.last().is_some_and(|&u| u > pos) {
+                                    st.unsat_inner.pop();
                                 }
-                                *inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
+                                *st.inner.last_mut().unwrap() = MacroInnerOwner::ExpectDo {
                                     min_expr_start: None,
                                     bind_start: None,
                                     bar_kind: BarBodyKind::Require,
@@ -7124,73 +7784,87 @@ fn find_block_terminated_end(
                         }
                     }
                     "if-let" | "when-match" => {
-                        inner.push(MacroInnerOwner::BindBeforeEq(k + 1));
-                        unsatisfied_inner += 1;
+                        st.push_inner(MacroInnerOwner::BindBeforeEq(k + 1));
                     }
                     "if" => {
                         if !in_bind_before_eq {
-                            inner.push(MacroInnerOwner::ExpectDo {
+                            st.push_inner(MacroInnerOwner::ExpectDo {
                                 min_expr_start: Some(k + 1),
                                 bind_start: None,
                                 bar_kind: BarBodyKind::Disallow,
                                 tentative: None,
                             });
-                            unsatisfied_inner += 1;
                         }
                     }
                     "match" => {
-                        inner.push(MacroInnerOwner::ExpectDo {
+                        st.push_inner(MacroInnerOwner::ExpectDo {
                             min_expr_start: Some(k + 1),
                             bind_start: None,
                             bar_kind: BarBodyKind::Require,
                             tentative: None,
                         });
-                        unsatisfied_inner += 1;
                     }
                     "when-pipe" | "some-pipe" => {
-                        inner.push(MacroInnerOwner::ExpectDo {
+                        st.push_inner(MacroInnerOwner::ExpectDo {
                             min_expr_start: Some(k + 1),
                             bind_start: None,
                             bar_kind: BarBodyKind::Optional,
                             tentative: None,
                         });
-                        unsatisfied_inner += 1;
                     }
                     "cond" => {
                         if tokens
                             .get(k + 1)
                             .is_some_and(|t| macro_block_starts_with_bar(&t.item))
                         {
-                            if let Some(MacroInnerOwner::ExpectDo {
-                                bar_kind: BarBodyKind::Require | BarBodyKind::Optional,
-                                ref mut tentative,
-                                ..
-                            }) = inner.last_mut()
-                            {
-                                if tentative.is_none() {
-                                    *tentative = Some(k + 1);
-                                    unsatisfied_inner = unsatisfied_inner.saturating_sub(1);
+                            if let Some(cb) = opts.cond_blocks {
+                                if cb.get(k).copied().unwrap_or(false) {
+                                    k += 2;
+                                    continue;
                                 }
-                                k += 2;
-                                continue;
-                            }
-                            if inner.is_empty()
-                                && !waiting_eq
-                                && matches!(outer_bar, BarBodyKind::Require | BarBodyKind::Optional)
-                            {
-                                if outer_tentative.is_none() {
-                                    outer_tentative = Some(k + 1);
+                            } else {
+                                if let Some(MacroInnerOwner::ExpectDo {
+                                    bar_kind: BarBodyKind::Require | BarBodyKind::Optional,
+                                    tentative: ref mut tent @ None,
+                                    ..
+                                }) = st.inner.last_mut()
+                                {
+                                    *tent = Some((k + 1, 1));
+                                    st.unsat_inner.pop();
+                                    k += 2;
+                                    continue;
                                 }
-                                k += 2;
-                                continue;
+                                if matches!(
+                                    st.inner.last(),
+                                    Some(MacroInnerOwner::ExpectDo {
+                                        bar_kind: BarBodyKind::Require | BarBodyKind::Optional,
+                                        tentative: Some(_),
+                                        ..
+                                    })
+                                ) {
+                                    k += 2;
+                                    continue;
+                                }
+                                if st.inner.is_empty()
+                                    && !st.waiting_eq
+                                    && matches!(
+                                        st.outer_bar,
+                                        BarBodyKind::Require | BarBodyKind::Optional
+                                    )
+                                {
+                                    if st.outer_tentative.is_none() {
+                                        st.outer_tentative = Some((k + 1, 1));
+                                    }
+                                    k += 2;
+                                    continue;
+                                }
+                                st.push_inner(MacroInnerOwner::ExpectDo {
+                                    min_expr_start: None,
+                                    bind_start: None,
+                                    bar_kind: BarBodyKind::Require,
+                                    tentative: None,
+                                });
                             }
-                            inner.push(MacroInnerOwner::ExpectDo {
-                                min_expr_start: None,
-                                bind_start: None,
-                                bar_kind: BarBodyKind::Require,
-                                tentative: None,
-                            });
-                            unsatisfied_inner += 1;
                         }
                     }
                     "grammar" => {
@@ -7210,14 +7884,31 @@ fn find_block_terminated_end(
                         } else {
                             None
                         };
-                        if gb.is_some() {
-                            inner.push(MacroInnerOwner::ExpectDo {
-                                min_expr_start: None,
-                                bind_start: None,
-                                bar_kind: BarBodyKind::Disallow,
-                                tentative: None,
-                            });
-                            unsatisfied_inner += 1;
+                        if let Some(gb) = gb {
+                            if macro_block_is_eligible_grammar_body(&tokens[gb].item) {
+                                if let Some(MacroInnerOwner::ExpectDo {
+                                    min_expr_start: Some(_),
+                                    bar_kind: BarBodyKind::Disallow | BarBodyKind::Optional,
+                                    tentative: ref mut tent @ None,
+                                    ..
+                                }) = st.inner.last_mut()
+                                {
+                                    *tent = Some((gb, 1));
+                                    st.unsat_inner.pop();
+                                } else if st.inner.is_empty()
+                                    && !st.waiting_eq
+                                    && st.outer_tentative.is_none()
+                                    && matches!(
+                                        st.outer_bar,
+                                        BarBodyKind::Disallow | BarBodyKind::Optional
+                                    )
+                                {
+                                    st.outer_tentative = Some((gb, 1));
+                                    st.outer_tentative_from_grammar = true;
+                                }
+                                k = gb + 1;
+                                continue;
+                            }
                         }
                     }
                     "actions" => {
@@ -7229,32 +7920,29 @@ fn find_block_terminated_end(
                             Some(TokenTree::Iden(w)) if w == "for"
                         );
                         if has_hdr {
-                            inner.push(MacroInnerOwner::ExpectDo {
+                            st.push_inner(MacroInnerOwner::ExpectDo {
                                 min_expr_start: None,
                                 bind_start: None,
                                 bar_kind: BarBodyKind::Disallow,
                                 tentative: None,
                             });
-                            unsatisfied_inner += 1;
                         }
                     }
                     "handler" | "on-effect" | "on-raise" | "on-warn" | "on-restart" => {
-                        inner.push(MacroInnerOwner::ExpectDo {
+                        st.push_inner(MacroInnerOwner::ExpectDo {
                             min_expr_start: None,
                             bind_start: None,
                             bar_kind: BarBodyKind::Require,
                             tentative: None,
                         });
-                        unsatisfied_inner += 1;
                     }
                     "module" => {
-                        inner.push(MacroInnerOwner::ExpectDo {
+                        st.push_inner(MacroInnerOwner::ExpectDo {
                             min_expr_start: None,
                             bind_start: None,
                             bar_kind: BarBodyKind::Disallow,
                             tentative: None,
                         });
-                        unsatisfied_inner += 1;
                     }
                     _ => {}
                 }
@@ -7263,17 +7951,30 @@ fn find_block_terminated_end(
         }
         k += 1;
     }
-    let res = outer_tentative.map(|t| t + 1);
+    let res = if opts.reserve_outer_block
+        && st.outer_tentative_from_grammar
+        && st.confirmed_second.is_none()
+    {
+        None
+    } else {
+        st.outer_tentative.map(|(t, _)| t + 1)
+    };
+    let prop = if st.unsat_inner.is_empty()
+        && handle_before_with_count == 0
+        && !st.waiting_eq
+        && (!opts.reserve_outer_block || st.confirmed_second.is_none())
+    {
+        TentativeCacheProp::All
+    } else {
+        TentativeCacheProp::None
+    };
     propagate_block_end_cache(
         cache,
         cache_key,
         opts,
         res,
-        &inner,
-        unsatisfied_inner == 0
-            && handle_before_with_count == 0
-            && !waiting_eq
-            && !opts.reserve_outer_block,
+        &st.inner,
+        prop,
         Some(last_stop_delim),
     );
     res
@@ -7286,6 +7987,7 @@ fn find_macro_arg_end(
     stop_at_comma: bool,
     stop_at_else: bool,
     cache: Option<&mut BlockEndCache>,
+    cond_blocks: Option<&[bool]>,
 ) -> usize {
     match macro_syntax_kind(name) {
         MacroSyntaxKind::Default => tokens[arg_start..]
@@ -7318,6 +8020,7 @@ fn find_macro_arg_end(
                 stop_at_comma,
                 stop_at_else,
                 reserve_outer_block: false,
+                cond_blocks,
             },
             cache,
         )
@@ -7330,6 +8033,7 @@ fn find_macro_arg_end(
                 stop_at_comma,
                 stop_at_else,
                 reserve_outer_block: false,
+                cond_blocks,
             },
             cache,
         )
@@ -7342,6 +8046,8 @@ fn find_if_cond_macro_end(
     tokens: &[Spanned<TokenTree>],
     arg_start: usize,
     cache: Option<&mut BlockEndCache>,
+    default_stop_cursor: Option<&mut Option<(usize, Option<usize>)>>,
+    cond_blocks: Option<&[bool]>,
 ) -> Option<usize> {
     match macro_syntax_kind(name) {
         MacroSyntaxKind::BlockTerminated => find_block_terminated_end(
@@ -7352,6 +8058,7 @@ fn find_if_cond_macro_end(
                 stop_at_comma: false,
                 stop_at_else: false,
                 reserve_outer_block: true,
+                cond_blocks,
             },
             cache,
         ),
@@ -7363,24 +8070,40 @@ fn find_if_cond_macro_end(
                 stop_at_comma: false,
                 stop_at_else: false,
                 reserve_outer_block: true,
+                cond_blocks,
             },
             cache,
         ),
-        MacroSyntaxKind::Default | MacroSyntaxKind::DiscardAll => tokens[arg_start..]
-            .iter()
-            .position(|t| {
-                matches!(&t.item, TokenTree::Block(_))
-                    || matches!(&t.item, TokenTree::Iden(kw) if matches!(kw.as_str(), "and" | "or"))
-                    || matches!(
-                        &t.item,
-                        TokenTree::Op(op, _)
-                            if matches!(
-                                op.as_str(),
-                                "->" | "|>" | "|?>" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "~~"
-                            )
-                    )
-            })
-            .map(|rel| arg_start + rel),
+        MacroSyntaxKind::Default | MacroSyntaxKind::DiscardAll => {
+            if let Some(Some((prev_from, prev_stop))) = default_stop_cursor.as_deref() {
+                if arg_start >= *prev_from {
+                    match *prev_stop {
+                        None => return None,
+                        Some(s) if s >= arg_start => return Some(s),
+                        Some(_) => {}
+                    }
+                }
+            }
+            let found = tokens[arg_start..]
+                .iter()
+                .position(|t| {
+                    matches!(&t.item, TokenTree::Block(_))
+                        || matches!(&t.item, TokenTree::Iden(kw) if matches!(kw.as_str(), "and" | "or"))
+                        || matches!(
+                            &t.item,
+                            TokenTree::Op(op, _)
+                                if matches!(
+                                    op.as_str(),
+                                    "->" | "|>" | "|?>" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "~~"
+                                )
+                        )
+                })
+                .map(|rel| arg_start + rel);
+            if let Some(cursor) = default_stop_cursor {
+                *cursor = Some((arg_start, found));
+            }
+            found
+        }
     }
 }
 
@@ -8308,6 +9031,97 @@ r8 = match (n -> n + 60) do m -> do m 2 end end
             eval_expanded(arm_after_record_expanded),
             Data::Integer(52),
             "pattern binder `m` must shadow macro after prior arm's `record` declaration"
+        );
+    }
+
+    #[test]
+    fn wave13b15_audit_r5_block_term_and_cache_unit_tests() {
+        let read_line = |src: &str| -> TokenTrees {
+            let toks = crate::compiler::lex::Lexer::lex(Source::named(src, "r5_unit"))
+                .expect("lex failed");
+            let tree = crate::compiler::read::Reader::read(toks).expect("read failed");
+            match &tree.item {
+                TokenTree::Block(lines) => lines[0].item.clone(),
+                _ => panic!("expected top-level Block"),
+            }
+        };
+
+        // 1. R5-A-MED-2: reserved comma stop (`stop_at_comma: false`,
+        //    `reserve_outer_block: true`) must NOT populate the unreserved
+        //    (`reserve_outer_block: false`) cache entry for an inner tentative
+        //    `some-pipe`.
+        let comma_line = read_line(
+            "when-pipe cond do | x -> Some x end + some-pipe cond do | y -> Some y end, do 2 end",
+        );
+        // Tokens: [when-pipe(0), cond(1), Block1(2), +(3), some-pipe(4), cond(5), Block2(6), ,(7), Block3(8)]
+        let mut cache: BlockEndCache = HashMap::new();
+        let outer_res = find_block_terminated_end(
+            &comma_line,
+            1,
+            BlockTermOpts {
+                starts_before_eq: false,
+                stop_at_comma: false,
+                stop_at_else: false,
+                reserve_outer_block: true,
+                cond_blocks: None,
+            },
+            Some(&mut cache),
+        );
+        assert_eq!(outer_res, Some(3));
+        // Inner `some-pipe` starts at `arg_start = 5` (`cond`), tentative at `Block2` (6).
+        let unreserved_key = (comma_line.len(), 5, false, false, false, false);
+        assert!(
+            !cache.contains_key(&unreserved_key),
+            "reserved comma stop must not poison unreserved cache key"
+        );
+        let reserved_key = (comma_line.len(), 5, false, false, false, true);
+        assert_eq!(cache.get(&reserved_key).copied(), Some(Some(7)));
+
+        // 2. R5-B-HIGH-1: `reserve_outer_block: true` with `outer_tentative`
+        //    and `confirmed_second` followed by a `|` block must return
+        //    `outer_tentative + 1` instead of swallowing the `|` block.
+        let bar_line = read_line(
+            "match if some-pipe cond do | Some b -> b | None -> false end do true else false end do | true -> 1 | false -> 2 end",
+        );
+        // `some-pipe` is at index 2, `arg_start = 3` (`cond`), `Block1` at 4,
+        // `Block2` at 5, `Block3` (bar) at 6.
+        let res_bar = find_block_terminated_end(
+            &bar_line,
+            3,
+            BlockTermOpts {
+                starts_before_eq: false,
+                stop_at_comma: false,
+                stop_at_else: false,
+                reserve_outer_block: true,
+                cond_blocks: None,
+            },
+            None,
+        );
+        assert_eq!(res_bar, Some(5), "must return outer_tentative + 1, not swallow trailing bar block");
+
+        // 3. R5-B-HIGH-1: inner `(Disallow, tentative: Some(_))` must finalize
+        //    when a `|` block arrives so an enclosing owner receives the `|` block.
+        let inner_disallow_line = read_line(
+            "some-pipe if some-pipe cond do | Some b -> b | None -> false end do true else false end do | x -> Some x end",
+        );
+        // Outer `some-pipe` starts at `arg_start = 1` (`if`), inner `some-pipe`
+        // at 2, `cond` at 3, `Block1` at 4, `Block2` at 5, `Block3` (bar) at 6.
+        let res_inner_disallow = find_block_terminated_end(
+            &inner_disallow_line,
+            1,
+            BlockTermOpts {
+                starts_before_eq: false,
+                stop_at_comma: false,
+                stop_at_else: false,
+                reserve_outer_block: false,
+                cond_blocks: None,
+            },
+            None,
+        );
+        assert_eq!(
+            res_inner_disallow,
+            Some(7),
+            "inner tentative Disallow must finalize on trailing bar block so outer some-pipe receives it"
         );
     }
 }

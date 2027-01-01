@@ -545,7 +545,6 @@ enum SkipGroup {
 struct SkipDiscardFrame {
     start_idx: usize,
     base_depth: usize,
-    remaining: usize,
     saved_prev: SkipPrev,
     saved_after_sep: bool,
     saw_sep: bool,
@@ -649,22 +648,19 @@ enum TokFollowPhase {
     ScanAfter,
     WaitDiscard,
     WaitBar { do_pos: usize },
-    WaitSkipDo,
+    WaitSkipDo { grammar_tentative: bool },
 }
 
 struct TokFollowFrame {
     after_do_idx: usize,
     phase: TokFollowPhase,
     pos: usize,
-    inner: Vec<InnerDoOwner>,
-    handle_before_with_count: usize,
-    required_inner: usize,
+    owners: FollowOwnerState,
     prev: SkipPrev,
     prev_is_op: bool,
     after_sep: bool,
     after_op: bool,
     after_kw_cont: bool,
-    tentative_pipe_dos: Vec<usize>,
 }
 
 enum TokLookFrame {
@@ -691,7 +687,6 @@ fn new_tok_discard_frame(discard_idx: usize) -> TokLookFrame {
             discard_stack: vec![SkipDiscardFrame {
                 start_idx: discard_idx,
                 base_depth: 0,
-                remaining: 1,
                 saved_prev: SkipPrev::None,
                 saved_after_sep: false,
                 saw_sep: false,
@@ -725,16 +720,39 @@ fn new_tok_follow_frame(after_do_idx: usize) -> TokLookFrame {
         after_do_idx,
         phase: TokFollowPhase::WaitBlockEnd,
         pos: after_do_idx,
-        inner: Vec::new(),
-        handle_before_with_count: 0,
-        required_inner: 0,
+        owners: FollowOwnerState::default(),
         prev: SkipPrev::Other,
         prev_is_op: false,
         after_sep: false,
         after_op: false,
         after_kw_cont: false,
-        tentative_pipe_dos: Vec::new(),
     }))
+}
+
+fn pop_tok_discard_frame(
+    index_base: usize,
+    cache: &mut TokenLookaheadCache,
+    end_pos: usize,
+    discard_stack: &mut Vec<SkipDiscardFrame>,
+    prev: &mut SkipPrev,
+    after_sep: &mut bool,
+) -> Option<(usize, bool)> {
+    let done = discard_stack.pop()?;
+    cache
+        .discard_end
+        .insert(index_base + done.start_idx, (index_base + end_pos, done.saw_sep));
+    if let Some(parent) = discard_stack.last_mut() {
+        if parent.base_depth == done.base_depth {
+            parent.saw_sep |= done.saw_sep;
+        }
+    }
+    *prev = done.saved_prev;
+    *after_sep = done.saved_after_sep;
+    if discard_stack.is_empty() {
+        Some((end_pos, done.saw_sep))
+    } else {
+        None
+    }
 }
 
 fn complete_one_tok_discard(
@@ -747,21 +765,7 @@ fn complete_one_tok_discard(
     after_sep: &mut bool,
 ) -> Option<(usize, bool)> {
     *pos = skip_tight_field_chain_in_tokens(tokens, *pos);
-    if let Some(top) = discard_stack.last_mut() {
-        top.remaining = top.remaining.saturating_sub(1);
-        if top.remaining == 0 {
-            let done = discard_stack.pop().unwrap();
-            cache
-                .discard_end
-                .insert(index_base + done.start_idx, (index_base + *pos, done.saw_sep));
-            *prev = done.saved_prev;
-            *after_sep = done.saved_after_sep;
-            if discard_stack.is_empty() {
-                return Some((*pos, done.saw_sep));
-            }
-        }
-    }
-    None
+    pop_tok_discard_frame(index_base, cache, *pos, discard_stack, prev, after_sep)
 }
 
 fn step_tok_discard_base(
@@ -783,7 +787,7 @@ fn step_tok_discard_base(
     let after_sep = &mut frame.after_sep;
     match &tokens[*pos].item {
         Token::Sep => {
-            let is_nested = discard_stack.len() > 1;
+            let is_nested = discard_stack.last().is_some_and(|d| d.base_depth > 0);
             if let Some(top) = discard_stack.last_mut() {
                 top.saw_sep = true;
                 if is_nested {
@@ -793,30 +797,38 @@ fn step_tok_discard_base(
             *pos += 1;
         }
         Token::Discard => {
-            discard_stack.last_mut().unwrap().remaining += 1;
+            if let Some(&(abs_end, saw_sep)) = cache.discard_end.get(&(index_base + *pos)) {
+                if abs_end > index_base + *pos {
+                    if saw_sep {
+                        if let Some(top) = discard_stack.last_mut() {
+                            top.saw_sep = true;
+                            if top.base_depth > 0 {
+                                top.saved_after_sep = true;
+                            }
+                        }
+                    }
+                    *pos = abs_end - index_base;
+                    return None;
+                }
+            }
+            let base_depth = group_stack.len();
+            let (saved_prev, saved_after_sep) = discard_stack
+                .last()
+                .map_or((*prev, *after_sep), |d| (d.saved_prev, d.saved_after_sep));
+            discard_stack.push(SkipDiscardFrame {
+                start_idx: *pos,
+                base_depth,
+                saved_prev,
+                saved_after_sep,
+                saw_sep: false,
+            });
             *pos += 1;
         }
         Token::Close(_) | Token::Semi => {
-            let done = discard_stack.pop().unwrap();
-            cache
-                .discard_end
-                .insert(index_base + done.start_idx, (index_base + *pos, done.saw_sep));
-            if discard_stack.is_empty() {
-                return Some((*pos, done.saw_sep));
-            }
-            *prev = done.saved_prev;
-            *after_sep = done.saved_after_sep;
+            return pop_tok_discard_frame(index_base, cache, *pos, discard_stack, prev, after_sep);
         }
         Token::Iden(s) if s == "end" => {
-            let done = discard_stack.pop().unwrap();
-            cache
-                .discard_end
-                .insert(index_base + done.start_idx, (index_base + *pos, done.saw_sep));
-            if discard_stack.is_empty() {
-                return Some((*pos, done.saw_sep));
-            }
-            *prev = done.saved_prev;
-            *after_sep = done.saved_after_sep;
+            return pop_tok_discard_frame(index_base, cache, *pos, discard_stack, prev, after_sep);
         }
         Token::Open(delim) => {
             if *delim == Delim::DoEnd {
@@ -891,17 +903,14 @@ fn step_tok_discard_base(
                         || matches!(&t.item, Token::Lit(Lit::Integer(n)) if *n >= 0)
                 });
                 if !valid_field {
-                    let done = discard_stack.pop().unwrap();
-                    cache.discard_end.insert(
-                        index_base + done.start_idx,
-                        (index_base + *pos, done.saw_sep),
+                    return pop_tok_discard_frame(
+                        index_base,
+                        cache,
+                        *pos,
+                        discard_stack,
+                        prev,
+                        after_sep,
                     );
-                    if discard_stack.is_empty() {
-                        return Some((*pos, done.saw_sep));
-                    }
-                    *prev = done.saved_prev;
-                    *after_sep = done.saved_after_sep;
-                    return None;
                 }
                 *pos += 1;
                 return complete_one_tok_discard(
@@ -1295,7 +1304,6 @@ fn step_tok_group_scan(
                         discard_stack.push(SkipDiscardFrame {
                             start_idx: pos,
                             base_depth: frame.group_stack.len(),
-                            remaining: 1,
                             saved_prev: frame.prev,
                             saved_after_sep: frame.after_sep,
                             saw_sep: false,
@@ -1592,15 +1600,28 @@ fn step_tok_group_scan(
             }
         }
     }
-    match &frame.mode {
+    match &mut frame.mode {
         TokScanMode::Discard {
             start_idx,
             discard_stack,
         } => {
-            let final_saw_sep = discard_stack.first().is_some_and(|d| d.saw_sep);
+            let mut final_saw_sep = false;
+            while let Some(done) = discard_stack.pop() {
+                cache
+                    .discard_end
+                    .insert(index_base + done.start_idx, (index_base + frame.pos, done.saw_sep));
+                if let Some(parent) = discard_stack.last_mut() {
+                    if parent.base_depth == done.base_depth {
+                        parent.saw_sep |= done.saw_sep;
+                    }
+                } else {
+                    final_saw_sep = done.saw_sep;
+                }
+            }
             cache
                 .discard_end
-                .insert(index_base + *start_idx, (index_base + frame.pos, final_saw_sep));
+                .entry(index_base + *start_idx)
+                .or_insert((index_base + frame.pos, final_saw_sep));
             TokStepAction::Return(TokLookVal::Discard(frame.pos, final_saw_sep))
         }
         TokScanMode::DoBlock { after_do_idx } => {
@@ -1654,7 +1675,135 @@ fn step_tok_bar_query(
     TokStepAction::Return(TokLookVal::Bool(false))
 }
 
-pub(crate) fn follow_owners_on_atom(inner: &mut [InnerDoOwner]) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowDoAction {
+    ReturnTrue,
+    SkipBlock,
+    SkipGrammarBlock,
+    SkipGrammarTentative,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FollowOwnerState {
+    pub(crate) inner: Vec<InnerDoOwner>,
+    handle_before_with_indices: Vec<usize>,
+    unsat_indices: Vec<usize>,
+}
+
+impl FollowOwnerState {
+    #[inline]
+    pub(crate) fn has_non_tentative(&self) -> bool {
+        !self.unsat_indices.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, owner: InnerDoOwner) {
+        let idx = self.inner.len();
+        if owner.is_non_tentative() {
+            self.unsat_indices.push(idx);
+        }
+        if matches!(owner, InnerDoOwner::HandleBeforeWith) {
+            self.handle_before_with_indices.push(idx);
+        }
+        self.inner.push(owner);
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<InnerDoOwner> {
+        let idx = self.inner.len().checked_sub(1)?;
+        if self.unsat_indices.last().copied() == Some(idx) {
+            self.unsat_indices.pop();
+        }
+        if self.handle_before_with_indices.last().copied() == Some(idx) {
+            self.handle_before_with_indices.pop();
+        }
+        self.inner.pop()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.inner.clear();
+        self.handle_before_with_indices.clear();
+        self.unsat_indices.clear();
+    }
+
+    #[inline]
+    fn mark_top_unsat(&mut self) {
+        if let Some(top) = self.inner.len().checked_sub(1) {
+            if self.unsat_indices.last().copied() != Some(top) {
+                self.unsat_indices.push(top);
+            }
+        }
+    }
+
+    #[inline]
+    fn unmark_top_unsat(&mut self) {
+        if let Some(top) = self.inner.len().checked_sub(1) {
+            if self.unsat_indices.last().copied() == Some(top) {
+                self.unsat_indices.pop();
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_with(&mut self) -> bool {
+        let Some(pos) = self.handle_before_with_indices.pop() else {
+            return false;
+        };
+        self.inner.truncate(pos + 1);
+        while self.unsat_indices.last().is_some_and(|&u| u > pos) {
+            self.unsat_indices.pop();
+        }
+        *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
+            needs_expr: false,
+            has_expr: false,
+            prev_is_op: false,
+            bar_mode: BarBodyMode::Require {
+                prev_was_cond: false,
+                tentative_bar: 0,
+            },
+        };
+        true
+    }
+}
+
+#[inline]
+fn is_header_cancel_kw(word: &str) -> bool {
+    matches!(
+        word,
+        "else"
+            | "if"
+            | "if-let"
+            | "when-match"
+            | "match"
+            | "when-pipe"
+            | "some-pipe"
+            | "handle"
+            | "restart"
+            | "with"
+            | "handler"
+            | "on-effect"
+            | "on-raise"
+            | "on-warn"
+            | "on-restart"
+            | "module"
+            | "grammar"
+            | "actions"
+            | "and"
+            | "or"
+            | "mod"
+            | "rem"
+            | "quote"
+            | "comment"
+            | "defer"
+            | "raise"
+            | "warn"
+            | "where"
+    )
+}
+
+#[inline]
+fn mark_expect_do_expr_complete(inner: &mut [InnerDoOwner]) {
     if let Some(InnerDoOwner::ExpectDo {
         ref mut has_expr,
         ref mut prev_is_op,
@@ -1664,156 +1813,332 @@ pub(crate) fn follow_owners_on_atom(inner: &mut [InnerDoOwner]) {
     {
         *has_expr = true;
         *prev_is_op = false;
-        if let BarBodyMode::Optional {
-            ref mut prev_was_cond,
+        bar_mode.clear_prev_was_cond();
+    }
+}
+
+#[inline]
+fn cancel_speculative_header(owners: &mut FollowOwnerState) -> bool {
+    match owners.inner.last() {
+        Some(InnerDoOwner::GrammarHeader { .. } | InnerDoOwner::ActionsHeader(_)) => {
+            owners.pop();
+            mark_expect_do_expr_complete(&mut owners.inner);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Marks the immediately enclosing unsatisfied `Disallow` or `Optional` owner
+/// tentative on a speculative `grammar` block, returning `true` when it did so.
+#[inline]
+fn mark_top_unsat_tentative_for_grammar(owners: &mut FollowOwnerState) -> bool {
+    if let Some(InnerDoOwner::ExpectDo {
+        needs_expr: true,
+        ref mut has_expr,
+        ref mut prev_is_op,
+        bar_mode,
+    }) = owners.inner.last_mut()
+    {
+        match bar_mode {
+            BarBodyMode::Disallow { tentative } if *tentative == 0 => {
+                *tentative = 1;
+                *has_expr = true;
+                *prev_is_op = false;
+                owners.unmark_top_unsat();
+                return true;
+            }
+            BarBodyMode::Optional {
+                prev_was_cond,
+                tentative_bar,
+            } if *tentative_bar == 0 => {
+                *tentative_bar = 1;
+                *prev_was_cond = false;
+                *has_expr = true;
+                *prev_is_op = false;
+                owners.unmark_top_unsat();
+                return true;
+            }
+            _ => {}
+        }
+    }
+    mark_expect_do_expr_complete(&mut owners.inner);
+    false
+}
+
+/// Multi-frame tentative cascade with mixed-kind shielding in O(1) amortized
+/// time via `owners.unsat_indices`.
+#[inline]
+fn transfer_tentative_upward(owners: &mut FollowOwnerState, next_is_bar: bool) {
+    let Some(InnerDoOwner::ExpectDo {
+        bar_mode: top_mode, ..
+    }) = owners.inner.last().copied()
+    else {
+        return;
+    };
+    let top_cnt = top_mode.tentative_count();
+    if top_cnt == 0 {
+        return;
+    }
+    let unsat_accept = owners.unsat_indices.last().copied().filter(|&a| {
+        matches!(
+            owners.inner[a],
+            InnerDoOwner::ExpectDo {
+                needs_expr: true,
+                bar_mode,
+                ..
+            } if !bar_mode.is_tentative() && bar_mode.accepts_bar(next_is_bar)
+        )
+    });
+    if let Some(a) = unsat_accept {
+        let mut pending_sum = 0u32;
+        for frame in &owners.inner[a + 1..] {
+            if let InnerDoOwner::ExpectDo { bar_mode, .. } = *frame {
+                if bar_mode.accepts_bar(next_is_bar) {
+                    pending_sum = pending_sum.saturating_add(bar_mode.tentative_count());
+                }
+            }
+        }
+        owners.inner.truncate(a + 1);
+        owners.unsat_indices.pop();
+        if let InnerDoOwner::ExpectDo {
+            ref mut has_expr,
+            ref mut prev_is_op,
+            ref mut bar_mode,
             ..
-        } = bar_mode
+        } = owners.inner[a]
         {
-            *prev_was_cond = false;
+            *has_expr = true;
+            *prev_is_op = false;
+            bar_mode.set_tentative(pending_sum.max(1));
+        }
+        return;
+    }
+    if owners.inner.len() >= 2 {
+        let parent_accepts = matches!(
+            owners.inner[owners.inner.len() - 2],
+            InnerDoOwner::ExpectDo {
+                needs_expr: true,
+                bar_mode,
+                ..
+            } if bar_mode.is_tentative() && bar_mode.accepts_bar(next_is_bar)
+        );
+        if parent_accepts {
+            owners.pop();
+            if let Some(InnerDoOwner::ExpectDo {
+                ref mut has_expr,
+                ref mut prev_is_op,
+                ref mut bar_mode,
+                ..
+            }) = owners.inner.last_mut()
+            {
+                *has_expr = true;
+                *prev_is_op = false;
+                let merged = bar_mode
+                    .tentative_count()
+                    .saturating_add(top_cnt)
+                    .saturating_sub(1)
+                    .max(1);
+                bar_mode.set_tentative(merged);
+            }
+            return;
+        }
+    }
+    if top_mode.accepts_bar(next_is_bar) {
+        if let Some(InnerDoOwner::ExpectDo {
+            ref mut bar_mode, ..
+        }) = owners.inner.last_mut()
+        {
+            if !bar_mode.dec_tentative() {
+                owners.pop();
+                mark_expect_do_expr_complete(&mut owners.inner);
+            }
         }
     }
 }
 
-pub(crate) fn follow_owners_on_op(inner: &mut [InnerDoOwner], op: &str) {
-    if op == "=" && matches!(inner.last(), Some(InnerDoOwner::BindBeforeEq)) {
-        *inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
+pub(crate) fn follow_owners_on_group_complete(owners: &mut FollowOwnerState) {
+    cancel_speculative_header(owners);
+    mark_expect_do_expr_complete(&mut owners.inner);
+}
+
+pub(crate) fn follow_owners_on_atom(owners: &mut FollowOwnerState) {
+    match owners.inner.last_mut() {
+        Some(InnerDoOwner::GrammarHeader { seen_name }) if !*seen_name => {
+            *seen_name = true;
+            return;
+        }
+        Some(InnerDoOwner::ActionsHeader(phase)) => match *phase {
+            ActionsHdrPhase::ExpectName => {
+                *phase = ActionsHdrPhase::ExpectFor;
+                return;
+            }
+            ActionsHdrPhase::ExpectTarget => {
+                *phase = ActionsHdrPhase::ReadyOrDot;
+                owners.mark_top_unsat();
+                return;
+            }
+            ActionsHdrPhase::ExpectFor | ActionsHdrPhase::ReadyOrDot => {
+                cancel_speculative_header(owners);
+            }
+        },
+        Some(InnerDoOwner::GrammarHeader { .. }) => {
+            cancel_speculative_header(owners);
+        }
+        _ => {}
+    }
+    mark_expect_do_expr_complete(&mut owners.inner);
+}
+
+pub(crate) fn follow_owners_on_op(owners: &mut FollowOwnerState, op: &str) {
+    if op == "." {
+        if let Some(InnerDoOwner::ActionsHeader(phase @ ActionsHdrPhase::ReadyOrDot)) =
+            owners.inner.last_mut()
+        {
+            *phase = ActionsHdrPhase::ExpectTarget;
+            owners.unmark_top_unsat();
+            return;
+        }
+    }
+    cancel_speculative_header(owners);
+    if op == "=" && matches!(owners.inner.last(), Some(InnerDoOwner::BindBeforeEq)) {
+        *owners.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
             needs_expr: true,
             has_expr: false,
             prev_is_op: true,
-            bar_mode: BarBodyMode::Disallow,
+            bar_mode: BarBodyMode::Disallow { tentative: 0 },
         };
     } else if let Some(InnerDoOwner::ExpectDo {
         ref mut prev_is_op,
         ref mut bar_mode,
         ..
-    }) = inner.last_mut()
+    }) = owners.inner.last_mut()
     {
         *prev_is_op = true;
-        if let BarBodyMode::Optional {
-            ref mut prev_was_cond,
-            ..
-        } = bar_mode
-        {
-            *prev_was_cond = false;
-        }
+        bar_mode.clear_prev_was_cond();
     }
 }
 
 /// Applies a surviving non-`do`/non-`end` identifier to a `FollowingDoQuery`
 /// owner stack. Returns `(sets_prev_op, stop_now)`.
 pub(crate) fn follow_owners_on_word(
-    inner: &mut Vec<InnerDoOwner>,
-    handle_before_with_count: &mut usize,
-    required_inner: &mut usize,
+    owners: &mut FollowOwnerState,
     word: &str,
     prev_is_dot: bool,
     next_is_field_op: bool,
 ) -> (bool, bool) {
     if prev_is_dot || next_is_field_op {
-        follow_owners_on_atom(inner);
+        follow_owners_on_atom(owners);
         return (false, false);
     }
-    if word == "else" && inner.is_empty() {
+    match owners.inner.last_mut() {
+        Some(InnerDoOwner::ActionsHeader(phase)) => match *phase {
+            ActionsHdrPhase::ExpectName if !is_header_cancel_kw(word) => {
+                *phase = ActionsHdrPhase::ExpectFor;
+                return (false, false);
+            }
+            ActionsHdrPhase::ExpectFor if word == "for" => {
+                *phase = ActionsHdrPhase::ExpectTarget;
+                return (false, false);
+            }
+            ActionsHdrPhase::ExpectTarget if !is_header_cancel_kw(word) => {
+                *phase = ActionsHdrPhase::ReadyOrDot;
+                owners.mark_top_unsat();
+                return (false, false);
+            }
+            _ => {
+                cancel_speculative_header(owners);
+            }
+        },
+        Some(InnerDoOwner::GrammarHeader { seen_name }) => {
+            if !*seen_name && !is_header_cancel_kw(word) {
+                *seen_name = true;
+                return (false, false);
+            }
+            cancel_speculative_header(owners);
+        }
+        _ => {}
+    }
+    if word == "else" && !owners.has_non_tentative() {
         return (false, true);
     }
-    let in_bind_before_eq = matches!(inner.last(), Some(InnerDoOwner::BindBeforeEq));
+    let in_bind_before_eq = matches!(owners.inner.last(), Some(InnerDoOwner::BindBeforeEq));
     match word {
         "handle" | "restart" => {
-            inner.push(InnerDoOwner::HandleBeforeWith);
-            *handle_before_with_count += 1;
-            *required_inner += 1;
+            owners.push(InnerDoOwner::HandleBeforeWith);
             (true, false)
         }
         "with" => {
-            if *handle_before_with_count > 0 {
-                if let Some(pos) = inner
-                    .iter()
-                    .rposition(|o| matches!(o, InnerDoOwner::HandleBeforeWith))
-                {
-                    for dropped in inner.drain(pos + 1..) {
-                        if !matches!(
-                            dropped,
-                            InnerDoOwner::ExpectDo {
-                                bar_mode: BarBodyMode::Optional {
-                                    tentative_bar: true,
-                                    ..
-                                },
-                                ..
-                            }
-                        ) {
-                            *required_inner = required_inner.saturating_sub(1);
-                        }
-                    }
-                    *inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
-                        needs_expr: false,
-                        has_expr: false,
-                        prev_is_op: false,
-                        bar_mode: BarBodyMode::Require,
-                    };
-                    *handle_before_with_count -= 1;
-                }
-            }
+            owners.resolve_with();
             (true, false)
         }
         "if-let" | "when-match" => {
-            inner.push(InnerDoOwner::BindBeforeEq);
-            *required_inner += 1;
+            owners.push(InnerDoOwner::BindBeforeEq);
             (true, false)
         }
         "if" => {
             if !in_bind_before_eq {
-                inner.push(InnerDoOwner::ExpectDo {
+                owners.push(InnerDoOwner::ExpectDo {
                     needs_expr: true,
                     has_expr: false,
                     prev_is_op: true,
-                    bar_mode: BarBodyMode::Disallow,
+                    bar_mode: BarBodyMode::Disallow { tentative: 0 },
                 });
-                *required_inner += 1;
             }
             (true, false)
         }
         "match" => {
-            inner.push(InnerDoOwner::ExpectDo {
+            owners.push(InnerDoOwner::ExpectDo {
                 needs_expr: true,
                 has_expr: false,
                 prev_is_op: true,
-                bar_mode: BarBodyMode::Require,
+                bar_mode: BarBodyMode::Require {
+                    prev_was_cond: false,
+                    tentative_bar: 0,
+                },
             });
-            *required_inner += 1;
             (true, false)
         }
         "when-pipe" | "some-pipe" => {
-            inner.push(InnerDoOwner::ExpectDo {
+            owners.push(InnerDoOwner::ExpectDo {
                 needs_expr: true,
                 has_expr: false,
                 prev_is_op: true,
                 bar_mode: BarBodyMode::Optional {
                     prev_was_cond: false,
-                    tentative_bar: false,
+                    tentative_bar: 0,
                 },
             });
-            *required_inner += 1;
             (true, false)
         }
         "handler" | "on-effect" | "on-raise" | "on-warn" | "on-restart" => {
-            inner.push(InnerDoOwner::ExpectDo {
+            owners.push(InnerDoOwner::ExpectDo {
                 needs_expr: false,
                 has_expr: false,
                 prev_is_op: false,
-                bar_mode: BarBodyMode::Require,
+                bar_mode: BarBodyMode::Require {
+                    prev_was_cond: false,
+                    tentative_bar: 0,
+                },
             });
-            *required_inner += 1;
             (true, false)
         }
         "module" => {
-            inner.push(InnerDoOwner::ExpectDo {
+            owners.push(InnerDoOwner::ExpectDo {
                 needs_expr: false,
                 has_expr: false,
                 prev_is_op: false,
-                bar_mode: BarBodyMode::Disallow,
+                bar_mode: BarBodyMode::Disallow { tentative: 0 },
             });
-            *required_inner += 1;
             (true, false)
+        }
+        "grammar" => {
+            owners.push(InnerDoOwner::GrammarHeader { seen_name: false });
+            (false, false)
+        }
+        "actions" => {
+            owners.push(InnerDoOwner::ActionsHeader(ActionsHdrPhase::ExpectName));
+            (false, false)
         }
         "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise" | "warn"
         | "where" => {
@@ -1821,16 +2146,10 @@ pub(crate) fn follow_owners_on_word(
                 ref mut prev_is_op,
                 ref mut bar_mode,
                 ..
-            }) = inner.last_mut()
+            }) = owners.inner.last_mut()
             {
                 *prev_is_op = true;
-                if let BarBodyMode::Optional {
-                    ref mut prev_was_cond,
-                    ..
-                } = bar_mode
-                {
-                    *prev_was_cond = false;
-                }
+                bar_mode.clear_prev_was_cond();
             }
             (true, false)
         }
@@ -1840,130 +2159,161 @@ pub(crate) fn follow_owners_on_word(
                 ref mut prev_is_op,
                 ref mut bar_mode,
                 ..
-            }) = inner.last_mut()
+            }) = owners.inner.last_mut()
             {
                 *has_expr = true;
                 *prev_is_op = false;
-                if let BarBodyMode::Optional {
-                    ref mut prev_was_cond,
-                    ..
-                } = bar_mode
-                {
-                    *prev_was_cond = word == "cond";
-                }
+                bar_mode.set_prev_was_cond(word == "cond");
             }
             (false, false)
         }
     }
 }
 
-/// Evaluates whether a non-exempt `do` in a `FollowingDoQuery` scan is an
-/// unowned `else if` header body (`true`) or owned/operand (`false`), updating
-/// `inner`, `required_inner`, and `tentative_pipe_dos`.
+/// Evaluates whether a non-exempt `do` in a `FollowingDoQuery` scan proves an
+/// unowned `else if` header body exists (`ReturnTrue`), opens a nested block
+/// (`SkipBlock`), or opens a speculative `grammar` block (`SkipGrammarBlock` /
+/// `SkipGrammarTentative`).
+///
+/// Because tentative frames already hold a valid block and never require a
+/// second `do`, any non-`|` `do` arriving with `!owners.has_non_tentative()`
+/// immediately returns `ReturnTrue`, keeping scan intervals across all `Follow`
+/// calls pairwise disjoint and strictly O(N).
 pub(crate) fn follow_owners_on_do(
-    inner: &mut Vec<InnerDoOwner>,
-    required_inner: &mut usize,
-    tentative_pipe_dos: &mut Vec<usize>,
-    after_do_key: usize,
+    owners: &mut FollowOwnerState,
     prev_is_op: bool,
     next_is_bar: bool,
-) -> bool {
-    if prev_is_op {
-        return false;
+) -> FollowDoAction {
+    if matches!(
+        owners.inner.last(),
+        Some(InnerDoOwner::ActionsHeader(
+            ActionsHdrPhase::ExpectName
+                | ActionsHdrPhase::ExpectFor
+                | ActionsHdrPhase::ExpectTarget
+        ))
+    ) {
+        cancel_speculative_header(owners);
     }
-    if *required_inner > 0 {
+    if matches!(
+        owners.inner.last(),
+        Some(InnerDoOwner::ActionsHeader(ActionsHdrPhase::ReadyOrDot))
+    ) {
+        owners.pop();
         if !next_is_bar {
-            while matches!(
-                inner.last(),
-                Some(InnerDoOwner::ExpectDo {
-                    bar_mode: BarBodyMode::Optional {
-                        tentative_bar: true,
-                        ..
-                    },
-                    ..
-                })
-            ) {
-                inner.pop();
+            return FollowDoAction::SkipBlock;
+        }
+        mark_expect_do_expr_complete(&mut owners.inner);
+    }
+    if matches!(owners.inner.last(), Some(InnerDoOwner::GrammarHeader { .. })) {
+        owners.pop();
+        if !next_is_bar {
+            if !owners.has_non_tentative() {
+                return FollowDoAction::ReturnTrue;
+            }
+            return if mark_top_unsat_tentative_for_grammar(owners) {
+                FollowDoAction::SkipGrammarTentative
+            } else {
+                FollowDoAction::SkipGrammarBlock
+            };
+        }
+        mark_expect_do_expr_complete(&mut owners.inner);
+    }
+    if matches!(
+        owners.inner.last(),
+        Some(InnerDoOwner::ExpectDo {
+            needs_expr: false,
+            ..
+        })
+    ) {
+        owners.pop();
+        return FollowDoAction::SkipBlock;
+    }
+    if prev_is_op {
+        return FollowDoAction::SkipBlock;
+    }
+    if !owners.has_non_tentative() && !next_is_bar {
+        return FollowDoAction::ReturnTrue;
+    }
+    while matches!(
+        owners.inner.last(),
+        Some(InnerDoOwner::ExpectDo {
+            needs_expr: true,
+            has_expr: true,
+            prev_is_op: false,
+            bar_mode: BarBodyMode::Require {
+                tentative_bar,
+                ..
+            },
+        }) if *tentative_bar > 0 && !next_is_bar
+    ) || matches!(
+        owners.inner.last(),
+        Some(InnerDoOwner::ExpectDo {
+            needs_expr: true,
+            has_expr: true,
+            prev_is_op: false,
+            bar_mode: BarBodyMode::Disallow { tentative },
+        }) if *tentative > 0 && next_is_bar
+    ) {
+        owners.pop();
+        mark_expect_do_expr_complete(&mut owners.inner);
+    }
+    if !owners.has_non_tentative() {
+        if let Some(InnerDoOwner::ExpectDo { bar_mode, .. }) = owners.inner.last().copied() {
+            if bar_mode.is_tentative() && bar_mode.accepts_bar(next_is_bar) {
+                transfer_tentative_upward(owners, next_is_bar);
+            } else {
+                owners.pop();
             }
         }
-        if let Some(InnerDoOwner::ExpectDo {
-            needs_expr,
-            has_expr,
-            prev_is_op: inner_prev_op,
-            bar_mode,
-        }) = inner.last_mut()
-        {
-            if !*needs_expr {
-                inner.pop();
-                *required_inner = required_inner.saturating_sub(1);
-            } else if *has_expr && !*inner_prev_op {
-                match bar_mode {
-                    BarBodyMode::Disallow => {
-                        if !next_is_bar {
-                            inner.pop();
-                            *required_inner = required_inner.saturating_sub(1);
-                        }
-                    }
-                    BarBodyMode::Require => {
-                        inner.pop();
-                        *required_inner = required_inner.saturating_sub(1);
-                    }
-                    BarBodyMode::Optional {
-                        prev_was_cond,
-                        tentative_bar,
-                    } => {
-                        if *prev_was_cond && next_is_bar && !*tentative_bar {
-                            *prev_was_cond = false;
-                            *tentative_bar = true;
-                            *required_inner = required_inner.saturating_sub(1);
+        return FollowDoAction::SkipBlock;
+    }
+    if let Some(InnerDoOwner::ExpectDo {
+        needs_expr,
+        has_expr,
+        prev_is_op: inner_prev_op,
+        bar_mode,
+    }) = owners.inner.last().copied()
+    {
+        if !needs_expr {
+            owners.pop();
+        } else if has_expr && !inner_prev_op {
+            match bar_mode {
+                BarBodyMode::Disallow { tentative } => {
+                    if !next_is_bar {
+                        if tentative > 0 {
+                            transfer_tentative_upward(owners, false);
                         } else {
-                            let was_tent = *tentative_bar;
-                            inner.pop();
-                            if !was_tent {
-                                *required_inner = required_inner.saturating_sub(1);
-                            }
+                            owners.pop();
                         }
+                    }
+                }
+                BarBodyMode::Require {
+                    prev_was_cond,
+                    tentative_bar,
+                }
+                | BarBodyMode::Optional {
+                    prev_was_cond,
+                    tentative_bar,
+                } => {
+                    if prev_was_cond && next_is_bar && tentative_bar == 0 {
+                        if let Some(InnerDoOwner::ExpectDo {
+                            bar_mode: ref mut bm,
+                            ..
+                        }) = owners.inner.last_mut()
+                        {
+                            bm.set_tentative(1);
+                        }
+                        owners.unmark_top_unsat();
+                    } else if tentative_bar > 0 {
+                        transfer_tentative_upward(owners, next_is_bar);
+                    } else {
+                        owners.pop();
                     }
                 }
             }
         }
-        return false;
     }
-    if next_is_bar {
-        if !inner.is_empty() {
-            inner.pop();
-        }
-        return false;
-    }
-    if inner.is_empty() {
-        return true;
-    }
-    // Only `Optional { tentative_bar: true }` frames remain on `inner`:
-    // record this non-bar `do` as a tentative checkpoint in case it is the
-    // final `else if` body `do` at expression end.
-    inner.pop();
-    if inner.is_empty() {
-        tentative_pipe_dos.push(after_do_key);
-    }
-    false
-}
-
-pub(crate) fn finish_follow_do_at_end(
-    following_cache: &mut HashMap<usize, bool>,
-    start_key: usize,
-    tentative_pipe_dos: &mut Vec<usize>,
-) -> bool {
-    if let Some(last_d) = tentative_pipe_dos.pop() {
-        following_cache.insert(last_d, false);
-        for d in tentative_pipe_dos.drain(..) {
-            following_cache.insert(d, true);
-        }
-        following_cache.insert(start_key, true);
-        true
-    } else {
-        following_cache.insert(start_key, false);
-        false
-    }
+    FollowDoAction::SkipBlock
 }
 
 fn skip_tok_balanced_delim_inline(
@@ -2051,12 +2401,8 @@ fn step_tok_follow_do(
                 unreachable!();
             };
             if next_pos <= frame.pos {
-                let res = finish_follow_do_at_end(
-                    &mut cache.following_do,
-                    start_key,
-                    &mut frame.tentative_pipe_dos,
-                );
-                return TokStepAction::Return(TokLookVal::Bool(res));
+                cache.following_do.insert(start_key, false);
+                return TokStepAction::Return(TokLookVal::Bool(false));
             }
             frame.pos = next_pos;
             frame.phase = TokFollowPhase::ScanAfter;
@@ -2066,30 +2412,21 @@ fn step_tok_follow_do(
                 unreachable!();
             };
             let after_do = do_pos + 1;
-            if follow_owners_on_do(
-                &mut frame.inner,
-                &mut frame.required_inner,
-                &mut frame.tentative_pipe_dos,
-                index_base + after_do,
-                frame.prev_is_op,
-                next_is_bar,
-            ) {
-                for d in frame.tentative_pipe_dos.drain(..) {
-                    cache.following_do.insert(d, true);
-                }
+            let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
+            if action == FollowDoAction::ReturnTrue {
                 cache.following_do.insert(start_key, true);
                 return TokStepAction::Return(TokLookVal::Bool(true));
             }
+            let grammar_tentative = action == FollowDoAction::SkipGrammarTentative;
             if let Some(&cached) = cache.do_block_end.get(&(index_base + after_do)) {
-                let Some((abs_end, _)) = cached else {
-                    let res = finish_follow_do_at_end(
-                        &mut cache.following_do,
-                        start_key,
-                        &mut frame.tentative_pipe_dos,
-                    );
-                    return TokStepAction::Return(TokLookVal::Bool(res));
+                let Some((abs_end, has_else)) = cached else {
+                    cache.following_do.insert(start_key, false);
+                    return TokStepAction::Return(TokLookVal::Bool(false));
                 };
-                follow_owners_on_atom(&mut frame.inner);
+                if grammar_tentative && has_else {
+                    frame.owners.pop();
+                }
+                follow_owners_on_group_complete(&mut frame.owners);
                 frame.prev = SkipPrev::Other;
                 frame.prev_is_op = false;
                 frame.after_sep = false;
@@ -2098,23 +2435,22 @@ fn step_tok_follow_do(
                 frame.pos = abs_end - index_base;
                 frame.phase = TokFollowPhase::ScanAfter;
             } else {
-                frame.phase = TokFollowPhase::WaitSkipDo;
+                frame.phase = TokFollowPhase::WaitSkipDo { grammar_tentative };
                 return TokStepAction::Push(new_tok_do_block_frame(after_do));
             }
         }
-        TokFollowPhase::WaitSkipDo => {
+        TokFollowPhase::WaitSkipDo { grammar_tentative } => {
             let Some(TokLookVal::DoEnd(info)) = resumed.take() else {
                 unreachable!();
             };
-            let Some((end_pos, _)) = info else {
-                let res = finish_follow_do_at_end(
-                    &mut cache.following_do,
-                    start_key,
-                    &mut frame.tentative_pipe_dos,
-                );
-                return TokStepAction::Return(TokLookVal::Bool(res));
+            let Some((end_pos, has_else)) = info else {
+                cache.following_do.insert(start_key, false);
+                return TokStepAction::Return(TokLookVal::Bool(false));
             };
-            follow_owners_on_atom(&mut frame.inner);
+            if grammar_tentative && has_else {
+                frame.owners.pop();
+            }
+            follow_owners_on_group_complete(&mut frame.owners);
             frame.prev = SkipPrev::Other;
             frame.prev_is_op = false;
             frame.after_sep = false;
@@ -2182,25 +2518,20 @@ fn step_tok_follow_do(
                         pos: after_do,
                     });
                 };
-                if follow_owners_on_do(
-                    &mut frame.inner,
-                    &mut frame.required_inner,
-                    &mut frame.tentative_pipe_dos,
-                    index_base + after_do,
-                    frame.prev_is_op,
-                    next_is_bar,
-                ) {
-                    for d in frame.tentative_pipe_dos.drain(..) {
-                        cache.following_do.insert(d, true);
-                    }
+                let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
+                if action == FollowDoAction::ReturnTrue {
                     cache.following_do.insert(start_key, true);
                     return TokStepAction::Return(TokLookVal::Bool(true));
                 }
+                let grammar_tentative = action == FollowDoAction::SkipGrammarTentative;
                 if let Some(&cached) = cache.do_block_end.get(&(index_base + after_do)) {
-                    let Some((abs_end, _)) = cached else {
+                    let Some((abs_end, has_else)) = cached else {
                         break;
                     };
-                    follow_owners_on_atom(&mut frame.inner);
+                    if grammar_tentative && has_else {
+                        frame.owners.pop();
+                    }
+                    follow_owners_on_group_complete(&mut frame.owners);
                     frame.prev = SkipPrev::Other;
                     frame.prev_is_op = false;
                     frame.after_sep = false;
@@ -2209,12 +2540,12 @@ fn step_tok_follow_do(
                     frame.pos = abs_end - index_base;
                     continue;
                 }
-                frame.phase = TokFollowPhase::WaitSkipDo;
+                frame.phase = TokFollowPhase::WaitSkipDo { grammar_tentative };
                 return TokStepAction::Push(new_tok_do_block_frame(after_do));
             }
             Token::Open(_) => {
                 frame.pos = skip_tok_balanced_delim_inline(tokens, pos, index_base, cache);
-                follow_owners_on_atom(&mut frame.inner);
+                follow_owners_on_group_complete(&mut frame.owners);
                 frame.prev = SkipPrev::Other;
                 frame.prev_is_op = false;
                 frame.after_sep = false;
@@ -2247,25 +2578,21 @@ fn step_tok_follow_do(
                                 pos: after_do,
                             });
                         };
-                    if follow_owners_on_do(
-                        &mut frame.inner,
-                        &mut frame.required_inner,
-                        &mut frame.tentative_pipe_dos,
-                        index_base + after_do,
-                        frame.prev_is_op,
-                        next_is_bar,
-                    ) {
-                        for d in frame.tentative_pipe_dos.drain(..) {
-                            cache.following_do.insert(d, true);
-                        }
+                    let action =
+                        follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
+                    if action == FollowDoAction::ReturnTrue {
                         cache.following_do.insert(start_key, true);
                         return TokStepAction::Return(TokLookVal::Bool(true));
                     }
+                    let grammar_tentative = action == FollowDoAction::SkipGrammarTentative;
                     if let Some(&cached) = cache.do_block_end.get(&(index_base + after_do)) {
-                        let Some((abs_end, _)) = cached else {
+                        let Some((abs_end, has_else)) = cached else {
                             break;
                         };
-                        follow_owners_on_atom(&mut frame.inner);
+                        if grammar_tentative && has_else {
+                            frame.owners.pop();
+                        }
+                        follow_owners_on_group_complete(&mut frame.owners);
                         frame.prev = SkipPrev::Other;
                         frame.prev_is_op = false;
                         frame.after_sep = false;
@@ -2274,10 +2601,10 @@ fn step_tok_follow_do(
                         frame.pos = abs_end - index_base;
                         continue;
                     }
-                    frame.phase = TokFollowPhase::WaitSkipDo;
+                    frame.phase = TokFollowPhase::WaitSkipDo { grammar_tentative };
                     return TokStepAction::Push(new_tok_do_block_frame(after_do));
                 }
-                follow_owners_on_atom(&mut frame.inner);
+                follow_owners_on_atom(&mut frame.owners);
                 let _ = next_is_colon;
                 frame.prev = SkipPrev::Other;
                 frame.prev_is_op = false;
@@ -2287,10 +2614,10 @@ fn step_tok_follow_do(
                 frame.pos += 1;
             }
             Token::Op(op, _) => {
-                if frame.inner.is_empty() && op == "," {
+                if !frame.owners.has_non_tentative() && op == "," {
                     break;
                 }
-                follow_owners_on_op(&mut frame.inner, op);
+                follow_owners_on_op(&mut frame.owners, op);
                 frame.prev = if op == "." {
                     SkipPrev::Dot
                 } else {
@@ -2306,14 +2633,8 @@ fn step_tok_follow_do(
                 let next_is_field_op =
                     matches!(next, Some(Token::Op(op, _)) if op == "=" || op == "::");
                 let prev_is_dot = frame.prev == SkipPrev::Dot;
-                let (sets_op, stop) = follow_owners_on_word(
-                    &mut frame.inner,
-                    &mut frame.handle_before_with_count,
-                    &mut frame.required_inner,
-                    s,
-                    prev_is_dot,
-                    next_is_field_op,
-                );
+                let (sets_op, stop) =
+                    follow_owners_on_word(&mut frame.owners, s, prev_is_dot, next_is_field_op);
                 if stop {
                     break;
                 }
@@ -2330,13 +2651,18 @@ fn step_tok_follow_do(
                 frame.after_op = false;
                 frame.pos += 1;
             }
-            Token::Label(_) | Token::Lit(_) | Token::Placeholder(_) => {
-                follow_owners_on_atom(&mut frame.inner);
-                frame.prev = if matches!(tokens[pos].item, Token::Label(_)) {
-                    SkipPrev::Label
-                } else {
-                    SkipPrev::Other
-                };
+            Token::Label(_) => {
+                follow_owners_on_atom(&mut frame.owners);
+                frame.prev = SkipPrev::Label;
+                frame.prev_is_op = false;
+                frame.after_sep = false;
+                frame.after_op = false;
+                frame.after_kw_cont = false;
+                frame.pos += 1;
+            }
+            Token::Lit(_) | Token::Placeholder(_) => {
+                follow_owners_on_group_complete(&mut frame.owners);
+                frame.prev = SkipPrev::Other;
                 frame.prev_is_op = false;
                 frame.after_sep = false;
                 frame.after_op = false;
@@ -2347,12 +2673,8 @@ fn step_tok_follow_do(
         }
     }
 
-    let res = finish_follow_do_at_end(
-        &mut cache.following_do,
-        start_key,
-        &mut frame.tentative_pipe_dos,
-    );
-    TokStepAction::Return(TokLookVal::Bool(res))
+    cache.following_do.insert(start_key, false);
+    TokStepAction::Return(TokLookVal::Bool(false))
 }
 
 fn run_tok_lookahead(
@@ -2602,6 +2924,12 @@ fn skip_src_balanced_delim(
             pos = skip_src_string(src, pos, end);
             continue;
         }
+        if b == b'/' {
+            if let Some(rx_end) = crate::compiler::lex::scan_ad_hoc_regex_span(&src[..end], pos) {
+                pos = rx_end.unwrap_or(end);
+                continue;
+            }
+        }
         if b == b'#' && pos + 1 < end && matches!(bytes[pos + 1], b'{' | b'(') {
             if let Some(&cached) = cache.delim_end.get(&pos) {
                 pos = cached.min(end);
@@ -2644,7 +2972,6 @@ fn skip_src_balanced_delim(
 struct SrcDiscardFrame {
     start_pos: usize,
     base_depth: usize,
-    remaining: usize,
     saved_prev_is_dot: bool,
 }
 
@@ -2683,22 +3010,19 @@ enum SrcFollowPhase {
     ScanAfter,
     WaitDiscard,
     WaitBar { after_do_pos: usize },
-    WaitSkipDo,
+    WaitSkipDo { grammar_tentative: bool },
 }
 
 struct SrcFollowFrame {
     after_do_pos: usize,
     phase: SrcFollowPhase,
     pos: usize,
-    inner: Vec<InnerDoOwner>,
-    handle_before_with_count: usize,
-    required_inner: usize,
+    owners: FollowOwnerState,
     prev_is_dot: bool,
     prev_is_op: bool,
     after_sep: bool,
     after_op: bool,
     after_kw_cont: bool,
-    tentative_pipe_dos: Vec<usize>,
 }
 
 enum SrcLookFrame {
@@ -2725,7 +3049,6 @@ fn new_src_discard_frame(discard_pos: usize) -> SrcLookFrame {
             discard_stack: vec![SrcDiscardFrame {
                 start_pos: discard_pos,
                 base_depth: 0,
-                remaining: 1,
                 saved_prev_is_dot: false,
             }],
         },
@@ -2755,16 +3078,29 @@ fn new_src_follow_frame(after_do_pos: usize) -> SrcLookFrame {
         after_do_pos,
         phase: SrcFollowPhase::WaitBlockEnd,
         pos: after_do_pos,
-        inner: Vec::new(),
-        handle_before_with_count: 0,
-        required_inner: 0,
+        owners: FollowOwnerState::default(),
         prev_is_dot: false,
         prev_is_op: false,
         after_sep: false,
         after_op: false,
         after_kw_cont: false,
-        tentative_pipe_dos: Vec::new(),
     }))
+}
+
+fn pop_src_discard_frame(
+    cache: &mut SrcLookaheadCache,
+    end_pos: usize,
+    discard_stack: &mut Vec<SrcDiscardFrame>,
+    prev_is_dot: &mut bool,
+) -> Option<usize> {
+    let done = discard_stack.pop()?;
+    cache.discard_end.insert(done.start_pos, end_pos);
+    *prev_is_dot = done.saved_prev_is_dot;
+    if discard_stack.is_empty() {
+        Some(end_pos)
+    } else {
+        None
+    }
 }
 
 fn complete_one_src_discard(
@@ -2776,18 +3112,7 @@ fn complete_one_src_discard(
     prev_is_dot: &mut bool,
 ) -> Option<usize> {
     *pos = skip_src_tight_fields(src, *pos, end);
-    if let Some(top) = discard_stack.last_mut() {
-        top.remaining = top.remaining.saturating_sub(1);
-        if top.remaining == 0 {
-            let done = discard_stack.pop().unwrap();
-            cache.discard_end.insert(done.start_pos, *pos);
-            *prev_is_dot = done.saved_prev_is_dot;
-            if discard_stack.is_empty() {
-                return Some(*pos);
-            }
-        }
-    }
-    None
+    pop_src_discard_frame(cache, *pos, discard_stack, prev_is_dot)
 }
 
 fn step_src_discard_base(
@@ -2809,36 +3134,62 @@ fn step_src_discard_base(
     let bytes = src.as_bytes();
     *pos = skip_src_ws_and_comments(src, *pos, end);
     if *pos >= end {
-        let done = discard_stack.pop().unwrap();
-        cache.discard_end.insert(done.start_pos, *pos);
-        return Some(*pos);
+        return None;
     }
     if *pos + 2 <= end && bytes[*pos] == b'#' && bytes[*pos + 1] == b'_' {
-        discard_stack.last_mut().unwrap().remaining += 1;
+        if let Some(&cached_end) = cache.discard_end.get(pos) {
+            if cached_end > *pos {
+                *pos = cached_end.min(end);
+                return None;
+            }
+        }
+        let base_depth = do_stack.len();
+        let saved_prev_is_dot = discard_stack
+            .last()
+            .map_or(*prev_is_dot, |d| d.saved_prev_is_dot);
+        discard_stack.push(SrcDiscardFrame {
+            start_pos: *pos,
+            base_depth,
+            saved_prev_is_dot,
+        });
         *pos += 2;
         return None;
     }
     let b = bytes[*pos];
     if matches!(b, b')' | b']' | b'}' | b';') {
-        let done = discard_stack.pop().unwrap();
-        cache.discard_end.insert(done.start_pos, *pos);
-        if discard_stack.is_empty() {
-            return Some(*pos);
-        }
-        *prev_is_dot = done.saved_prev_is_dot;
-        return None;
+        return pop_src_discard_frame(cache, *pos, discard_stack, prev_is_dot);
     }
-    if matches!(b, b'-' | b'+') && *pos + 1 < end && !bytes[*pos + 1].is_ascii_whitespace() {
+    if matches!(b, b'-' | b'+')
+        && *pos + 1 < end
+        && !src[*pos + 1..end]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+        && !matches!(bytes[*pos + 1], b')' | b']' | b'}' | b';')
+        && !is_src_op_byte(bytes[*pos + 1])
+    {
         *pos += 1;
         return None;
     }
-    if b == b'.' && *pos + 1 < end && bytes[*pos + 1] == b'.' {
+    if b == b'.'
+        && *pos + 2 < end
+        && bytes[*pos + 1] == b'.'
+        && !src[*pos + 2..end]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace)
+        && !matches!(bytes[*pos + 2], b')' | b']' | b'}' | b';')
+        && !is_src_op_byte(bytes[*pos + 2])
+    {
         *pos += 2;
         return None;
     }
-    if b == b'.' && *pos + 1 < end && !bytes[*pos + 1].is_ascii_whitespace() {
-        *pos = skip_src_tight_fields(src, *pos, end);
-        return complete_one_src_discard(src, end, cache, pos, discard_stack, prev_is_dot);
+    if b == b'.' && *pos + 1 < end && bytes[*pos + 1] != b'.' {
+        let after = skip_src_tight_fields(src, *pos, end);
+        if after > *pos {
+            *pos = after;
+            return complete_one_src_discard(src, end, cache, pos, discard_stack, prev_is_dot);
+        }
     }
     if b == b'@' {
         *pos += 1;
@@ -2863,6 +3214,12 @@ fn step_src_discard_base(
         *pos = skip_src_string(src, *pos, end);
         return complete_one_src_discard(src, end, cache, pos, discard_stack, prev_is_dot);
     }
+    if b == b'/' {
+        if let Some(rx_end) = crate::compiler::lex::scan_ad_hoc_regex_span(&src[*pos..end], 0) {
+            *pos = rx_end.map_or(end, |rel| *pos + rel);
+            return complete_one_src_discard(src, end, cache, pos, discard_stack, prev_is_dot);
+        }
+    }
     if matches!(b, b'(' | b'[' | b'{')
         || (b == b'#' && *pos + 1 < end && matches!(bytes[*pos + 1], b'{' | b'('))
     {
@@ -2884,13 +3241,7 @@ fn step_src_discard_base(
         let word = &src[tok_start..*pos];
         if word == "end" {
             *pos = tok_start;
-            let done = discard_stack.pop().unwrap();
-            cache.discard_end.insert(done.start_pos, *pos);
-            if discard_stack.is_empty() {
-                return Some(*pos);
-            }
-            *prev_is_dot = done.saved_prev_is_dot;
-            return None;
+            return pop_src_discard_frame(cache, *pos, discard_stack, prev_is_dot);
         }
         if word == "do" {
             if let Some(&cached) = cache.do_block_end.get(pos) {
@@ -2949,8 +3300,12 @@ fn step_src_discard_base(
         }
         return complete_one_src_discard(src, end, cache, pos, discard_stack, prev_is_dot);
     }
+    if b == b',' {
+        *pos += 1;
+        return complete_one_src_discard(src, end, cache, pos, discard_stack, prev_is_dot);
+    }
     if is_src_op_byte(b) {
-        while *pos < end && is_src_op_byte(bytes[*pos]) {
+        while *pos < end && is_src_op_byte(bytes[*pos]) && bytes[*pos] != b',' {
             *pos += 1;
         }
         return complete_one_src_discard(src, end, cache, pos, discard_stack, prev_is_dot);
@@ -3193,7 +3548,6 @@ fn step_src_group_scan(
                     discard_stack.push(SrcDiscardFrame {
                         start_pos: d_pos,
                         base_depth: frame.do_stack.len(),
-                        remaining: 1,
                         saved_prev_is_dot: frame.prev_is_dot,
                     });
                     frame.pos += 2;
@@ -3207,10 +3561,20 @@ fn step_src_group_scan(
         if matches!(b, b'"' | b'\'') {
             frame.pos = skip_src_string(src, frame.pos, end);
             if let Some(top) = frame.do_stack.last_mut() {
-                top.tracker.on_atom();
+                top.tracker.on_nested_group_complete();
             }
             frame.prev_is_dot = false;
             continue;
+        }
+        if b == b'/' {
+            if let Some(rx_end) = crate::compiler::lex::scan_ad_hoc_regex_span(&src[..end], frame.pos) {
+                frame.pos = rx_end.unwrap_or(end);
+                if let Some(top) = frame.do_stack.last_mut() {
+                    top.tracker.on_nested_group_complete();
+                }
+                frame.prev_is_dot = false;
+                continue;
+            }
         }
         if matches!(b, b'(' | b'[' | b'{')
             || (b == b'#' && frame.pos + 1 < end && matches!(bytes[frame.pos + 1], b'{' | b'('))
@@ -3312,8 +3676,13 @@ fn step_src_group_scan(
         }
         if is_src_op_byte(b) {
             let op_start = frame.pos;
-            while frame.pos < end && is_src_op_byte(bytes[frame.pos]) {
+            if b == b',' {
                 frame.pos += 1;
+            } else {
+                while frame.pos < end && is_src_op_byte(bytes[frame.pos]) && bytes[frame.pos] != b','
+                {
+                    frame.pos += 1;
+                }
             }
             let op = &src[op_start..frame.pos];
             if let Some(top) = frame.do_stack.last_mut() {
@@ -3332,9 +3701,15 @@ fn step_src_group_scan(
     for f in frame.do_stack.drain(..) {
         cache.do_block_end.insert(f.after_do_pos, None);
     }
-    match &frame.mode {
-        SrcScanMode::Discard { start_pos, .. } => {
-            cache.discard_end.insert(*start_pos, frame.pos);
+    match &mut frame.mode {
+        SrcScanMode::Discard {
+            start_pos,
+            discard_stack,
+        } => {
+            for done in discard_stack.drain(..) {
+                cache.discard_end.insert(done.start_pos, frame.pos);
+            }
+            cache.discard_end.entry(*start_pos).or_insert(frame.pos);
             SrcStepAction::Return(SrcLookVal::Discard(frame.pos))
         }
         SrcScanMode::DoBlock { after_do_pos } => {
@@ -3377,7 +3752,8 @@ fn step_src_bar_query(
             }
             return SrcStepAction::Push(new_src_discard_frame(*pos));
         }
-        let res = bytes[*pos] == b'|' && (*pos + 1 >= end || !is_src_op_byte(bytes[*pos + 1]));
+        let res = bytes[*pos] == b'|'
+            && (*pos + 1 >= end || bytes[*pos + 1] == b',' || !is_src_op_byte(bytes[*pos + 1]));
         cache.next_is_bar.insert(start_pos, res);
         return SrcStepAction::Return(SrcLookVal::Bool(res));
     }
@@ -3416,12 +3792,8 @@ fn step_src_follow_do(
                 unreachable!();
             };
             if next_pos <= frame.pos {
-                let res = finish_follow_do_at_end(
-                    &mut cache.following_do,
-                    start_key,
-                    &mut frame.tentative_pipe_dos,
-                );
-                return SrcStepAction::Return(SrcLookVal::Bool(res));
+                cache.following_do.insert(start_key, false);
+                return SrcStepAction::Return(SrcLookVal::Bool(false));
             }
             frame.pos = next_pos.min(end);
             frame.phase = SrcFollowPhase::ScanAfter;
@@ -3430,30 +3802,21 @@ fn step_src_follow_do(
             let Some(SrcLookVal::Bool(next_is_bar)) = resumed.take() else {
                 unreachable!();
             };
-            if follow_owners_on_do(
-                &mut frame.inner,
-                &mut frame.required_inner,
-                &mut frame.tentative_pipe_dos,
-                after_do_pos,
-                frame.prev_is_op,
-                next_is_bar,
-            ) {
-                for d in frame.tentative_pipe_dos.drain(..) {
-                    cache.following_do.insert(d, true);
-                }
+            let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
+            if action == FollowDoAction::ReturnTrue {
                 cache.following_do.insert(start_key, true);
                 return SrcStepAction::Return(SrcLookVal::Bool(true));
             }
+            let grammar_tentative = action == FollowDoAction::SkipGrammarTentative;
             if let Some(&cached) = cache.do_block_end.get(&after_do_pos) {
-                let Some((end_pos, _)) = cached else {
-                    let res = finish_follow_do_at_end(
-                        &mut cache.following_do,
-                        start_key,
-                        &mut frame.tentative_pipe_dos,
-                    );
-                    return SrcStepAction::Return(SrcLookVal::Bool(res));
+                let Some((end_pos, has_else)) = cached else {
+                    cache.following_do.insert(start_key, false);
+                    return SrcStepAction::Return(SrcLookVal::Bool(false));
                 };
-                follow_owners_on_atom(&mut frame.inner);
+                if grammar_tentative && has_else {
+                    frame.owners.pop();
+                }
+                follow_owners_on_group_complete(&mut frame.owners);
                 frame.prev_is_dot = false;
                 frame.prev_is_op = false;
                 frame.after_sep = false;
@@ -3462,23 +3825,22 @@ fn step_src_follow_do(
                 frame.pos = end_pos.min(end);
                 frame.phase = SrcFollowPhase::ScanAfter;
             } else {
-                frame.phase = SrcFollowPhase::WaitSkipDo;
+                frame.phase = SrcFollowPhase::WaitSkipDo { grammar_tentative };
                 return SrcStepAction::Push(new_src_do_block_frame(after_do_pos));
             }
         }
-        SrcFollowPhase::WaitSkipDo => {
+        SrcFollowPhase::WaitSkipDo { grammar_tentative } => {
             let Some(SrcLookVal::DoEnd(info)) = resumed.take() else {
                 unreachable!();
             };
-            let Some((end_pos, _)) = info else {
-                let res = finish_follow_do_at_end(
-                    &mut cache.following_do,
-                    start_key,
-                    &mut frame.tentative_pipe_dos,
-                );
-                return SrcStepAction::Return(SrcLookVal::Bool(res));
+            let Some((end_pos, has_else)) = info else {
+                cache.following_do.insert(start_key, false);
+                return SrcStepAction::Return(SrcLookVal::Bool(false));
             };
-            follow_owners_on_atom(&mut frame.inner);
+            if grammar_tentative && has_else {
+                frame.owners.pop();
+            }
+            follow_owners_on_group_complete(&mut frame.owners);
             frame.prev_is_dot = false;
             frame.prev_is_op = false;
             frame.after_sep = false;
@@ -3532,13 +3894,28 @@ fn step_src_follow_do(
                 break;
             }
             frame.pos = skip_src_string(src, frame.pos, end);
-            follow_owners_on_atom(&mut frame.inner);
+            follow_owners_on_group_complete(&mut frame.owners);
             frame.prev_is_dot = false;
             frame.prev_is_op = false;
             frame.after_sep = false;
             frame.after_op = false;
             frame.after_kw_cont = false;
             continue;
+        }
+        if b == b'/' {
+            if let Some(rx_end) = crate::compiler::lex::scan_ad_hoc_regex_span(&src[..end], frame.pos) {
+                if frame.after_sep && !frame.after_op && !frame.after_kw_cont {
+                    break;
+                }
+                frame.pos = rx_end.unwrap_or(end);
+                follow_owners_on_group_complete(&mut frame.owners);
+                frame.prev_is_dot = false;
+                frame.prev_is_op = false;
+                frame.after_sep = false;
+                frame.after_op = false;
+                frame.after_kw_cont = false;
+                continue;
+            }
         }
         if matches!(b, b'(' | b'[' | b'{')
             || (b == b'#' && frame.pos + 1 < end && matches!(bytes[frame.pos + 1], b'{' | b'('))
@@ -3547,7 +3924,7 @@ fn step_src_follow_do(
                 break;
             }
             frame.pos = skip_src_balanced_delim(src, frame.pos, end, cache);
-            follow_owners_on_atom(&mut frame.inner);
+            follow_owners_on_group_complete(&mut frame.owners);
             frame.prev_is_dot = false;
             frame.prev_is_op = false;
             frame.after_sep = false;
@@ -3599,25 +3976,20 @@ fn step_src_follow_do(
                         pos: after_do_pos,
                     });
                 };
-                if follow_owners_on_do(
-                    &mut frame.inner,
-                    &mut frame.required_inner,
-                    &mut frame.tentative_pipe_dos,
-                    after_do_pos,
-                    frame.prev_is_op,
-                    next_is_bar,
-                ) {
-                    for d in frame.tentative_pipe_dos.drain(..) {
-                        cache.following_do.insert(d, true);
-                    }
+                let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
+                if action == FollowDoAction::ReturnTrue {
                     cache.following_do.insert(start_key, true);
                     return SrcStepAction::Return(SrcLookVal::Bool(true));
                 }
+                let grammar_tentative = action == FollowDoAction::SkipGrammarTentative;
                 if let Some(&cached) = cache.do_block_end.get(&after_do_pos) {
-                    let Some((end_pos, _)) = cached else {
+                    let Some((end_pos, has_else)) = cached else {
                         break;
                     };
-                    follow_owners_on_atom(&mut frame.inner);
+                    if grammar_tentative && has_else {
+                        frame.owners.pop();
+                    }
+                    follow_owners_on_group_complete(&mut frame.owners);
                     frame.prev_is_dot = false;
                     frame.prev_is_op = false;
                     frame.after_sep = false;
@@ -3626,20 +3998,14 @@ fn step_src_follow_do(
                     frame.pos = end_pos.min(end);
                     continue;
                 }
-                frame.phase = SrcFollowPhase::WaitSkipDo;
+                frame.phase = SrcFollowPhase::WaitSkipDo { grammar_tentative };
                 return SrcStepAction::Push(new_src_do_block_frame(after_do_pos));
             }
             if word == "end" && !frame.prev_is_dot && !next_is_eq {
                 break;
             }
-            let (sets_op, stop) = follow_owners_on_word(
-                &mut frame.inner,
-                &mut frame.handle_before_with_count,
-                &mut frame.required_inner,
-                word,
-                frame.prev_is_dot,
-                next_is_field_op,
-            );
+            let (sets_op, stop) =
+                follow_owners_on_word(&mut frame.owners, word, frame.prev_is_dot, next_is_field_op);
             if stop {
                 break;
             }
@@ -3655,8 +4021,12 @@ fn step_src_follow_do(
         if is_src_op_byte(b) {
             let op_start = frame.pos;
             let mut op_end = frame.pos;
-            while op_end < end && is_src_op_byte(bytes[op_end]) {
+            if b == b',' {
                 op_end += 1;
+            } else {
+                while op_end < end && is_src_op_byte(bytes[op_end]) && bytes[op_end] != b',' {
+                    op_end += 1;
+                }
             }
             let op = &src[op_start..op_end];
             if frame.after_sep && !frame.after_op && !frame.after_kw_cont {
@@ -3670,11 +4040,11 @@ fn step_src_follow_do(
                     break;
                 }
             }
-            if frame.inner.is_empty() && op == "," {
+            if !frame.owners.has_non_tentative() && op == "," {
                 break;
             }
             frame.pos = op_end;
-            follow_owners_on_op(&mut frame.inner, op);
+            follow_owners_on_op(&mut frame.owners, op);
             frame.prev_is_dot = op == ".";
             frame.prev_is_op = true;
             frame.after_sep = false;
@@ -3685,7 +4055,7 @@ fn step_src_follow_do(
         if frame.after_sep && !frame.after_op && !frame.after_kw_cont {
             break;
         }
-        follow_owners_on_atom(&mut frame.inner);
+        follow_owners_on_group_complete(&mut frame.owners);
         frame.prev_is_dot = false;
         frame.prev_is_op = false;
         frame.after_sep = false;
@@ -3694,12 +4064,8 @@ fn step_src_follow_do(
         frame.pos += ch.len_utf8();
     }
 
-    let res = finish_follow_do_at_end(
-        &mut cache.following_do,
-        start_key,
-        &mut frame.tentative_pipe_dos,
-    );
-    SrcStepAction::Return(SrcLookVal::Bool(res))
+    cache.following_do.insert(start_key, false);
+    SrcStepAction::Return(SrcLookVal::Bool(false))
 }
 
 fn run_src_lookahead(
@@ -3853,14 +4219,113 @@ enum ElseChainState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarBodyMode {
     /// Body block must not begin with `|` (`if`, `if-let`, `when-match`, `module`).
-    Disallow,
+    Disallow { tentative: u32 },
     /// Body block begins with `|` (`match`, `with`, `handler`).
-    Require,
+    Require {
+        prev_was_cond: bool,
+        tentative_bar: u32,
+    },
     /// Body block may begin with `|` or a plain expression (`when-pipe`, `some-pipe`).
     Optional {
         prev_was_cond: bool,
-        tentative_bar: bool,
+        tentative_bar: u32,
     },
+}
+
+impl BarBodyMode {
+    #[inline]
+    fn clear_prev_was_cond(&mut self) {
+        match self {
+            BarBodyMode::Require { prev_was_cond, .. }
+            | BarBodyMode::Optional { prev_was_cond, .. } => *prev_was_cond = false,
+            BarBodyMode::Disallow { .. } => {}
+        }
+    }
+
+    #[inline]
+    fn set_prev_was_cond(&mut self, val: bool) {
+        match self {
+            BarBodyMode::Require { prev_was_cond, .. }
+            | BarBodyMode::Optional { prev_was_cond, .. } => *prev_was_cond = val,
+            BarBodyMode::Disallow { .. } => {}
+        }
+    }
+
+    #[inline]
+    fn tentative_count(&self) -> u32 {
+        match *self {
+            BarBodyMode::Disallow { tentative } => tentative,
+            BarBodyMode::Require { tentative_bar, .. }
+            | BarBodyMode::Optional { tentative_bar, .. } => tentative_bar,
+        }
+    }
+
+    #[inline]
+    fn is_tentative(&self) -> bool {
+        self.tentative_count() > 0
+    }
+
+    #[inline]
+    fn accepts_bar(&self, next_is_bar: bool) -> bool {
+        match self {
+            BarBodyMode::Disallow { .. } => !next_is_bar,
+            BarBodyMode::Require { .. } => next_is_bar,
+            BarBodyMode::Optional { .. } => true,
+        }
+    }
+
+    #[inline]
+    fn set_tentative(&mut self, count: u32) {
+        match self {
+            BarBodyMode::Disallow { tentative } => *tentative = count,
+            BarBodyMode::Require {
+                prev_was_cond,
+                tentative_bar,
+            }
+            | BarBodyMode::Optional {
+                prev_was_cond,
+                tentative_bar,
+            } => {
+                *prev_was_cond = false;
+                *tentative_bar = count;
+            }
+        }
+    }
+
+    /// Decrements the tentative upgrade count; returns `true` if tentative
+    /// upgrades still remain, or `false` when the frame should now be popped.
+    #[inline]
+    fn dec_tentative(&mut self) -> bool {
+        match self {
+            BarBodyMode::Disallow { tentative } => {
+                if *tentative > 1 {
+                    *tentative -= 1;
+                    true
+                } else {
+                    *tentative = 0;
+                    false
+                }
+            }
+            BarBodyMode::Require { tentative_bar, .. }
+            | BarBodyMode::Optional { tentative_bar, .. } => {
+                if *tentative_bar > 1 {
+                    *tentative_bar -= 1;
+                    true
+                } else {
+                    *tentative_bar = 0;
+                    false
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActionsHdrPhase {
+    ExpectName,
+    ExpectFor,
+    ExpectTarget,
+    ReadyOrDot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3869,6 +4334,10 @@ pub(crate) enum InnerDoOwner {
     HandleBeforeWith,
     /// Nested `if-let` or `when-match` waiting for its `=`.
     BindBeforeEq,
+    /// Speculative `grammar [Name] do ... end` header.
+    GrammarHeader { seen_name: bool },
+    /// Speculative `actions Name for Target[.Seg]* do ... end` header.
+    ActionsHeader(ActionsHdrPhase),
     /// Construct expecting a single `do ... end` block (after an expression
     /// when `needs_expr` is `true`).
     ExpectDo {
@@ -3879,6 +4348,18 @@ pub(crate) enum InnerDoOwner {
     },
 }
 
+impl InnerDoOwner {
+    #[inline]
+    fn is_non_tentative(&self) -> bool {
+        match self {
+            InnerDoOwner::HandleBeforeWith | InnerDoOwner::BindBeforeEq => true,
+            InnerDoOwner::GrammarHeader { .. } => false,
+            InnerDoOwner::ActionsHeader(phase) => *phase == ActionsHdrPhase::ReadyOrDot,
+            InnerDoOwner::ExpectDo { bar_mode, .. } => !bar_mode.is_tentative(),
+        }
+    }
+}
+
 /// Tracks same-line `else if ... do` / `else if-let ... do` / `else when-match ... do`
 /// headers within a single `Delim::DoEnd` frame so chained `do` openers share
 /// the enclosing `end` identically across the lexer, reader, formatter, REPL
@@ -3886,11 +4367,35 @@ pub(crate) enum InnerDoOwner {
 #[derive(Debug, Clone, Default)]
 pub struct DoEndElseTracker {
     state: ElseChainState,
-    inner: Vec<InnerDoOwner>,
-    handle_before_with_count: usize,
+    owners: FollowOwnerState,
 }
 
 impl DoEndElseTracker {
+    #[inline]
+    fn mark_expr_complete(&mut self) {
+        mark_expect_do_expr_complete(&mut self.owners.inner);
+        match self.state {
+            ElseChainState::AfterElse => self.state = ElseChainState::None,
+            ElseChainState::ReadingCond {
+                ref mut has_tok,
+                ref mut prev_is_op,
+            } => {
+                *has_tok = true;
+                *prev_is_op = false;
+            }
+            ElseChainState::None | ElseChainState::BindBeforeEq => {}
+        }
+    }
+
+    #[inline]
+    fn cancel_top_speculative_header(&mut self) -> bool {
+        let canceled = cancel_speculative_header(&mut self.owners);
+        if canceled {
+            self.mark_expr_complete();
+        }
+        canceled
+    }
+
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
         self.state != ElseChainState::None
@@ -3906,24 +4411,24 @@ impl DoEndElseTracker {
     /// outside active `else if` / `else if-let` / `else when-match` headers.
     #[inline]
     pub(crate) fn needs_do_bar_lookahead(&self) -> bool {
-        match self.inner.last() {
+        match self.owners.inner.last() {
+            Some(&InnerDoOwner::GrammarHeader { .. } | &InnerDoOwner::ActionsHeader(_)) => true,
             Some(&InnerDoOwner::ExpectDo {
                 needs_expr: true,
                 has_expr: true,
                 prev_is_op: false,
                 bar_mode,
-            }) => matches!(
-                bar_mode,
-                BarBodyMode::Disallow
-                    | BarBodyMode::Optional {
-                        prev_was_cond: true,
-                        tentative_bar: false,
-                    }
-                    | BarBodyMode::Optional {
-                        tentative_bar: true,
-                        ..
-                    }
-            ),
+            }) => match bar_mode {
+                BarBodyMode::Disallow { .. } => true,
+                BarBodyMode::Require {
+                    prev_was_cond,
+                    tentative_bar,
+                }
+                | BarBodyMode::Optional {
+                    prev_was_cond,
+                    tentative_bar,
+                } => prev_was_cond || tentative_bar > 0,
+            },
             Some(_) => false,
             None => matches!(
                 self.state,
@@ -3935,45 +4440,39 @@ impl DoEndElseTracker {
         }
     }
 
-    /// Returns `true` when every remaining inner owner is a tentative
-    /// `some-pipe`/`when-pipe` (`Optional { tentative_bar: true }`) and the
-    /// incoming non-`|` `do` could either belong to that pipe or close the
-    /// enclosing `else if` / `else if-let` / `else when-match` header.
+    /// Returns `true` in O(1) when the incoming non-`|` `do` requires a
+    /// following-`do` lookahead because the top owner is a speculative
+    /// `grammar` header or every remaining inner owner is a tentative
+    /// `some-pipe`/`when-pipe`/`match`/`if` frame (`!owners.has_non_tentative()`).
     #[inline]
     pub(crate) fn needs_following_do_lookahead(&self, next_is_bar: bool) -> bool {
-        !next_is_bar
-            && matches!(
-                self.state,
-                ElseChainState::ReadingCond {
-                    has_tok: true,
-                    prev_is_op: false,
-                }
-            )
-            && !self.inner.is_empty()
-            && matches!(
-                self.inner.last(),
-                Some(&InnerDoOwner::ExpectDo {
-                    needs_expr: true,
-                    has_expr: true,
-                    prev_is_op: false,
-                    bar_mode: BarBodyMode::Optional {
-                        tentative_bar: true,
-                        ..
-                    },
-                })
-            )
-            && self.inner.iter().all(|o| {
-                matches!(
-                    o,
-                    InnerDoOwner::ExpectDo {
-                        bar_mode: BarBodyMode::Optional {
-                            tentative_bar: true,
-                            ..
-                        },
-                        ..
-                    }
-                )
-            })
+        if next_is_bar {
+            return false;
+        }
+        if !matches!(
+            self.state,
+            ElseChainState::ReadingCond {
+                has_tok: true,
+                prev_is_op: false,
+            }
+        ) {
+            return false;
+        }
+        match self.owners.inner.last() {
+            Some(&InnerDoOwner::GrammarHeader { .. }) => !self.owners.has_non_tentative(),
+            Some(&InnerDoOwner::ActionsHeader(
+                ActionsHdrPhase::ExpectName
+                | ActionsHdrPhase::ExpectFor
+                | ActionsHdrPhase::ExpectTarget,
+            )) => !self.owners.has_non_tentative() && self.owners.inner.len() > 1,
+            Some(&InnerDoOwner::ExpectDo {
+                needs_expr: true,
+                has_expr: true,
+                prev_is_op: false,
+                bar_mode,
+            }) if bar_mode.is_tentative() => !self.owners.has_non_tentative(),
+            _ => false,
+        }
     }
 
     #[inline]
@@ -3987,40 +4486,13 @@ impl DoEndElseTracker {
     #[inline]
     pub fn on_semi(&mut self) {
         self.state = ElseChainState::None;
-        self.inner.clear();
-        self.handle_before_with_count = 0;
+        self.owners.clear();
     }
 
     #[inline]
     pub fn on_nested_group_complete(&mut self) {
-        if let Some(InnerDoOwner::ExpectDo {
-            ref mut has_expr,
-            ref mut prev_is_op,
-            ref mut bar_mode,
-            ..
-        }) = self.inner.last_mut()
-        {
-            *has_expr = true;
-            *prev_is_op = false;
-            if let BarBodyMode::Optional {
-                ref mut prev_was_cond,
-                ..
-            } = bar_mode
-            {
-                *prev_was_cond = false;
-            }
-        }
-        match self.state {
-            ElseChainState::AfterElse => self.state = ElseChainState::None,
-            ElseChainState::ReadingCond {
-                ref mut has_tok,
-                ref mut prev_is_op,
-            } => {
-                *has_tok = true;
-                *prev_is_op = false;
-            }
-            ElseChainState::None | ElseChainState::BindBeforeEq => {}
-        }
+        self.cancel_top_speculative_header();
+        self.mark_expr_complete();
     }
 
     /// Handles a `do` opener directly inside this `Delim::DoEnd` frame using
@@ -4031,52 +4503,147 @@ impl DoEndElseTracker {
     /// `else if-let` / `else when-match` chain (sharing the enclosing `end`),
     /// or `false` when it opens a normal nested `do ... end` block.
     pub fn on_do_with_lookahead(&mut self, next_is_bar: bool, has_following_do: bool) -> bool {
-        if self.needs_following_do_lookahead(next_is_bar) {
-            if has_following_do {
-                self.inner.pop();
+        if matches!(
+            self.owners.inner.last(),
+            Some(InnerDoOwner::ActionsHeader(
+                ActionsHdrPhase::ExpectName
+                    | ActionsHdrPhase::ExpectFor
+                    | ActionsHdrPhase::ExpectTarget
+            ))
+        ) {
+            self.cancel_top_speculative_header();
+        }
+        if matches!(
+            self.owners.inner.last(),
+            Some(InnerDoOwner::ActionsHeader(ActionsHdrPhase::ReadyOrDot))
+        ) {
+            self.owners.pop();
+            if !next_is_bar {
                 return false;
             }
-            self.inner.clear();
-            self.state = ElseChainState::None;
-            return true;
+            self.mark_expr_complete();
         }
-        match self.inner.last_mut() {
+        if matches!(
+            self.owners.inner.last(),
+            Some(InnerDoOwner::GrammarHeader { .. })
+        ) {
+            self.owners.pop();
+            if !next_is_bar {
+                if self.owners.has_non_tentative() {
+                    mark_top_unsat_tentative_for_grammar(&mut self.owners);
+                    return false;
+                }
+                if has_following_do {
+                    return false;
+                }
+            }
+            self.mark_expr_complete();
+        }
+        if !next_is_bar
+            && !self.owners.has_non_tentative()
+            && !self.owners.inner.is_empty()
+            && matches!(
+                self.state,
+                ElseChainState::ReadingCond {
+                    has_tok: true,
+                    prev_is_op: false,
+                }
+            )
+        {
+            if let Some(InnerDoOwner::ExpectDo {
+                needs_expr: true,
+                has_expr: true,
+                prev_is_op: false,
+                bar_mode,
+            }) = self.owners.inner.last().copied()
+            {
+                if bar_mode.is_tentative() {
+                    if has_following_do {
+                        if bar_mode.accepts_bar(false) {
+                            transfer_tentative_upward(&mut self.owners, false);
+                        } else {
+                            self.owners.pop();
+                            self.mark_expr_complete();
+                        }
+                        return false;
+                    }
+                    self.owners.clear();
+                    self.state = ElseChainState::None;
+                    return true;
+                }
+            }
+        }
+        while matches!(
+            self.owners.inner.last(),
+            Some(InnerDoOwner::ExpectDo {
+                needs_expr: true,
+                has_expr: true,
+                prev_is_op: false,
+                bar_mode: BarBodyMode::Require {
+                    tentative_bar,
+                    ..
+                },
+            }) if *tentative_bar > 0 && !next_is_bar && self.owners.has_non_tentative()
+        ) || matches!(
+            self.owners.inner.last(),
+            Some(InnerDoOwner::ExpectDo {
+                needs_expr: true,
+                has_expr: true,
+                prev_is_op: false,
+                bar_mode: BarBodyMode::Disallow { tentative },
+            }) if *tentative > 0 && next_is_bar
+        ) {
+            self.owners.pop();
+            self.mark_expr_complete();
+        }
+        match self.owners.inner.last().copied() {
             Some(InnerDoOwner::ExpectDo {
                 needs_expr,
                 has_expr,
                 prev_is_op,
                 bar_mode,
             }) => {
-                let should_pop = if !*needs_expr {
-                    true
-                } else if *has_expr && !*prev_is_op {
+                if !needs_expr {
+                    self.owners.pop();
+                } else if has_expr && !prev_is_op {
                     match bar_mode {
-                        BarBodyMode::Disallow => !next_is_bar,
-                        BarBodyMode::Require => true,
-                        BarBodyMode::Optional {
+                        BarBodyMode::Disallow { tentative } => {
+                            if !next_is_bar {
+                                if tentative > 0 {
+                                    transfer_tentative_upward(&mut self.owners, false);
+                                } else {
+                                    self.owners.pop();
+                                }
+                            }
+                        }
+                        BarBodyMode::Require {
+                            prev_was_cond,
+                            tentative_bar,
+                        }
+                        | BarBodyMode::Optional {
                             prev_was_cond,
                             tentative_bar,
                         } => {
-                            if *prev_was_cond && next_is_bar && !*tentative_bar {
-                                *prev_was_cond = false;
-                                *tentative_bar = true;
-                                false
+                            if prev_was_cond && next_is_bar && tentative_bar == 0 {
+                                if let Some(InnerDoOwner::ExpectDo {
+                                    bar_mode: ref mut bm,
+                                    ..
+                                }) = self.owners.inner.last_mut()
+                                {
+                                    bm.set_tentative(1);
+                                }
+                                self.owners.unmark_top_unsat();
+                            } else if tentative_bar > 0 {
+                                transfer_tentative_upward(&mut self.owners, next_is_bar);
                             } else {
-                                true
+                                self.owners.pop();
                             }
                         }
                     }
-                } else {
-                    false
-                };
-                if should_pop {
-                    self.inner.pop();
                 }
                 return false;
             }
-            Some(InnerDoOwner::HandleBeforeWith | InnerDoOwner::BindBeforeEq) => {
-                return false;
-            }
+            Some(_) => return false,
             None => {}
         }
         match self.state {
@@ -4159,13 +4726,11 @@ impl DoEndElseTracker {
                         has_tok: false,
                         prev_is_op: true,
                     };
-                    self.inner.clear();
-                    self.handle_before_with_count = 0;
+                    self.owners.clear();
                 }
                 "if-let" | "when-match" => {
                     self.state = ElseChainState::BindBeforeEq;
-                    self.inner.clear();
-                    self.handle_before_with_count = 0;
+                    self.owners.clear();
                 }
                 "else" => {
                     self.state = ElseChainState::AfterElse;
@@ -4184,93 +4749,153 @@ impl DoEndElseTracker {
             return;
         }
 
-        if word == "else" && self.inner.is_empty() {
+        match self.owners.inner.last_mut() {
+            Some(InnerDoOwner::ActionsHeader(phase)) => match *phase {
+                ActionsHdrPhase::ExpectName if !is_header_cancel_kw(word) => {
+                    *phase = ActionsHdrPhase::ExpectFor;
+                    if let ElseChainState::ReadingCond {
+                        ref mut has_tok,
+                        ref mut prev_is_op,
+                    } = self.state
+                    {
+                        *has_tok = true;
+                        *prev_is_op = false;
+                    }
+                    return;
+                }
+                ActionsHdrPhase::ExpectFor if word == "for" => {
+                    *phase = ActionsHdrPhase::ExpectTarget;
+                    if let ElseChainState::ReadingCond {
+                        ref mut has_tok,
+                        ref mut prev_is_op,
+                    } = self.state
+                    {
+                        *has_tok = true;
+                        *prev_is_op = false;
+                    }
+                    return;
+                }
+                ActionsHdrPhase::ExpectTarget if !is_header_cancel_kw(word) => {
+                    *phase = ActionsHdrPhase::ReadyOrDot;
+                    self.owners.mark_top_unsat();
+                    if let ElseChainState::ReadingCond {
+                        ref mut has_tok,
+                        ref mut prev_is_op,
+                    } = self.state
+                    {
+                        *has_tok = true;
+                        *prev_is_op = false;
+                    }
+                    return;
+                }
+                _ => {
+                    self.cancel_top_speculative_header();
+                }
+            },
+            Some(InnerDoOwner::GrammarHeader { seen_name }) => {
+                if !*seen_name && !is_header_cancel_kw(word) {
+                    *seen_name = true;
+                    if let ElseChainState::ReadingCond {
+                        ref mut has_tok,
+                        ref mut prev_is_op,
+                    } = self.state
+                    {
+                        *has_tok = true;
+                        *prev_is_op = false;
+                    }
+                    return;
+                }
+                self.cancel_top_speculative_header();
+            }
+            _ => {}
+        }
+
+        if word == "else" && !self.owners.has_non_tentative() {
+            self.owners.clear();
             self.state = ElseChainState::AfterElse;
             return;
         }
 
-        let in_bind_before_eq = matches!(self.inner.last(), Some(InnerDoOwner::BindBeforeEq))
-            || (self.inner.is_empty() && self.state == ElseChainState::BindBeforeEq);
+        let in_bind_before_eq = matches!(self.owners.inner.last(), Some(InnerDoOwner::BindBeforeEq))
+            || (self.owners.inner.is_empty() && self.state == ElseChainState::BindBeforeEq);
 
         let mut sets_prev_op = false;
         match word {
             "handle" | "restart" => {
-                self.inner.push(InnerDoOwner::HandleBeforeWith);
-                self.handle_before_with_count += 1;
+                self.owners.push(InnerDoOwner::HandleBeforeWith);
                 sets_prev_op = true;
             }
             "with" => {
-                if self.handle_before_with_count > 0 {
-                    if let Some(pos) = self
-                        .inner
-                        .iter()
-                        .rposition(|o| matches!(o, InnerDoOwner::HandleBeforeWith))
-                    {
-                        self.inner.truncate(pos + 1);
-                        *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
-                            needs_expr: false,
-                            has_expr: false,
-                            prev_is_op: false,
-                            bar_mode: BarBodyMode::Require,
-                        };
-                        self.handle_before_with_count -= 1;
-                    }
-                }
+                self.owners.resolve_with();
                 sets_prev_op = true;
             }
             "if-let" | "when-match" => {
-                self.inner.push(InnerDoOwner::BindBeforeEq);
+                self.owners.push(InnerDoOwner::BindBeforeEq);
                 sets_prev_op = true;
             }
             "if" => {
                 if !in_bind_before_eq {
-                    self.inner.push(InnerDoOwner::ExpectDo {
+                    self.owners.push(InnerDoOwner::ExpectDo {
                         needs_expr: true,
                         has_expr: false,
                         prev_is_op: true,
-                        bar_mode: BarBodyMode::Disallow,
+                        bar_mode: BarBodyMode::Disallow { tentative: 0 },
                     });
                 }
                 sets_prev_op = true;
             }
             "match" => {
-                self.inner.push(InnerDoOwner::ExpectDo {
+                self.owners.push(InnerDoOwner::ExpectDo {
                     needs_expr: true,
                     has_expr: false,
                     prev_is_op: true,
-                    bar_mode: BarBodyMode::Require,
+                    bar_mode: BarBodyMode::Require {
+                        prev_was_cond: false,
+                        tentative_bar: 0,
+                    },
                 });
                 sets_prev_op = true;
             }
             "when-pipe" | "some-pipe" => {
-                self.inner.push(InnerDoOwner::ExpectDo {
+                self.owners.push(InnerDoOwner::ExpectDo {
                     needs_expr: true,
                     has_expr: false,
                     prev_is_op: true,
                     bar_mode: BarBodyMode::Optional {
                         prev_was_cond: false,
-                        tentative_bar: false,
+                        tentative_bar: 0,
                     },
                 });
                 sets_prev_op = true;
             }
-            "handler" => {
-                self.inner.push(InnerDoOwner::ExpectDo {
+            "handler" | "on-effect" | "on-raise" | "on-warn" | "on-restart" => {
+                self.owners.push(InnerDoOwner::ExpectDo {
                     needs_expr: false,
                     has_expr: false,
                     prev_is_op: false,
-                    bar_mode: BarBodyMode::Require,
+                    bar_mode: BarBodyMode::Require {
+                        prev_was_cond: false,
+                        tentative_bar: 0,
+                    },
                 });
                 sets_prev_op = true;
             }
             "module" => {
-                self.inner.push(InnerDoOwner::ExpectDo {
+                self.owners.push(InnerDoOwner::ExpectDo {
                     needs_expr: false,
                     has_expr: false,
                     prev_is_op: false,
-                    bar_mode: BarBodyMode::Disallow,
+                    bar_mode: BarBodyMode::Disallow { tentative: 0 },
                 });
                 sets_prev_op = true;
+            }
+            "grammar" => {
+                self.owners
+                    .push(InnerDoOwner::GrammarHeader { seen_name: false });
+            }
+            "actions" => {
+                self.owners
+                    .push(InnerDoOwner::ActionsHeader(ActionsHdrPhase::ExpectName));
             }
             "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise" | "warn"
             | "where" => {
@@ -4278,16 +4903,10 @@ impl DoEndElseTracker {
                     ref mut prev_is_op,
                     ref mut bar_mode,
                     ..
-                }) = self.inner.last_mut()
+                }) = self.owners.inner.last_mut()
                 {
                     *prev_is_op = true;
-                    if let BarBodyMode::Optional {
-                        ref mut prev_was_cond,
-                        ..
-                    } = bar_mode
-                    {
-                        *prev_was_cond = false;
-                    }
+                    bar_mode.clear_prev_was_cond();
                 }
                 sets_prev_op = true;
             }
@@ -4297,17 +4916,11 @@ impl DoEndElseTracker {
                     ref mut prev_is_op,
                     ref mut bar_mode,
                     ..
-                }) = self.inner.last_mut()
+                }) = self.owners.inner.last_mut()
                 {
                     *has_expr = true;
                     *prev_is_op = false;
-                    if let BarBodyMode::Optional {
-                        ref mut prev_was_cond,
-                        ..
-                    } = bar_mode
-                    {
-                        *prev_was_cond = word == "cond";
-                    }
+                    bar_mode.set_prev_was_cond(word == "cond");
                 }
             }
         }
@@ -4330,15 +4943,25 @@ impl DoEndElseTracker {
         if self.state == ElseChainState::None {
             return;
         }
+        if op == "." {
+            if let Some(InnerDoOwner::ActionsHeader(phase @ ActionsHdrPhase::ReadyOrDot)) =
+                self.owners.inner.last_mut()
+            {
+                *phase = ActionsHdrPhase::ExpectTarget;
+                self.owners.unmark_top_unsat();
+                return;
+            }
+        }
+        self.cancel_top_speculative_header();
         if op == "=" {
-            if matches!(self.inner.last(), Some(InnerDoOwner::BindBeforeEq)) {
-                *self.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
+            if matches!(self.owners.inner.last(), Some(InnerDoOwner::BindBeforeEq)) {
+                *self.owners.inner.last_mut().unwrap() = InnerDoOwner::ExpectDo {
                     needs_expr: true,
                     has_expr: false,
                     prev_is_op: true,
-                    bar_mode: BarBodyMode::Disallow,
+                    bar_mode: BarBodyMode::Disallow { tentative: 0 },
                 };
-            } else if self.inner.is_empty() && self.state == ElseChainState::BindBeforeEq {
+            } else if self.owners.inner.is_empty() && self.state == ElseChainState::BindBeforeEq {
                 self.state = ElseChainState::ReadingCond {
                     has_tok: false,
                     prev_is_op: true,
@@ -4348,31 +4971,19 @@ impl DoEndElseTracker {
                 ref mut prev_is_op,
                 ref mut bar_mode,
                 ..
-            }) = self.inner.last_mut()
+            }) = self.owners.inner.last_mut()
             {
                 *prev_is_op = true;
-                if let BarBodyMode::Optional {
-                    ref mut prev_was_cond,
-                    ..
-                } = bar_mode
-                {
-                    *prev_was_cond = false;
-                }
+                bar_mode.clear_prev_was_cond();
             }
         } else if let Some(InnerDoOwner::ExpectDo {
             ref mut prev_is_op,
             ref mut bar_mode,
             ..
-        }) = self.inner.last_mut()
+        }) = self.owners.inner.last_mut()
         {
             *prev_is_op = true;
-            if let BarBodyMode::Optional {
-                ref mut prev_was_cond,
-                ..
-            } = bar_mode
-            {
-                *prev_was_cond = false;
-            }
+            bar_mode.clear_prev_was_cond();
         }
         if let ElseChainState::ReadingCond {
             ref mut prev_is_op, ..
@@ -4384,34 +4995,55 @@ impl DoEndElseTracker {
 
     #[inline]
     pub fn on_atom(&mut self) {
-        if let Some(InnerDoOwner::ExpectDo {
-            ref mut has_expr,
-            ref mut prev_is_op,
-            ref mut bar_mode,
-            ..
-        }) = self.inner.last_mut()
-        {
-            *has_expr = true;
-            *prev_is_op = false;
-            if let BarBodyMode::Optional {
-                ref mut prev_was_cond,
-                ..
-            } = bar_mode
-            {
-                *prev_was_cond = false;
+        match self.owners.inner.last_mut() {
+            Some(InnerDoOwner::GrammarHeader { seen_name }) if !*seen_name => {
+                *seen_name = true;
+                if let ElseChainState::ReadingCond {
+                    ref mut has_tok,
+                    ref mut prev_is_op,
+                } = self.state
+                {
+                    *has_tok = true;
+                    *prev_is_op = false;
+                }
+                return;
             }
-        }
-        match self.state {
-            ElseChainState::AfterElse => self.state = ElseChainState::None,
-            ElseChainState::ReadingCond {
-                ref mut has_tok,
-                ref mut prev_is_op,
-            } => {
-                *has_tok = true;
-                *prev_is_op = false;
+            Some(InnerDoOwner::ActionsHeader(phase)) => match *phase {
+                ActionsHdrPhase::ExpectName => {
+                    *phase = ActionsHdrPhase::ExpectFor;
+                    if let ElseChainState::ReadingCond {
+                        ref mut has_tok,
+                        ref mut prev_is_op,
+                    } = self.state
+                    {
+                        *has_tok = true;
+                        *prev_is_op = false;
+                    }
+                    return;
+                }
+                ActionsHdrPhase::ExpectTarget => {
+                    *phase = ActionsHdrPhase::ReadyOrDot;
+                    self.owners.mark_top_unsat();
+                    if let ElseChainState::ReadingCond {
+                        ref mut has_tok,
+                        ref mut prev_is_op,
+                    } = self.state
+                    {
+                        *has_tok = true;
+                        *prev_is_op = false;
+                    }
+                    return;
+                }
+                ActionsHdrPhase::ExpectFor | ActionsHdrPhase::ReadyOrDot => {
+                    self.cancel_top_speculative_header();
+                }
+            },
+            Some(InnerDoOwner::GrammarHeader { .. }) => {
+                self.cancel_top_speculative_header();
             }
-            ElseChainState::None | ElseChainState::BindBeforeEq => {}
+            _ => {}
         }
+        self.mark_expr_complete();
     }
 
     pub fn on_token(&mut self, tok: &Token, prev_is_dot: bool, next_is_field_op: bool) {
@@ -4420,7 +5052,8 @@ impl DoEndElseTracker {
             Token::Semi => self.on_semi(),
             Token::Iden(s) => self.on_word(s, prev_is_dot, next_is_field_op),
             Token::Op(op, _) => self.on_op(op),
-            Token::Label(_) | Token::Lit(_) | Token::Placeholder(_) => self.on_atom(),
+            Token::Label(_) => self.on_atom(),
+            Token::Lit(_) | Token::Placeholder(_) => self.on_nested_group_complete(),
             Token::Open(_) | Token::Close(_) | Token::Discard => {}
         }
     }

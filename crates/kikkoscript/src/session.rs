@@ -2412,7 +2412,7 @@ impl Session {
             return false;
         }
         let multi_clauses_need_cont = |clauses: &[Spanned<TokenTree>]| -> bool {
-            let ranges = crate::compiler::parse::split_arm_ranges(clauses);
+            let ranges = crate::compiler::parse::split_arm_ranges_with_cond_bind(clauses, true, true);
             if let Some(&(arm_start, arm_end)) = ranges.last() {
                 let last_arm = &clauses[arm_start..arm_end];
                 if !last_arm

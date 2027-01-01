@@ -2,7 +2,7 @@ mod atoms;
 mod control;
 mod decls;
 
-pub(crate) use control::split_arm_ranges;
+pub(crate) use control::split_arm_ranges_with_cond_bind;
 pub(crate) use decls::validate_grammar_flag_set;
 
 use crate::{
@@ -217,8 +217,7 @@ impl PlaceholderFnCtx {
 }
 
 type StandaloneSigRunKey = (usize, usize, SpanKey);
-type LastBlockIdxKey = (SpanKey, SpanKey, usize);
-type MatchOwnerCacheKey = (SpanKey, SpanKey, usize, usize);
+type MatchOwnerCacheKey = (u64, usize, usize);
 
 #[derive(Debug, Clone)]
 struct StandaloneSigRunState {
@@ -280,17 +279,36 @@ pub struct Parser {
     /// `name :: ...` lookahead, `multi` conflict checks, and trailing-`;` probes
     /// O(N) total across the block even when nested blocks are parsed.
     standalone_sig_run_cache: HashMap<StandaloneSigRunKey, StandaloneSigRunState>,
-    /// Lazy memoized index of the last `TokenTree::Block` in an expression slice,
-    /// keyed by `(first_span_key, last_span_key, slice_len)` with zero raw pointers,
-    /// populated only when `grammar` appears inside an `if` / `match` header.
-    last_block_idx_cache: HashMap<LastBlockIdxKey, Option<usize>>,
-    /// Memoized `match` arms block resolution for non-synthetic expression slices,
-    /// keyed by `(first_span_key, last_span_key, slice_len, scrut_start)` with
-    /// zero raw pointers so chained `match cond do | ... end + ...` parses in O(N).
+    /// Memoized `match` arms block resolution keyed by
+    /// `(cur_slice_id, slice_len, scrut_start)` with zero raw pointers, covering
+    /// both source slices and macro-expanded slices in O(N).
     match_owner_cache: HashMap<MatchOwnerCacheKey, Option<usize>>,
+    /// Next monotonic slice scope identifier allocated by `with_slice_scope`.
+    next_slice_id: u64,
+    /// Active slice scope identifier for the current expression slice.
+    cur_slice_id: u64,
 }
 
 impl Parser {
+    #[inline]
+    pub(super) fn with_slice_scope<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.cur_slice_id;
+        let id = self.next_slice_id;
+        self.next_slice_id = self.next_slice_id.wrapping_add(1);
+        self.cur_slice_id = id;
+        let res = f(self);
+        self.cur_slice_id = prev;
+        res
+    }
+
+    #[inline]
+    pub(super) fn expr_in_slice(
+        &mut self,
+        cur: &mut Cursor<'_>,
+        prec: Prec,
+    ) -> Result<Spanned<AST>, Syntax> {
+        self.with_slice_scope(|p| p.expr(cur, prec))
+    }
     #[inline]
     fn symbol_name(&self, sym: SharedSymbol) -> Option<&str> {
         self.symbol_names.get(sym.0).map(String::as_str)
@@ -303,7 +321,7 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         let prev = self.in_type_expr;
         self.in_type_expr = true;
-        let res = self.expr(cur, prec);
+        let res = self.with_slice_scope(|p| p.expr(cur, prec));
         self.in_type_expr = prev;
         res
     }
@@ -314,7 +332,7 @@ impl Parser {
     ) -> Result<Spanned<AST>, Syntax> {
         let prev = self.in_pattern;
         self.in_pattern = true;
-        let res = self.expr(cur, Prec::None);
+        let res = self.with_slice_scope(|p| p.expr(cur, Prec::None));
         self.in_pattern = prev;
         res
     }
@@ -453,8 +471,9 @@ impl Parser {
             schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
             standalone_sig_valid_cache: HashMap::new(),
             standalone_sig_run_cache: HashMap::new(),
-            last_block_idx_cache: HashMap::new(),
             match_owner_cache: HashMap::new(),
+            next_slice_id: 1,
+            cur_slice_id: 0,
         };
 
         let result = match &token_tree.item {
@@ -598,17 +617,19 @@ impl Parser {
 
     /// Recognizes `grammar [Name] <Block>` starting at `start` (where
     /// `trees[start]` is `TokenTree::Iden("grammar")`) and returns the index of
-    /// the body `TokenTree::Block`.
+    /// the body `TokenTree::Block` when that block is eligible as a grammar body
+    /// (does not start with `|`, has no top-level `else`, and is not a barless
+    /// match-arms block).
     pub(super) fn grammar_header_block_idx(
         trees: &[Spanned<TokenTree>],
         start: usize,
     ) -> Option<usize> {
         let after_kw = start + 1;
-        if matches!(
+        let blk_idx = if matches!(
             trees.get(after_kw).map(|t| &t.item),
             Some(TokenTree::Block(_))
         ) {
-            Some(after_kw)
+            after_kw
         } else if matches!(
             trees.get(after_kw).map(|t| &t.item),
             Some(TokenTree::Label(_) | TokenTree::Iden(_))
@@ -616,10 +637,11 @@ impl Parser {
             trees.get(after_kw + 1).map(|t| &t.item),
             Some(TokenTree::Block(_))
         ) {
-            Some(after_kw + 1)
+            after_kw + 1
         } else {
-            None
-        }
+            return None;
+        };
+        control::block_is_eligible_grammar_body(&trees[blk_idx].item).then_some(blk_idx)
     }
 
     /// Recognizes `actions <Name> for <seg>[.<seg>]* <Block>` starting at
@@ -1388,7 +1410,8 @@ impl Parser {
     ) -> bool {
         let run_key = (lines.as_ptr() as usize, lines.len(), lines[0].span.key());
         if let Some(state) = self.standalone_sig_run_cache.get(&run_key) {
-            if state.run_start <= line_i && sig_end_i == state.run_end {
+            let expected_end = state.first_multi.as_ref().map_or(state.run_end, |&(m, _)| m);
+            if state.run_start <= line_i && sig_end_i == expected_end {
                 if let Some(last_invalid) = state.scanned_last_invalid {
                     return match last_invalid {
                         None => true,
@@ -1405,7 +1428,8 @@ impl Parser {
             }
         }
         if let Some(state) = self.standalone_sig_run_cache.get_mut(&run_key) {
-            if state.run_start <= line_i && sig_end_i == state.run_end {
+            let expected_end = state.first_multi.as_ref().map_or(state.run_end, |&(m, _)| m);
+            if state.run_start <= line_i && sig_end_i == expected_end {
                 match found_bad {
                     Some(bad_k) => state.scanned_last_invalid = Some(Some(bad_k)),
                     None if line_i == state.run_start => state.scanned_last_invalid = Some(None),
@@ -1722,7 +1746,7 @@ impl Parser {
                     p.shadow_pattern_symbols(&pat.item);
                 }
                 let mut rhs_cur = Cursor::at(&full_slice[..arm_end], arrow_abs + 1);
-                let body = p.expr(&mut rhs_cur, Prec::None)?;
+                let body = p.expr_in_slice(&mut rhs_cur, Prec::None)?;
                 if rhs_cur.idx < arm_end {
                     return Err(Syntax::error(
                         &format!("Unexpected trailing token in body of `{}`", sig_name),
@@ -1854,9 +1878,7 @@ impl Parser {
                     if !self.cached_is_valid_standalone_sig_line(lines, line_i) {
                         return Ok(None);
                     }
-                    let all_before_multi_valid = (line_i..m_idx)
-                        .rev()
-                        .all(|k| self.cached_is_valid_standalone_sig_line(lines, k));
+                    let all_before_multi_valid = self.all_stacked_sigs_valid(lines, line_i, m_idx);
                     if all_before_multi_valid {
                         return Err(Syntax::error(
                             &format!(
@@ -1949,7 +1971,7 @@ impl Parser {
             return Ok(Some((merged, end_i)));
         }
 
-        let next_expr = self.expr(&mut Cursor::new(&next_line.item), Prec::None)?;
+        let next_expr = self.expr_in_slice(&mut Cursor::new(&next_line.item), Prec::None)?;
         let combined_span = Span::combine(&first_line.span, &next_expr.span);
         let merged = match next_expr.item.into_parts() {
             crate::construct::tree::AstParts::Base(Base::Assign(pat, rhs)) => {
@@ -2125,7 +2147,7 @@ impl Parser {
                 line_i = end_i;
                 continue;
             }
-            expressions.push(self.expr(&mut Cursor::new(&line.item), Prec::None)?);
+            expressions.push(self.expr_in_slice(&mut Cursor::new(&line.item), Prec::None)?);
             line_i += 1;
         }
 
@@ -2243,8 +2265,9 @@ impl Parser {
             schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
             standalone_sig_valid_cache: HashMap::new(),
             standalone_sig_run_cache: HashMap::new(),
-            last_block_idx_cache: HashMap::new(),
             match_owner_cache: HashMap::new(),
+            next_slice_id: 1,
+            cur_slice_id: 0,
         };
         let mut cur = Cursor::at(ty_tokens, 0);
         let Ok(ty_ast) = parser.expr_in_type_mode(&mut cur, Prec::None) else {
@@ -2505,7 +2528,7 @@ impl Parser {
                 let guard = match guard_ctx {
                     Some((guard_line, guard_start)) => {
                         let mut gi_cur = Cursor::at(guard_line, guard_start);
-                        let g = p.expr(&mut gi_cur, Prec::None)?;
+                        let g = p.expr_in_slice(&mut gi_cur, Prec::None)?;
                         if gi_cur.idx < guard_line.len() {
                             return Err(Syntax::error(
                                 &format!("Unexpected trailing token in `if` guard of `{}`", fn_name),
@@ -2526,7 +2549,7 @@ impl Parser {
                     None => None,
                 };
                 let mut rhs_idx_cur = Cursor::at(rhs_line, rhs_start);
-                let body = p.expr(&mut rhs_idx_cur, Prec::None)?;
+                let body = p.expr_in_slice(&mut rhs_idx_cur, Prec::None)?;
                 if rhs_idx_cur.idx < rhs_line.len() {
                     return Err(Syntax::error(
                         &format!("Unexpected trailing token in body of `{}`", fn_name),
@@ -2903,7 +2926,7 @@ impl Parser {
             ));
         }
         let mut key_idx_cur = Cursor::at_in_brace(&line[..end], start);
-        let key = self.expr(&mut key_idx_cur, Prec::Field)?;
+        let key = self.expr_in_slice(&mut key_idx_cur, Prec::Field)?;
         let val_start = key_idx_cur.idx;
         if val_start >= end {
             return Err(Syntax::error(
@@ -2912,7 +2935,7 @@ impl Parser {
             ));
         }
         let mut val_idx_cur = Cursor::at_in_brace(&line[..end], val_start);
-        let val = self.expr(&mut val_idx_cur, Prec::None)?;
+        let val = self.expr_in_slice(&mut val_idx_cur, Prec::None)?;
         if val_idx_cur.idx < end {
             return Err(Syntax::error(
                 "Unexpected trailing token inside `{ ... }` map entry (separate multiple entries on the same line with `,`)",
@@ -2984,7 +3007,7 @@ impl Parser {
                     ));
                 }
                 let mut i_cur = Cursor::at_in_brace(&line[..end], start + 1);
-                let mixin = self.expr(&mut i_cur, Prec::None)?;
+                let mixin = self.expr_in_slice(&mut i_cur, Prec::None)?;
                 if i_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token after `..` spread in `{ ... }` map literal",
@@ -3212,7 +3235,7 @@ impl Parser {
                     _ => unreachable!(),
                 };
                 let mut i_cur = Cursor::at_in_brace(&line[..end], start + 2);
-                let val = p.expr(&mut i_cur, Prec::None)?;
+                let val = p.expr_in_slice(&mut i_cur, Prec::None)?;
                 if i_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token inside record field entry",
@@ -3249,7 +3272,7 @@ impl Parser {
         {
             let (base_line, base_start, base_end) = entries[0];
             let mut bi_cur = Cursor::at_in_brace(&base_line[..base_end], base_start + 1);
-            let base = self.expr(&mut bi_cur, Prec::None)?;
+            let base = self.expr_in_slice(&mut bi_cur, Prec::None)?;
             if bi_cur.idx < base_end {
                 return Err(Syntax::error(
                     "Unexpected trailing token after `..base` in record update",
@@ -3381,7 +3404,7 @@ impl Parser {
                             continue;
                         }
                         let mut spread_cur = Cursor::at(&trees[..end], start + 1);
-                        let inner = self.expr(&mut spread_cur, Prec::None)?;
+                        let inner = self.expr_in_slice(&mut spread_cur, Prec::None)?;
                         let combined = Span::combine(&first.span, &inner.span);
                         items.push(Spanned::new(
                             AST::Sugar(Sugar::Spread(Some(Box::new(inner)))),
@@ -3391,7 +3414,7 @@ impl Parser {
                     }
                 }
                 let mut item_cur = Cursor::at(&trees[..end], start);
-                items.push(self.expr(&mut item_cur, Prec::None)?);
+                items.push(self.expr_in_slice(&mut item_cur, Prec::None)?);
             }
             Ok(items)
         })();
@@ -3474,7 +3497,7 @@ impl Parser {
             let mut items = Vec::with_capacity(ranges.len());
             for (start, end) in ranges {
                 let mut idx_cur = Cursor::at(&trees[..end], start);
-                let item = self.expr(&mut idx_cur, Prec::None)?;
+                let item = self.expr_in_slice(&mut idx_cur, Prec::None)?;
                 if idx_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token inside `#{ ... }` set literal (separate elements on the same line with `,`)",
@@ -3552,7 +3575,7 @@ impl Parser {
                     ));
                 }
                 let mut i_cur = Cursor::at(&trees[..end], start + 1);
-                let mixin = self.expr(&mut i_cur, Prec::None)?;
+                let mixin = self.expr_in_slice(&mut i_cur, Prec::None)?;
                 if i_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token after `..` spread in `#{ ... }` set literal",
@@ -3565,7 +3588,7 @@ impl Parser {
                 });
             } else {
                 let mut idx_cur = Cursor::at(&trees[..end], start);
-                let item = self.expr(&mut idx_cur, Prec::None)?;
+                let item = self.expr_in_slice(&mut idx_cur, Prec::None)?;
                 if idx_cur.idx < end {
                     return Err(Syntax::error(
                         "Unexpected trailing token inside `#{ ... }` set literal (separate elements on the same line with `,`)",
@@ -3633,7 +3656,7 @@ impl Parser {
             let prev_depth = self.depth;
             self.depth = self.depth.saturating_add(outer_spans.len());
             let mut cur = Cursor::new(head);
-            let parsed_res = self.expr(&mut cur, Prec::Pair);
+            let parsed_res = self.expr_in_slice(&mut cur, Prec::Pair);
             self.depth = prev_depth;
             let parsed = parsed_res?;
             if !cur.is_eof() {
@@ -3652,7 +3675,7 @@ impl Parser {
             let prev_depth = self.depth;
             self.depth = self.depth.saturating_add(outer_spans.len());
             let mut cur = Cursor::new(trees);
-            let parsed_res = self.expr(&mut cur, Prec::None);
+            let parsed_res = self.expr_in_slice(&mut cur, Prec::None);
             self.depth = prev_depth;
             let parsed = parsed_res?;
             if !cur.is_eof() {
@@ -3723,7 +3746,7 @@ impl Parser {
             max_slot: 0,
         });
         let mut cur = Cursor::new(trees);
-        let body_res = self.expr(&mut cur, Prec::None);
+        let body_res = self.expr_in_slice(&mut cur, Prec::None);
         let ctx = self.placeholder_ctx.take().unwrap();
         let body = body_res?;
         if cur.idx < trees.len() {
@@ -4290,7 +4313,7 @@ impl Parser {
                 let mut args = Vec::with_capacity(arg_slices.len());
                 for slice in arg_slices {
                     let mut arg_cur = Cursor::new(slice);
-                    let arg = self.expr(&mut arg_cur, Prec::None)?;
+                    let arg = self.expr_in_slice(&mut arg_cur, Prec::None)?;
                     if !arg_cur.is_eof() {
                         return Err(Syntax::error(
                             &format!(
