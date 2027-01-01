@@ -537,7 +537,10 @@ impl Parser {
             }
             TokenTree::Iden(kw) => {
                 !prev_prev_is_dot
-                    && matches!(kw.as_str(), "do" | "else" | "defer" | "if" | "match")
+                    && matches!(
+                        kw.as_str(),
+                        "do" | "else" | "defer" | "if" | "match" | "where"
+                    )
             }
             TokenTree::Lit(_) if in_brace => {
                 prev_slice.len() == 1

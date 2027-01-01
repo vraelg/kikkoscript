@@ -10,10 +10,11 @@ use crate::{
     compat::*,
     compiler::{lex::Lexer, read::Reader, syntax::Syntax},
     construct::token::{
-        check_and_record_hard_false, commit_hard_false, follow_owners_on_atom, follow_owners_on_do,
-        follow_owners_on_group_complete, follow_owners_on_op, follow_owners_on_word,
+        check_and_record_hard_false, commit_hard_false, follow_owners_on_atom,
+        follow_owners_on_bind_skip, follow_owners_on_do, follow_owners_on_group_complete,
+        follow_owners_on_handle_skip, follow_owners_on_op, follow_owners_on_word,
         is_valid_sig_binding_name, Delim, DoEndElseTracker, FollowDoAction, FollowOwnerState,
-        GrammarBodyTrack, Token,
+        GrammarBodyTrack, SuffixCheckpoint, Token,
     },
 };
 
@@ -110,13 +111,35 @@ enum FmtDoOwner {
     /// `handle` or `restart` waiting for its matching `with`.
     HandleBeforeWith,
     /// `if-let` or `when-match` waiting for its top-level `=`.
-    BindBeforeEq,
-    /// Construct expecting a `BlockKind::Normal` `do ... end` block.
+    BindBeforeEq {
+        kw_idx: usize,
+        in_guard: bool,
+    },
+    /// Construct expecting a `BlockKind::Normal` `do ... end` block (or
+    /// optional `|` arms block when `is_optional_pipe` is `true`).
     ExpectNormalDo {
         needs_expr: bool,
         has_expr: bool,
         prev_is_op: bool,
+        is_optional_pipe: bool,
     },
+}
+
+#[derive(Clone, Copy)]
+enum MultiReciteEntry {
+    Any(bool),
+    Except {
+        name_span: (usize, usize),
+        other_res: Option<bool>,
+        match_res: Option<bool>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum MultiReciteDep {
+    None,
+    One((usize, usize)),
+    Mixed,
 }
 
 #[derive(Default)]
@@ -139,8 +162,8 @@ struct ScanCaches {
     /// arms block of an enclosing `match`, computed at most once when `cond` is
     /// seen inside a `FmtDoOwner::Match`.
     cond_is_form: Option<Vec<bool>>,
-    /// Per-pass memoized end index for `#_ <form>` discards in `tokens`.
-    raw_discard_end: HashMap<usize, usize>,
+    /// Per-pass memoized `(end_idx, saw_sep)` for `#_ <form>` discards in `tokens`.
+    raw_discard_end: HashMap<usize, (usize, bool)>,
     /// Per-pass memoized `do |` bar-block lookahead verdicts in `tokens`.
     raw_next_is_bar: HashMap<usize, bool>,
     /// Per-pass memoized `(after_end_idx, has_top_level_else, eligible_grammar)` for `do ... end` blocks.
@@ -153,6 +176,17 @@ struct ScanCaches {
     raw_follow_hard_false: HashMap<usize, u8>,
     /// Per-pass memoized close-after indices for `Token::Open` groups.
     raw_delim_end: HashMap<usize, usize>,
+    /// Per-pass memoized `handle`/`restart` to after-`with` indices for `RawFollowFrame`.
+    raw_handle_with_end: HashMap<usize, usize>,
+    /// Per-pass memoized `if-let`/`when-match` to `(after_eq, had_unmatched_with)`
+    /// entries for `RawFollowFrame`.
+    raw_bind_eq_end: HashMap<usize, (usize, bool)>,
+    /// Per-pass memoized `multi_block_allows_recite` verdicts keyed by
+    /// `(clause_start_idx, enclosing_in_curly)`.
+    raw_multi_recite: HashMap<(usize, bool), MultiReciteEntry>,
+    /// Per-pass fallback memoization for `multi_block_allows_recite` when a
+    /// suffix depends on multiple distinct recited names.
+    raw_multi_recite_named: HashMap<(usize, bool), HashMap<String, bool>>,
 }
 
 impl ScanCaches {
@@ -169,6 +203,8 @@ impl ScanCaches {
                 follow_from_clean: &mut self.raw_follow_from_clean,
                 follow_hard_false: &mut self.raw_follow_hard_false,
                 delim_end: &mut self.raw_delim_end,
+                handle_with_end: &mut self.raw_handle_with_end,
+                bind_eq_end: &mut self.raw_bind_eq_end,
             };
             let map = build_open_to_close_map(&mut lctx);
             self.open_to_close = Some(map);
@@ -236,10 +272,13 @@ struct OpenDelim {
     outer_stmt_start_idx: Option<usize>,
     /// Previous completed statement info restored when this delimiter closes.
     outer_prev_stmt: Option<PrevStmtInfo>,
-    /// Surviving token state `(last_idx, was_do_open, was_after_dot)` restored
-    /// when this delimiter closes so discarded `#_ (...)` groups preserve the
+    /// Surviving token state `(last_idx, was_do_open, was_after_dot, was_curly_entry_lit)`
+    /// restored when this delimiter closes so discarded `#_ (...)` groups preserve the
     /// enclosing line's last surviving token.
-    outer_last_surviving: Option<(usize, bool, bool)>,
+    outer_last_surviving: Option<(usize, bool, bool, bool)>,
+    /// Parent scope's `discard_prev_is_dot` state restored when a discarded
+    /// delimiter closes so `#_ do x. #_ ignored end end` keeps `.` across `#_`.
+    outer_discard_prev_is_dot: bool,
     /// Kind of `do ... end` block (`Normal`, `Trait`, `TypeAdt`, or `Match`).
     block_kind: BlockKind,
     /// Tracks same-line `else if ... do` / `else if-let ... do` / `else when-match ... do`
@@ -551,9 +590,11 @@ struct FmtLineState<'a> {
     prev_tok_was_open: bool,
     discard_skip_until: usize,
     discard_depth: usize,
+    discard_prev_is_dot: bool,
     last_surviving_on_line: Option<usize>,
     last_surviving_was_do_open: bool,
     last_surviving_was_after_dot: bool,
+    last_surviving_was_curly_entry_lit: bool,
     line_tok_count: usize,
     line_surv_count: usize,
     line_surv_0: Option<usize>,
@@ -579,26 +620,29 @@ impl FmtLineState<'_> {
     }
 
     #[inline]
-    fn save_outer_surviving(&self) -> Option<(usize, bool, bool)> {
+    fn save_outer_surviving(&self) -> Option<(usize, bool, bool, bool)> {
         self.last_surviving_on_line.map(|idx| {
             (
                 idx,
                 self.last_surviving_was_do_open,
                 self.last_surviving_was_after_dot,
+                self.last_surviving_was_curly_entry_lit,
             )
         })
     }
 
     #[inline]
-    fn restore_outer_surviving(&mut self, saved: Option<(usize, bool, bool)>) {
-        if let Some((idx, was_do, was_dot)) = saved {
+    fn restore_outer_surviving(&mut self, saved: Option<(usize, bool, bool, bool)>) {
+        if let Some((idx, was_do, was_dot, was_curly_lit)) = saved {
             self.last_surviving_on_line = Some(idx);
             self.last_surviving_was_do_open = was_do;
             self.last_surviving_was_after_dot = was_dot;
+            self.last_surviving_was_curly_entry_lit = was_curly_lit;
         } else {
             self.last_surviving_on_line = None;
             self.last_surviving_was_do_open = false;
             self.last_surviving_was_after_dot = false;
+            self.last_surviving_was_curly_entry_lit = false;
         }
     }
 }
@@ -649,6 +693,8 @@ fn handle_semi_token<'a>(
     st.last_surviving_on_line = None;
     st.last_surviving_was_do_open = false;
     st.last_surviving_was_after_dot = false;
+    st.last_surviving_was_curly_entry_lit = false;
+    st.discard_prev_is_dot = false;
     if let Some(d) = delim_stack.last_mut() {
         if d.delim == Delim::DoEnd {
             d.else_tracker.on_semi();
@@ -1005,6 +1051,7 @@ fn format_gap_before_token<'a>(
                 st.last_surviving_on_line = None;
                 st.last_surviving_was_do_open = false;
                 st.last_surviving_was_after_dot = false;
+                st.last_surviving_was_curly_entry_lit = false;
             }
         }
         if let Some(d) = delim_stack.last_mut() {
@@ -1076,9 +1123,13 @@ fn format_close_delim<'a>(
         if popped.was_discarded {
             st.discard_skip_until = popped.outer_discard_skip_until;
             st.discard_depth = st.discard_depth.saturating_sub(1);
+            st.discard_prev_is_dot = popped.outer_discard_prev_is_dot;
+        } else {
+            st.discard_prev_is_dot = false;
         }
         popped.was_discarded
     } else {
+        st.discard_prev_is_dot = false;
         false
     };
     if st
@@ -1128,9 +1179,11 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
         prev_tok_was_open: false,
         discard_skip_until: 0,
         discard_depth: 0,
+        discard_prev_is_dot: false,
         last_surviving_on_line: None,
         last_surviving_was_do_open: false,
         last_surviving_was_after_dot: false,
+        last_surviving_was_curly_entry_lit: false,
         line_tok_count: 0,
         line_surv_count: 0,
         line_surv_0: None,
@@ -1182,8 +1235,25 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
         let in_type_context =
             st.type_mode != TypeMode::Value || delim_stack.last().is_some_and(|d| d.is_type_delim);
 
+        let prev_tok_is_dot =
+            idx > 0 && matches!(&tokens[idx - 1].token, Token::Op(op, _) if op == ".");
+        let prev_surv_is_dot = if is_discarded {
+            prev_tok_is_dot
+        } else if st.discard_depth == 0 {
+            st.last_surviving_on_line
+                .is_some_and(|p| matches!(&tokens[p].token, Token::Op(op, _) if op == "."))
+        } else {
+            st.discard_prev_is_dot
+        };
+
         if st.at_line_start {
-            let leading_closes = count_leading_closes(ctx.src, ctx.tokens, idx, &delim_stack);
+            let leading_closes = count_leading_closes(
+                ctx.src,
+                ctx.tokens,
+                idx,
+                &delim_stack,
+                prev_surv_is_dot,
+            );
             if st.pending_blank
                 && st.emitted_any_output
                 && !st.after_open_delim_line
@@ -1231,10 +1301,9 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
         let prev_is_dot = st
             .prev_on_line
             .is_some_and(|p| matches!(&p.token, Token::Op(op, _) if op == "."));
-        let prev_tok_is_dot =
-            idx > 0 && matches!(&tokens[idx - 1].token, Token::Op(op, _) if op == ".");
         let next_tok = tokens.get(idx + 1);
         let mut cur_tok_was_do_open = false;
+        let mut cur_tok_was_end_close = false;
         match tok.token {
             Token::Open(ref delim) => {
                 let is_record_body = !is_discarded
@@ -1258,6 +1327,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                     outer_stmt_start_idx: st.stmt_start_idx,
                     outer_prev_stmt: st.prev_stmt,
                     outer_last_surviving: st.save_outer_surviving(),
+                    outer_discard_prev_is_dot: st.discard_prev_is_dot,
                     block_kind: BlockKind::Normal,
                     else_tracker: DoEndElseTracker::default(),
                     pending_do_owners: FmtDoOwnerStack::default(),
@@ -1266,6 +1336,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                     st.discard_skip_until = 0;
                     st.discard_depth += 1;
                 }
+                st.discard_prev_is_dot = false;
                 st.stmt_start_idx = None;
                 st.prev_stmt = None;
                 st.restore_outer_surviving(None);
@@ -1276,7 +1347,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
             Token::Close(_) => {
                 format_close_delim(&mut ctx, &mut delim_stack, &mut root_do_owners, &mut st);
             }
-            _ if is_do_open_token(tokens, idx, &delim_stack) => {
+            _ if !prev_surv_is_dot && is_do_open_token(tokens, idx, &delim_stack) => {
                 cur_tok_was_do_open = true;
                 if is_discarded {
                     delim_stack.push(OpenDelim {
@@ -1291,12 +1362,14 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                         outer_stmt_start_idx: st.stmt_start_idx,
                         outer_prev_stmt: st.prev_stmt,
                         outer_last_surviving: st.save_outer_surviving(),
+                        outer_discard_prev_is_dot: st.discard_prev_is_dot,
                         block_kind: BlockKind::Normal,
                         else_tracker: DoEndElseTracker::default(),
                         pending_do_owners: FmtDoOwnerStack::default(),
                     });
                     st.discard_skip_until = 0;
                     st.discard_depth += 1;
+                    st.discard_prev_is_dot = false;
                     st.stmt_start_idx = None;
                     st.prev_stmt = None;
                     st.restore_outer_surviving(None);
@@ -1308,6 +1381,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                     });
                     if is_chain_do {
                         st.restore_outer_surviving(None);
+                        st.discard_prev_is_dot = false;
                         st.type_mode = TypeMode::Value;
                     } else {
                         let (is_type_delim, block_kind) = match st.type_mode {
@@ -1317,7 +1391,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                             _ => {
                                 let owners =
                                     active_do_owners(&mut root_do_owners, &mut delim_stack);
-                                let bk = consume_do_owner(owners);
+                                let bk = consume_do_owner(&mut ctx, idx, owners);
                                 (false, bk)
                             }
                         };
@@ -1333,10 +1407,12 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                             outer_stmt_start_idx: st.stmt_start_idx,
                             outer_prev_stmt: st.prev_stmt,
                             outer_last_surviving: st.save_outer_surviving(),
+                            outer_discard_prev_is_dot: st.discard_prev_is_dot,
                             block_kind,
                             else_tracker: DoEndElseTracker::default(),
                             pending_do_owners: FmtDoOwnerStack::default(),
                         });
+                        st.discard_prev_is_dot = false;
                         st.stmt_start_idx = None;
                         st.prev_stmt = None;
                         st.restore_outer_surviving(None);
@@ -1344,7 +1420,8 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                     }
                 }
             }
-            _ if is_end_close_token(tokens, idx, &delim_stack) => {
+            _ if !prev_surv_is_dot && is_end_close_token(tokens, idx, &delim_stack) => {
+                cur_tok_was_end_close = true;
                 format_close_delim(&mut ctx, &mut delim_stack, &mut root_do_owners, &mut st);
             }
             _ => {
@@ -1389,15 +1466,16 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                             }
                         }
                         if st.type_mode == TypeMode::Value {
-                            let enclosing_in_curly = delim_stack
-                                .last()
-                                .is_some_and(|d| matches!(d.delim, Delim::Curly));
+                            let enclosing_delim = delim_stack.last().map(|d| d.delim.clone());
+                            let prev_allows_cb = fmt_prev_allows_cond_bind(tokens, &st);
                             let owners = active_do_owners(&mut root_do_owners, &mut delim_stack);
                             update_do_owners_for_token(
                                 &mut ctx,
                                 idx,
-                                enclosing_in_curly,
+                                enclosing_delim.as_ref(),
                                 is_else_chain_head,
+                                prev_surv_is_dot,
+                                prev_allows_cb,
                                 owners,
                             );
                         }
@@ -1405,7 +1483,7 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
                     if let Some(d) = delim_stack.last_mut() {
                         if d.delim == Delim::DoEnd {
                             d.else_tracker
-                                .on_token(&tok.token, prev_tok_is_dot, next_is_field_op);
+                                .on_token(&tok.token, prev_surv_is_dot, next_is_field_op);
                         }
                     }
                 }
@@ -1452,7 +1530,23 @@ fn format_tokens(src: &str, tokens: &[RawToken<'_>], opts: FormatOptions) -> Str
             out.push_str(tok.text);
         }
         st.last_tok_out_end = out.len();
+        if !is_discarded
+            && idx >= st.discard_skip_until
+            && !matches!(tok.token, Token::Open(_) | Token::Close(_))
+            && !cur_tok_was_do_open
+            && !cur_tok_was_end_close
+        {
+            st.discard_prev_is_dot = matches!(&tok.token, Token::Op(op, _) if op == ".");
+        }
         if is_surviving && !matches!(tok.token, Token::Open(_)) && !cur_tok_was_do_open {
+            let is_entry_start = st.last_surviving_on_line.is_none_or(|p| {
+                matches!(&tokens[p].token, Token::Op(op, _) if op == ",")
+            });
+            st.last_surviving_was_curly_entry_lit = delim_stack
+                .last()
+                .is_some_and(|d| matches!(d.delim, Delim::Curly))
+                && is_entry_start
+                && matches!(tok.token, Token::Lit(_));
             st.last_surviving_was_after_dot = st
                 .last_surviving_on_line
                 .is_some_and(|p| matches!(&tokens[p].token, Token::Op(op, _) if op == "."));
@@ -1616,15 +1710,45 @@ fn do_owners_on_nested_group_complete(stack: &mut FmtDoOwnerStack) {
     }
 }
 
+fn fmt_prev_allows_cond_bind(tokens: &[RawToken<'_>], st: &FmtLineState<'_>) -> bool {
+    let Some(p) = st.last_surviving_on_line else {
+        return true;
+    };
+    if st.last_surviving_was_do_open {
+        return true;
+    }
+    if st.last_surviving_was_after_dot {
+        return false;
+    }
+    match &tokens[p].token {
+        Token::Op(op, _) => matches!(
+            op.as_str(),
+            "=" | ":=" | "->" | "=>" | "::" | "," | ".." | "|>" | "|?>"
+        ),
+        Token::Iden(kw) => matches!(
+            kw.as_str(),
+            "do" | "else" | "defer" | "if" | "match" | "where"
+        ),
+        Token::Lit(_) => st.last_surviving_was_curly_entry_lit,
+        _ => false,
+    }
+}
+
 fn update_do_owners_for_token(
     ctx: &mut FmtScanCtx<'_>,
     idx: usize,
-    enclosing_in_curly: bool,
+    enclosing_delim: Option<&Delim>,
     is_else_chain_head: bool,
+    prev_is_dot: bool,
+    prev_allows_cond_bind: bool,
     stack: &mut FmtDoOwnerStack,
 ) {
     let tokens = ctx.tokens;
-    let prev_is_dot = idx > 0 && matches!(&tokens[idx - 1].token, Token::Op(op, _) if op == ".");
+    let enclosing_in_curly = matches!(enclosing_delim, Some(Delim::Curly));
+    let in_hard_comma = matches!(
+        enclosing_delim,
+        Some(Delim::Square | Delim::Set | Delim::Curly)
+    );
     let next_is_field_op = tokens
         .get(idx + 1)
         .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
@@ -1633,12 +1757,31 @@ fn update_do_owners_for_token(
             do_owners_on_nested_group_complete(stack)
         }
         Token::Op(op, _) => {
-            if op == "=" && matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq)) {
+            if op == ","
+                && in_hard_comma
+                && !matches!(
+                    stack.owners.last(),
+                    Some(FmtDoOwner::BindBeforeEq {
+                        in_guard: false,
+                        ..
+                    })
+                )
+            {
+                stack.owners.clear();
+                stack.handle_before_with_indices.clear();
+            } else if op == "="
+                && matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq { .. }))
+            {
                 *stack.owners.last_mut().unwrap() = FmtDoOwner::ExpectNormalDo {
                     needs_expr: true,
                     has_expr: false,
                     prev_is_op: true,
+                    is_optional_pipe: false,
                 };
+            } else if op == "->"
+                && matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq { .. }))
+            {
+                stack.owners.pop();
             } else if let Some(
                 FmtDoOwner::Match {
                     ref mut prev_is_op, ..
@@ -1667,14 +1810,23 @@ fn update_do_owners_for_token(
                     stack.owners.push(FmtDoOwner::ImmediateMatch);
                 }
                 "cond" => {
-                    let next_is_same_line_do_bar = idx + 1 < tokens.len()
-                        && tokens[idx].end <= tokens[idx + 1].start
-                        && !ctx.src[tokens[idx].end..tokens[idx + 1].start].contains('\n')
-                        && is_do_open_with_curly(tokens, idx + 1, enclosing_in_curly)
-                        && raw_tokens_next_is_bar(ctx.src, tokens, idx + 1, &mut ctx.caches);
+                    let (do_idx, had_sep) = next_surv_and_sep_in_ctx(ctx, idx + 1);
+                    let next_is_same_line_do_bar = !had_sep
+                        && do_idx < tokens.len()
+                        && is_do_open_with_curly(tokens, do_idx, enclosing_in_curly)
+                        && raw_tokens_next_is_bar(ctx.src, tokens, do_idx, &mut ctx.caches);
                     let is_cond_form = next_is_same_line_do_bar
-                        && (!matches!(stack.owners.last(), Some(FmtDoOwner::Match { .. }))
-                            || ctx.cond_do_is_form(idx + 1));
+                        && match stack.owners.last() {
+                            Some(FmtDoOwner::ImmediateMatch) => false,
+                            Some(
+                                FmtDoOwner::Match { .. }
+                                | FmtDoOwner::ExpectNormalDo {
+                                    is_optional_pipe: true,
+                                    ..
+                                },
+                            ) => ctx.cond_do_is_form(do_idx),
+                            _ => true,
+                        };
                     if is_cond_form {
                         stack.owners.push(FmtDoOwner::ImmediateMatch);
                     } else {
@@ -1693,19 +1845,37 @@ fn update_do_owners_for_token(
                     stack.handle_before_with_indices.push(pos);
                 }
                 "if-let" | "when-match" => {
-                    if !is_else_chain_head {
-                        stack.owners.push(FmtDoOwner::BindBeforeEq);
+                    let next_disqualifies = tokens.get(idx + 1).is_some_and(|n| {
+                        matches!(&n.token, Token::Op(op, _) if op == "," || op == "->")
+                    });
+                    if !is_else_chain_head
+                        && !next_disqualifies
+                        && (!in_hard_comma || prev_allows_cond_bind)
+                    {
+                        stack.owners.push(FmtDoOwner::BindBeforeEq {
+                            kw_idx: idx,
+                            in_guard: false,
+                        });
                     }
                 }
                 "if" => {
-                    if !is_else_chain_head
-                        && !matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq))
-                    {
-                        stack.owners.push(FmtDoOwner::ExpectNormalDo {
-                            needs_expr: true,
-                            has_expr: false,
-                            prev_is_op: true,
-                        });
+                    if !is_else_chain_head {
+                        if let Some(FmtDoOwner::BindBeforeEq {
+                            kw_idx,
+                            ref mut in_guard,
+                        }) = stack.owners.last_mut()
+                        {
+                            if idx > *kw_idx + 1 {
+                                *in_guard = true;
+                            }
+                        } else {
+                            stack.owners.push(FmtDoOwner::ExpectNormalDo {
+                                needs_expr: true,
+                                has_expr: false,
+                                prev_is_op: true,
+                                is_optional_pipe: false,
+                            });
+                        }
                     }
                 }
                 "when-pipe" | "some-pipe" => {
@@ -1713,6 +1883,7 @@ fn update_do_owners_for_token(
                         needs_expr: true,
                         has_expr: false,
                         prev_is_op: true,
+                        is_optional_pipe: true,
                     });
                 }
                 "module" => {
@@ -1720,6 +1891,7 @@ fn update_do_owners_for_token(
                         needs_expr: false,
                         has_expr: false,
                         prev_is_op: false,
+                        is_optional_pipe: false,
                     });
                 }
                 "grammar" => {
@@ -1739,6 +1911,8 @@ fn update_do_owners_for_token(
                                 follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
                                 follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
                                 delim_end: &mut ctx.caches.raw_delim_end,
+                                handle_with_end: &mut ctx.caches.raw_handle_with_end,
+                                bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
                             };
                             raw_do_block_eligible_grammar_cached(&mut lctx, g)
                         };
@@ -1759,6 +1933,7 @@ fn update_do_owners_for_token(
                             needs_expr: false,
                             has_expr: false,
                             prev_is_op: false,
+                            is_optional_pipe: false,
                         });
                     } else {
                         do_owners_on_nested_group_complete(stack);
@@ -1770,13 +1945,36 @@ fn update_do_owners_for_token(
                             needs_expr: false,
                             has_expr: false,
                             prev_is_op: false,
+                            is_optional_pipe: false,
                         });
                     } else {
                         do_owners_on_nested_group_complete(stack);
                     }
                 }
-                "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise" | "warn"
-                | "where" => {
+                "where" => {
+                    match stack.owners.last_mut() {
+                        Some(FmtDoOwner::BindBeforeEq {
+                            kw_idx,
+                            ref mut in_guard,
+                        }) => {
+                            if idx > *kw_idx + 1 {
+                                *in_guard = true;
+                            }
+                        }
+                        Some(
+                            FmtDoOwner::Match {
+                                ref mut prev_is_op, ..
+                            }
+                            | FmtDoOwner::ExpectNormalDo {
+                                ref mut prev_is_op, ..
+                            },
+                        ) => {
+                            *prev_is_op = true;
+                        }
+                        _ => {}
+                    }
+                }
+                "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise" | "warn" => {
                     if let Some(
                         FmtDoOwner::Match {
                             ref mut prev_is_op, ..
@@ -1800,13 +1998,15 @@ struct RawLookaheadCtx<'a> {
     src: &'a str,
     tokens: &'a [RawToken<'a>],
     open_to_close: Option<&'a HashMap<usize, usize>>,
-    discard_end: &'a mut HashMap<usize, usize>,
+    discard_end: &'a mut HashMap<usize, (usize, bool)>,
     next_is_bar: &'a mut HashMap<usize, bool>,
     do_block_end: &'a mut HashMap<usize, Option<(usize, bool, bool)>>,
     following_do: &'a mut HashMap<usize, bool>,
     follow_from_clean: &'a mut HashMap<usize, bool>,
     follow_hard_false: &'a mut HashMap<usize, u8>,
     delim_end: &'a mut HashMap<usize, usize>,
+    handle_with_end: &'a mut HashMap<usize, usize>,
+    bind_eq_end: &'a mut HashMap<usize, (usize, bool)>,
 }
 
 impl RawLookaheadCtx<'_> {
@@ -1822,6 +2022,7 @@ impl RawLookaheadCtx<'_> {
 struct RawDiscardFrame {
     start_idx: usize,
     base_depth: usize,
+    saw_sep: bool,
 }
 
 enum RawGroupEntry {
@@ -1837,6 +2038,7 @@ enum RawGroupEntry {
     Other {
         open_idx: usize,
         delim: Delim,
+        prev_is_dot: bool,
     },
 }
 
@@ -1883,7 +2085,7 @@ struct RawFollowFrame {
     last_raw_idx: Option<usize>,
     saw_non_discard_nl: bool,
     visited_clean: Vec<usize>,
-    visited_suffix: Vec<(usize, usize, bool)>,
+    visited_suffix: Vec<SuffixCheckpoint>,
     saw_soft_stop: bool,
 }
 
@@ -1894,7 +2096,7 @@ enum RawLookFrame {
 }
 
 enum RawLookVal {
-    Discard(usize),
+    Discard(usize, bool),
     Bool(bool),
     DoEnd(Option<(usize, bool, bool)>),
 }
@@ -1911,6 +2113,7 @@ fn new_raw_discard_frame(discard_idx: usize) -> RawLookFrame {
             discard_stack: vec![RawDiscardFrame {
                 start_idx: discard_idx,
                 base_depth: 0,
+                saw_sep: false,
             }],
         },
         p: discard_idx + 1,
@@ -1982,31 +2185,8 @@ fn skip_raw_tokens_tight_fields(tokens: &[RawToken<'_>], mut p: usize) -> usize 
 
 fn pop_raw_discard_frame(
     ctx: &mut RawLookaheadCtx<'_>,
-    end_p: usize,
-    discard_stack: &mut Vec<RawDiscardFrame>,
-) -> Option<usize> {
-    let done = discard_stack.pop()?;
-    ctx.discard_end.insert(done.start_idx, end_p);
-    if discard_stack.is_empty() {
-        Some(end_p)
-    } else {
-        None
-    }
-}
-
-fn complete_one_raw_discard(
-    ctx: &mut RawLookaheadCtx<'_>,
-    p: &mut usize,
-    discard_stack: &mut Vec<RawDiscardFrame>,
-) -> Option<usize> {
-    *p = skip_raw_tokens_tight_fields(ctx.tokens, *p);
-    pop_raw_discard_frame(ctx, *p, discard_stack)
-}
-
-fn step_raw_discard_base(
-    ctx: &mut RawLookaheadCtx<'_>,
     frame: &mut RawGroupScanFrame,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     let RawScanMode::Discard {
         ref mut discard_stack,
         ..
@@ -2014,81 +2194,146 @@ fn step_raw_discard_base(
     else {
         return None;
     };
-    let p = &mut frame.p;
-    let group_stack = &mut frame.group_stack;
-    match &ctx.tokens[*p].token {
+    let done = discard_stack.pop()?;
+    ctx.discard_end
+        .insert(done.start_idx, (frame.p, done.saw_sep));
+    if let Some(parent) = discard_stack.last_mut() {
+        if parent.base_depth == done.base_depth {
+            parent.saw_sep |= done.saw_sep;
+        } else if done.saw_sep {
+            if let Some(RawGroupEntry::DoEnd { tracker, .. }) = frame.group_stack.last_mut() {
+                tracker.on_sep();
+            }
+        }
+    }
+    if discard_stack.is_empty() {
+        Some((frame.p, done.saw_sep))
+    } else {
+        None
+    }
+}
+
+fn complete_one_raw_discard(
+    ctx: &mut RawLookaheadCtx<'_>,
+    frame: &mut RawGroupScanFrame,
+) -> Option<(usize, bool)> {
+    frame.p = skip_raw_tokens_tight_fields(ctx.tokens, frame.p);
+    pop_raw_discard_frame(ctx, frame)
+}
+
+fn step_raw_discard_base(
+    ctx: &mut RawLookaheadCtx<'_>,
+    frame: &mut RawGroupScanFrame,
+) -> Option<(usize, bool)> {
+    if !matches!(frame.mode, RawScanMode::Discard { .. }) {
+        return None;
+    }
+    let cur_p = frame.p;
+    if cur_p > 0
+        && ctx.tokens[cur_p - 1].end <= ctx.tokens[cur_p].start
+        && ctx.src[ctx.tokens[cur_p - 1].end..ctx.tokens[cur_p].start].contains('\n')
+    {
+        if let RawScanMode::Discard { discard_stack, .. } = &mut frame.mode {
+            if let Some(top) = discard_stack.last_mut() {
+                top.saw_sep = true;
+            }
+        }
+    }
+    match &ctx.tokens[cur_p].token {
         Token::Discard => {
-            if let Some(&cached_end) = ctx.discard_end.get(p) {
-                if cached_end > *p {
-                    *p = cached_end;
+            if let Some(&(cached_end, saw_sep)) = ctx.discard_end.get(&cur_p) {
+                if cached_end > cur_p {
+                    if saw_sep {
+                        if let RawScanMode::Discard { discard_stack, .. } = &mut frame.mode {
+                            if let Some(top) = discard_stack.last_mut() {
+                                top.saw_sep = true;
+                            }
+                        }
+                    }
+                    frame.p = cached_end;
                     return None;
                 }
             }
-            discard_stack.push(RawDiscardFrame {
-                start_idx: *p,
-                base_depth: group_stack.len(),
-            });
-            *p += 1;
+            let base_depth = frame.group_stack.len();
+            if let RawScanMode::Discard { discard_stack, .. } = &mut frame.mode {
+                discard_stack.push(RawDiscardFrame {
+                    start_idx: cur_p,
+                    base_depth,
+                    saw_sep: false,
+                });
+            }
+            frame.p += 1;
         }
         Token::Close(_) | Token::Semi => {
-            return pop_raw_discard_frame(ctx, *p, discard_stack);
+            return pop_raw_discard_frame(ctx, frame);
         }
         Token::Iden(s) if s == "end" => {
-            return pop_raw_discard_frame(ctx, *p, discard_stack);
+            return pop_raw_discard_frame(ctx, frame);
         }
         Token::Open(d) => {
-            if let Some(after_close) = ctx.cached_delim_after(*p) {
-                *p = after_close;
-                return complete_one_raw_discard(ctx, p, discard_stack);
+            if let Some(after_close) = ctx.cached_delim_after(cur_p) {
+                frame.p = after_close;
+                return complete_one_raw_discard(ctx, frame);
             }
             if *d == Delim::DoEnd {
-                if let Some(&cached) = ctx.do_block_end.get(p) {
-                    *p = cached.map_or(ctx.tokens.len(), |(e, _, _)| e);
-                    return complete_one_raw_discard(ctx, p, discard_stack);
+                if let Some(&cached) = ctx.do_block_end.get(&cur_p) {
+                    frame.p = cached.map_or(ctx.tokens.len(), |(e, _, _)| e);
+                    return complete_one_raw_discard(ctx, frame);
                 }
-                group_stack.push(RawGroupEntry::DoEnd {
-                    do_idx: *p,
+                frame.group_stack.push(RawGroupEntry::DoEnd {
+                    do_idx: cur_p,
                     tracker: DoEndElseTracker::default(),
                     grammar_track: GrammarBodyTrack::default(),
                     last_surv_idx: None,
                     last_surv_was_after_dot: false,
-                    last_raw_idx: Some(*p),
+                    last_raw_idx: Some(cur_p),
                     saw_non_discard_nl: false,
                 });
             } else {
-                group_stack.push(RawGroupEntry::Other {
-                    open_idx: *p,
+                frame.group_stack.push(RawGroupEntry::Other {
+                    open_idx: cur_p,
                     delim: d.clone(),
+                    prev_is_dot: false,
                 });
             }
-            *p += 1;
+            frame.p += 1;
         }
         Token::Iden(s) if s == "do" => {
-            if let Some(close_idx) = ctx.open_to_close.and_then(|m| m.get(p).copied()) {
-                *p = close_idx + 1;
-                return complete_one_raw_discard(ctx, p, discard_stack);
+            if let Some(close_idx) = ctx.open_to_close.and_then(|m| m.get(&cur_p).copied()) {
+                frame.p = close_idx + 1;
+                return complete_one_raw_discard(ctx, frame);
             }
-            if let Some(&cached) = ctx.do_block_end.get(p) {
-                *p = cached.map_or(ctx.tokens.len(), |(e, _, _)| e);
-                return complete_one_raw_discard(ctx, p, discard_stack);
+            if let Some(&cached) = ctx.do_block_end.get(&cur_p) {
+                frame.p = cached.map_or(ctx.tokens.len(), |(e, _, _)| e);
+                return complete_one_raw_discard(ctx, frame);
             }
-            group_stack.push(RawGroupEntry::DoEnd {
-                do_idx: *p,
+            frame.group_stack.push(RawGroupEntry::DoEnd {
+                do_idx: cur_p,
                 tracker: DoEndElseTracker::default(),
                 grammar_track: GrammarBodyTrack::default(),
                 last_surv_idx: None,
                 last_surv_was_after_dot: false,
-                last_raw_idx: Some(*p),
+                last_raw_idx: Some(cur_p),
                 saw_non_discard_nl: false,
             });
-            *p += 1;
+            frame.p += 1;
         }
         Token::Op(op, sp)
             if (matches!(op.as_str(), "-" | "+" | "." | "..") && sp.is_prefix()) || op == "@" =>
         {
             if op == "." {
-                *p += 1;
-                let valid = ctx.tokens.get(*p).is_some_and(|t| {
+                frame.p += 1;
+                if frame.p < ctx.tokens.len()
+                    && ctx.tokens[cur_p].end <= ctx.tokens[frame.p].start
+                    && ctx.src[ctx.tokens[cur_p].end..ctx.tokens[frame.p].start].contains('\n')
+                {
+                    if let RawScanMode::Discard { discard_stack, .. } = &mut frame.mode {
+                        if let Some(top) = discard_stack.last_mut() {
+                            top.saw_sep = true;
+                        }
+                    }
+                }
+                let valid = ctx.tokens.get(frame.p).is_some_and(|t| {
                     matches!(&t.token, Token::Iden(_) | Token::Label(_))
                         || matches!(
                             &t.token,
@@ -2096,56 +2341,66 @@ fn step_raw_discard_base(
                         )
                 });
                 if !valid {
-                    return pop_raw_discard_frame(ctx, *p, discard_stack);
+                    return pop_raw_discard_frame(ctx, frame);
                 }
-                *p += 1;
-                return complete_one_raw_discard(ctx, p, discard_stack);
+                frame.p += 1;
+                return complete_one_raw_discard(ctx, frame);
             } else if op == "@"
                 && ctx
                     .tokens
-                    .get(*p + 1)
+                    .get(cur_p + 1)
                     .is_some_and(|t| matches!(&t.token, Token::Iden(s) if s == "pub"))
+                && ctx.tokens[cur_p].end <= ctx.tokens[cur_p + 1].start
+                && !ctx.src[ctx.tokens[cur_p].end..ctx.tokens[cur_p + 1].start].contains('\n')
             {
-                *p += 2;
+                frame.p += 2;
                 if ctx
                     .tokens
-                    .get(*p)
+                    .get(frame.p)
                     .is_some_and(|t| matches!(t.token, Token::Open(Delim::Curly)))
+                    && ctx.tokens[cur_p + 1].end <= ctx.tokens[frame.p].start
+                    && !ctx.src[ctx.tokens[cur_p + 1].end..ctx.tokens[frame.p].start]
+                        .contains('\n')
                 {
-                    if let Some(after_close) = ctx.cached_delim_after(*p) {
-                        *p = after_close;
-                        return complete_one_raw_discard(ctx, p, discard_stack);
+                    if let Some(after_close) = ctx.cached_delim_after(frame.p) {
+                        frame.p = after_close;
+                        return complete_one_raw_discard(ctx, frame);
                     }
-                    group_stack.push(RawGroupEntry::Other {
-                        open_idx: *p,
+                    let open_idx = frame.p;
+                    frame.group_stack.push(RawGroupEntry::Other {
+                        open_idx,
                         delim: Delim::Curly,
+                        prev_is_dot: false,
                     });
-                    *p += 1;
+                    frame.p += 1;
                 }
             } else {
-                *p += 1;
+                frame.p += 1;
             }
         }
         Token::Label(_)
             if ctx
                 .tokens
-                .get(*p + 1)
-                .is_some_and(|t| matches!(t.token, Token::Open(Delim::Curly))) =>
+                .get(cur_p + 1)
+                .is_some_and(|t| matches!(t.token, Token::Open(Delim::Curly)))
+                && ctx.tokens[cur_p].end <= ctx.tokens[cur_p + 1].start
+                && !ctx.src[ctx.tokens[cur_p].end..ctx.tokens[cur_p + 1].start].contains('\n') =>
         {
-            let open_idx = *p + 1;
+            let open_idx = cur_p + 1;
             if let Some(after_close) = ctx.cached_delim_after(open_idx) {
-                *p = after_close;
-                return complete_one_raw_discard(ctx, p, discard_stack);
+                frame.p = after_close;
+                return complete_one_raw_discard(ctx, frame);
             }
-            group_stack.push(RawGroupEntry::Other {
+            frame.group_stack.push(RawGroupEntry::Other {
                 open_idx,
                 delim: Delim::Curly,
+                prev_is_dot: false,
             });
-            *p = open_idx + 1;
+            frame.p = open_idx + 1;
         }
         _ => {
-            *p += 1;
-            return complete_one_raw_discard(ctx, p, discard_stack);
+            frame.p += 1;
+            return complete_one_raw_discard(ctx, frame);
         }
     }
     None
@@ -2207,37 +2462,39 @@ fn finish_raw_group_pop(
             ctx.delim_end.insert(open_idx, frame.p);
         }
     }
-    if let RawScanMode::Discard {
-        ref mut discard_stack,
-        ..
-    } = frame.mode
-    {
-        if discard_stack
+    let at_discard_base = match &frame.mode {
+        RawScanMode::Discard { discard_stack, .. } => discard_stack
             .last()
-            .is_some_and(|d| d.base_depth == frame.group_stack.len())
-        {
-            if let Some(end_p) = complete_one_raw_discard(ctx, &mut frame.p, discard_stack) {
-                return Some(RawLookVal::Discard(end_p));
-            }
-            return None;
+            .is_some_and(|d| d.base_depth == frame.group_stack.len()),
+        RawScanMode::DoBlock { .. } => false,
+    };
+    if at_discard_base {
+        if let Some((end_p, saw_sep)) = complete_one_raw_discard(ctx, frame) {
+            return Some(RawLookVal::Discard(end_p, saw_sep));
         }
+        return None;
     }
-    if let Some(RawGroupEntry::DoEnd {
-        tracker,
-        grammar_track,
-        last_surv_idx,
-        last_surv_was_after_dot,
-        last_raw_idx,
-        saw_non_discard_nl,
-        ..
-    }) = frame.group_stack.last_mut()
-    {
-        tracker.on_nested_group_complete();
-        grammar_track.on_other_token();
-        *last_surv_idx = frame.p.checked_sub(1);
-        *last_surv_was_after_dot = false;
-        *last_raw_idx = frame.p.checked_sub(1);
-        *saw_non_discard_nl = false;
+    match frame.group_stack.last_mut() {
+        Some(RawGroupEntry::DoEnd {
+            tracker,
+            grammar_track,
+            last_surv_idx,
+            last_surv_was_after_dot,
+            last_raw_idx,
+            saw_non_discard_nl,
+            ..
+        }) => {
+            tracker.on_nested_group_complete();
+            grammar_track.on_other_token();
+            *last_surv_idx = frame.p.checked_sub(1);
+            *last_surv_was_after_dot = false;
+            *last_raw_idx = frame.p.checked_sub(1);
+            *saw_non_discard_nl = false;
+        }
+        Some(RawGroupEntry::Other { prev_is_dot, .. }) => {
+            *prev_is_dot = false;
+        }
+        None => {}
     }
     None
 }
@@ -2450,7 +2707,12 @@ fn step_raw_group_scan(
         if let Some(act) = pending_act {
             return act;
         }
-    } else if let Some(RawLookVal::Discard(next_p)) = resumed.take() {
+    } else if let Some(RawLookVal::Discard(next_p, saw_sep)) = resumed.take() {
+        if saw_sep {
+            if let Some(RawGroupEntry::DoEnd { tracker, .. }) = frame.group_stack.last_mut() {
+                tracker.on_sep();
+            }
+        }
         frame.p = if next_p > frame.p { next_p } else { frame.p + 1 };
     }
 
@@ -2462,8 +2724,8 @@ fn step_raw_group_scan(
             RawScanMode::DoBlock { .. } => false,
         };
         if at_discard_base {
-            if let Some(end_p) = step_raw_discard_base(ctx, frame) {
-                return RawStepAction::Return(RawLookVal::Discard(end_p));
+            if let Some((end_p, saw_sep)) = step_raw_discard_base(ctx, frame) {
+                return RawStepAction::Return(RawLookVal::Discard(end_p, saw_sep));
             }
             continue;
         }
@@ -2497,16 +2759,27 @@ fn step_raw_group_scan(
                 ..
             })
         );
-        let prev_is_dot =
-            p > 0 && matches!(&ctx.tokens[p - 1].token, Token::Op(op, _) if op == ".");
+        let prev_is_dot = match frame.group_stack.last() {
+            Some(RawGroupEntry::DoEnd { last_surv_idx, .. }) => last_surv_idx
+                .is_some_and(|pi| matches!(&ctx.tokens[pi].token, Token::Op(op, _) if op == ".")),
+            Some(RawGroupEntry::Other { prev_is_dot, .. }) => *prev_is_dot,
+            None => false,
+        };
         let next_is_field_op = ctx
             .tokens
             .get(p + 1)
             .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
         match &ctx.tokens[p].token {
             Token::Discard => {
-                if let Some(&cached_end) = ctx.discard_end.get(&p) {
+                if let Some(&(cached_end, saw_sep)) = ctx.discard_end.get(&p) {
                     if cached_end > p {
+                        if saw_sep {
+                            if let Some(RawGroupEntry::DoEnd { tracker, .. }) =
+                                frame.group_stack.last_mut()
+                            {
+                                tracker.on_sep();
+                            }
+                        }
                         frame.p = cached_end;
                         continue;
                     }
@@ -2516,6 +2789,7 @@ fn step_raw_group_scan(
                         discard_stack.push(RawDiscardFrame {
                             start_idx: p,
                             base_depth: frame.group_stack.len(),
+                            saw_sep: false,
                         });
                         frame.p += 1;
                     }
@@ -2525,20 +2799,25 @@ fn step_raw_group_scan(
                 }
             }
             Token::Semi => {
-                if let Some(RawGroupEntry::DoEnd {
-                    tracker,
-                    grammar_track,
-                    last_surv_idx,
-                    last_surv_was_after_dot,
-                    saw_non_discard_nl,
-                    ..
-                }) = frame.group_stack.last_mut()
-                {
-                    tracker.on_semi();
-                    grammar_track.on_stmt_sep();
-                    *last_surv_idx = None;
-                    *last_surv_was_after_dot = false;
-                    *saw_non_discard_nl = false;
+                match frame.group_stack.last_mut() {
+                    Some(RawGroupEntry::DoEnd {
+                        tracker,
+                        grammar_track,
+                        last_surv_idx,
+                        last_surv_was_after_dot,
+                        saw_non_discard_nl,
+                        ..
+                    }) => {
+                        tracker.on_semi();
+                        grammar_track.on_stmt_sep();
+                        *last_surv_idx = None;
+                        *last_surv_was_after_dot = false;
+                        *saw_non_discard_nl = false;
+                    }
+                    Some(RawGroupEntry::Other { prev_is_dot, .. }) => {
+                        *prev_is_dot = false;
+                    }
+                    None => {}
                 }
                 frame.p += 1;
             }
@@ -2547,22 +2826,27 @@ fn step_raw_group_scan(
                     raw_do_track_nl_sep(ctx.tokens, top, p);
                 }
                 if let Some(after_close) = ctx.cached_delim_after(p) {
-                    if let Some(RawGroupEntry::DoEnd {
-                        tracker,
-                        grammar_track,
-                        last_surv_idx,
-                        last_surv_was_after_dot,
-                        last_raw_idx,
-                        saw_non_discard_nl,
-                        ..
-                    }) = frame.group_stack.last_mut()
-                    {
-                        tracker.on_nested_group_complete();
-                        grammar_track.on_other_token();
-                        *last_surv_idx = after_close.checked_sub(1);
-                        *last_surv_was_after_dot = false;
-                        *last_raw_idx = after_close.checked_sub(1);
-                        *saw_non_discard_nl = false;
+                    match frame.group_stack.last_mut() {
+                        Some(RawGroupEntry::DoEnd {
+                            tracker,
+                            grammar_track,
+                            last_surv_idx,
+                            last_surv_was_after_dot,
+                            last_raw_idx,
+                            saw_non_discard_nl,
+                            ..
+                        }) => {
+                            tracker.on_nested_group_complete();
+                            grammar_track.on_other_token();
+                            *last_surv_idx = after_close.checked_sub(1);
+                            *last_surv_was_after_dot = false;
+                            *last_raw_idx = after_close.checked_sub(1);
+                            *saw_non_discard_nl = false;
+                        }
+                        Some(RawGroupEntry::Other { prev_is_dot, .. }) => {
+                            *prev_is_dot = false;
+                        }
+                        None => {}
                     }
                     frame.p = after_close;
                 } else {
@@ -2580,6 +2864,7 @@ fn step_raw_group_scan(
                         frame.group_stack.push(RawGroupEntry::Other {
                             open_idx: p,
                             delim: d.clone(),
+                            prev_is_dot: false,
                         });
                     }
                     frame.p += 1;
@@ -2593,7 +2878,7 @@ fn step_raw_group_scan(
                     }
                 }
             }
-            _ if is_do_open_with_curly(ctx.tokens, p, in_curly) => {
+            _ if !prev_is_dot && is_do_open_with_curly(ctx.tokens, p, in_curly) => {
                 let needs_bar = raw_group_top_tracker_mut(&mut frame.group_stack)
                     .is_some_and(|tr| tr.needs_do_bar_lookahead());
                 let next_is_bar = if needs_bar {
@@ -2613,7 +2898,7 @@ fn step_raw_group_scan(
                     return act;
                 }
             }
-            _ if is_end_close_with_curly(ctx.tokens, p, in_curly) => {
+            _ if !prev_is_dot && is_end_close_with_curly(ctx.tokens, p, in_curly) => {
                 frame.p += 1;
                 if matches!(frame.group_stack.last(), Some(RawGroupEntry::DoEnd { .. })) {
                     let popped = frame.group_stack.pop().unwrap();
@@ -2625,28 +2910,35 @@ fn step_raw_group_scan(
             _ => {
                 if let Some(top) = frame.group_stack.last_mut() {
                     raw_do_track_nl_sep(ctx.tokens, top, p);
-                    if let RawGroupEntry::DoEnd {
-                        tracker,
-                        grammar_track,
-                        last_surv_idx,
-                        last_surv_was_after_dot,
-                        saw_non_discard_nl,
-                        ..
-                    } = top
-                    {
-                        match &ctx.tokens[p].token {
-                            Token::Op(op, _) => grammar_track.on_op(op),
-                            Token::Iden(w)
-                                if w == "else" && !prev_is_dot && !next_is_field_op =>
-                            {
-                                grammar_track.on_else();
+                    match top {
+                        RawGroupEntry::DoEnd {
+                            tracker,
+                            grammar_track,
+                            last_surv_idx,
+                            last_surv_was_after_dot,
+                            saw_non_discard_nl,
+                            ..
+                        } => {
+                            match &ctx.tokens[p].token {
+                                Token::Op(op, _) => grammar_track.on_op(op),
+                                Token::Iden(w)
+                                    if w == "else" && !prev_is_dot && !next_is_field_op =>
+                                {
+                                    grammar_track.on_else();
+                                }
+                                _ => grammar_track.on_other_token(),
                             }
-                            _ => grammar_track.on_other_token(),
+                            *last_surv_idx = Some(p);
+                            *last_surv_was_after_dot = prev_is_dot;
+                            *saw_non_discard_nl = false;
+                            tracker.on_token(&ctx.tokens[p].token, prev_is_dot, next_is_field_op);
                         }
-                        *last_surv_idx = Some(p);
-                        *last_surv_was_after_dot = prev_is_dot;
-                        *saw_non_discard_nl = false;
-                        tracker.on_token(&ctx.tokens[p].token, prev_is_dot, next_is_field_op);
+                        RawGroupEntry::Other {
+                            prev_is_dot: ref mut slot,
+                            ..
+                        } => {
+                            *slot = matches!(&ctx.tokens[p].token, Token::Op(op, _) if op == ".");
+                        }
                     }
                 }
                 frame.p += 1;
@@ -2669,11 +2961,22 @@ fn step_raw_group_scan(
             start_idx,
             discard_stack,
         } => {
-            for done in discard_stack.drain(..) {
-                ctx.discard_end.insert(done.start_idx, frame.p);
+            let mut final_saw_sep = false;
+            while let Some(done) = discard_stack.pop() {
+                ctx.discard_end
+                    .insert(done.start_idx, (frame.p, done.saw_sep));
+                if let Some(parent) = discard_stack.last_mut() {
+                    if parent.base_depth == done.base_depth {
+                        parent.saw_sep |= done.saw_sep;
+                    }
+                } else {
+                    final_saw_sep = done.saw_sep;
+                }
             }
-            ctx.discard_end.entry(*start_idx).or_insert(frame.p);
-            RawStepAction::Return(RawLookVal::Discard(frame.p))
+            ctx.discard_end
+                .entry(*start_idx)
+                .or_insert((frame.p, final_saw_sep));
+            RawStepAction::Return(RawLookVal::Discard(frame.p, final_saw_sep))
         }
         RawScanMode::DoBlock { do_idx } => {
             ctx.do_block_end.insert(*do_idx, None);
@@ -2699,7 +3002,7 @@ fn step_raw_bar_query(
     p: &mut usize,
     resumed: Option<RawLookVal>,
 ) -> RawStepAction {
-    if let Some(RawLookVal::Discard(next_p)) = resumed {
+    if let Some(RawLookVal::Discard(next_p, _)) = resumed {
         if next_p <= *p {
             ctx.next_is_bar.insert(do_idx, false);
             return RawStepAction::Return(RawLookVal::Bool(false));
@@ -2708,7 +3011,7 @@ fn step_raw_bar_query(
     }
     while *p < ctx.tokens.len() {
         if matches!(ctx.tokens[*p].token, Token::Discard) {
-            if let Some(&cached_end) = ctx.discard_end.get(p) {
+            if let Some(&(cached_end, _)) = ctx.discard_end.get(p) {
                 if cached_end <= *p {
                     ctx.next_is_bar.insert(do_idx, false);
                     return RawStepAction::Return(RawLookVal::Bool(false));
@@ -2853,7 +3156,7 @@ fn step_raw_follow_do(
             frame.phase = RawFollowPhase::ScanAfter;
         }
         RawFollowPhase::WaitDiscard => {
-            let Some(RawLookVal::Discard(next_p)) = resumed.take() else {
+            let Some(RawLookVal::Discard(next_p, _)) = resumed.take() else {
                 unreachable!();
             };
             if next_p <= frame.p {
@@ -2906,7 +3209,7 @@ fn step_raw_follow_do(
             frame.last_raw_idx = Some(p);
         }
         if matches!(ctx.tokens[p].token, Token::Discard) {
-            if let Some(&cached_end) = ctx.discard_end.get(&p) {
+            if let Some(&(cached_end, _)) = ctx.discard_end.get(&p) {
                 if cached_end <= p {
                     break;
                 }
@@ -2983,7 +3286,7 @@ fn step_raw_follow_do(
                 frame.p = end_p;
                 continue;
             }
-            _ if is_do_open_with_curly(ctx.tokens, p, false) => {
+            _ if !prev_is_dot && is_do_open_with_curly(ctx.tokens, p, false) => {
                 let Some(next_is_bar) = raw_peek_bar_fast(ctx, p) else {
                     frame.phase = RawFollowPhase::WaitBar { do_idx: p };
                     return RawStepAction::Push(RawLookFrame::BarQuery { do_idx: p, p: p + 1 });
@@ -2994,13 +3297,29 @@ fn step_raw_follow_do(
                 }
                 continue;
             }
-            _ if is_end_close_with_curly(ctx.tokens, p, false) => break,
+            _ if !prev_is_dot && is_end_close_with_curly(ctx.tokens, p, false) => break,
             Token::Op(op, _) => {
                 if !frame.owners.has_non_tentative() && op == "," {
                     frame.saw_soft_stop = true;
                     break;
                 }
-                follow_owners_on_op(&mut frame.owners, op);
+                if op != "."
+                    && !prev_is_dot
+                    && frame.prev_is_op
+                    && check_and_record_hard_false(
+                        ctx.follow_hard_false,
+                        &mut frame.owners,
+                        &mut frame.visited_suffix,
+                        p,
+                    )
+                {
+                    return finish_raw_follow_do(ctx, start_key, frame, false);
+                }
+                if let Some((b_pos, had_unmatched_with)) =
+                    follow_owners_on_op(&mut frame.owners, op)
+                {
+                    ctx.bind_eq_end.insert(b_pos, (p + 1, had_unmatched_with));
+                }
                 frame.prev_is_op = true;
                 frame.last_surv_was_after_dot = prev_is_dot;
                 frame.last_surv_idx = Some(p);
@@ -3008,8 +3327,57 @@ fn step_raw_follow_do(
                 frame.p += 1;
             }
             Token::Iden(w) => {
-                let (sets_op, stop) =
-                    follow_owners_on_word(&mut frame.owners, w, prev_is_dot, next_is_field_op);
+                if !prev_is_dot && !next_is_field_op {
+                    if w == "with"
+                        && frame.prev_is_op
+                        && check_and_record_hard_false(
+                            ctx.follow_hard_false,
+                            &mut frame.owners,
+                            &mut frame.visited_suffix,
+                            p,
+                        )
+                    {
+                        return finish_raw_follow_do(ctx, start_key, frame, false);
+                    }
+                    if matches!(w.as_str(), "handle" | "restart") {
+                        if let Some(&after_with) = ctx.handle_with_end.get(&p) {
+                            if after_with > p {
+                                follow_owners_on_handle_skip(&mut frame.owners);
+                                frame.prev_is_op = true;
+                                frame.last_surv_was_after_dot = false;
+                                frame.last_surv_idx = after_with.checked_sub(1);
+                                frame.last_raw_idx = after_with.checked_sub(1);
+                                frame.saw_non_discard_nl = false;
+                                frame.p = after_with;
+                                continue;
+                            }
+                        }
+                    } else if matches!(w.as_str(), "if-let" | "when-match") {
+                        if let Some(&(after_eq, had_unmatched_with)) = ctx.bind_eq_end.get(&p) {
+                            if after_eq > p
+                                && (!had_unmatched_with
+                                    || !frame.owners.has_handle_before_with())
+                            {
+                                if had_unmatched_with {
+                                    frame.owners.record_unmatched_with_skip();
+                                }
+                                follow_owners_on_bind_skip(&mut frame.owners);
+                                frame.prev_is_op = true;
+                                frame.last_surv_was_after_dot = false;
+                                frame.last_surv_idx = after_eq.checked_sub(1);
+                                frame.last_raw_idx = after_eq.checked_sub(1);
+                                frame.saw_non_discard_nl = false;
+                                frame.p = after_eq;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let (sets_op, stop, matched_handle) =
+                    follow_owners_on_word(&mut frame.owners, w, prev_is_dot, next_is_field_op, p);
+                if let Some(h_pos) = matched_handle {
+                    ctx.handle_with_end.insert(h_pos, p + 1);
+                }
                 if stop {
                     frame.saw_soft_stop = true;
                     break;
@@ -3067,20 +3435,67 @@ fn run_raw_lookahead(ctx: &mut RawLookaheadCtx<'_>, initial: RawLookFrame) -> Ra
     }
 }
 
-fn skip_raw_tokens_discard_cached(ctx: &mut RawLookaheadCtx<'_>, discard_idx: usize) -> usize {
+fn skip_raw_tokens_discard_with_sep_cached(
+    ctx: &mut RawLookaheadCtx<'_>,
+    discard_idx: usize,
+) -> (usize, bool) {
     if !matches!(
         ctx.tokens.get(discard_idx).map(|t| &t.token),
         Some(Token::Discard)
     ) {
-        return discard_idx;
+        return (discard_idx, false);
     }
-    if let Some(&cached_end) = ctx.discard_end.get(&discard_idx) {
-        return cached_end;
+    if let Some(&cached) = ctx.discard_end.get(&discard_idx) {
+        return cached;
     }
     match run_raw_lookahead(ctx, new_raw_discard_frame(discard_idx)) {
-        RawLookVal::Discard(end_p) => end_p,
+        RawLookVal::Discard(end_p, saw_sep) => (end_p, saw_sep),
         _ => unreachable!(),
     }
+}
+
+fn skip_raw_tokens_discard_cached(ctx: &mut RawLookaheadCtx<'_>, discard_idx: usize) -> usize {
+    skip_raw_tokens_discard_with_sep_cached(ctx, discard_idx).0
+}
+
+fn next_surv_and_sep(lctx: &mut RawLookaheadCtx<'_>, mut pos: usize) -> (usize, bool) {
+    let mut had_sep = false;
+    while pos < lctx.tokens.len() {
+        if pos > 0
+            && lctx.tokens[pos - 1].end <= lctx.tokens[pos].start
+            && lctx.src[lctx.tokens[pos - 1].end..lctx.tokens[pos].start].contains('\n')
+        {
+            had_sep = true;
+        }
+        if matches!(lctx.tokens[pos].token, Token::Discard) {
+            let (next_p, _saw_sep) = skip_raw_tokens_discard_with_sep_cached(lctx, pos);
+            if next_p <= pos {
+                return (lctx.tokens.len(), had_sep);
+            }
+            pos = next_p;
+            continue;
+        }
+        return (pos, had_sep);
+    }
+    (pos, had_sep)
+}
+
+fn next_surv_and_sep_in_ctx(ctx: &mut FmtScanCtx<'_>, pos: usize) -> (usize, bool) {
+    let mut lctx = RawLookaheadCtx {
+        src: ctx.src,
+        tokens: ctx.tokens,
+        open_to_close: ctx.caches.open_to_close.as_ref(),
+        discard_end: &mut ctx.caches.raw_discard_end,
+        next_is_bar: &mut ctx.caches.raw_next_is_bar,
+        do_block_end: &mut ctx.caches.raw_do_block_end,
+        following_do: &mut ctx.caches.raw_following_do,
+        follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+        follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
+        delim_end: &mut ctx.caches.raw_delim_end,
+        handle_with_end: &mut ctx.caches.raw_handle_with_end,
+        bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
+    };
+    next_surv_and_sep(&mut lctx, pos)
 }
 
 fn skip_raw_tokens_discard_in_ctx(ctx: &mut FmtScanCtx<'_>, discard_idx: usize) -> usize {
@@ -3095,6 +3510,8 @@ fn skip_raw_tokens_discard_in_ctx(ctx: &mut FmtScanCtx<'_>, discard_idx: usize) 
         follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
         follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
+        handle_with_end: &mut ctx.caches.raw_handle_with_end,
+        bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
     };
     skip_raw_tokens_discard_cached(&mut lctx, discard_idx)
 }
@@ -3150,6 +3567,8 @@ fn raw_do_has_following_do_in_ctx(ctx: &mut FmtScanCtx<'_>, do_idx: usize) -> bo
         follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
         follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
+        handle_with_end: &mut ctx.caches.raw_handle_with_end,
+        bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
     };
     raw_do_has_following_do_cached(&mut lctx, do_idx)
 }
@@ -3196,6 +3615,8 @@ fn resolve_raw_do_chain_in_ctx(
         follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
         follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
+        handle_with_end: &mut ctx.caches.raw_handle_with_end,
+        bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
     };
     resolve_raw_do_chain(tracker, &mut lctx, do_idx)
 }
@@ -3226,6 +3647,8 @@ fn raw_tokens_next_is_bar(
         follow_from_clean: &mut caches.raw_follow_from_clean,
         follow_hard_false: &mut caches.raw_follow_hard_false,
         delim_end: &mut caches.raw_delim_end,
+        handle_with_end: &mut caches.raw_handle_with_end,
+        bind_eq_end: &mut caches.raw_bind_eq_end,
     };
     raw_tokens_next_is_bar_cached(&mut lctx, do_idx)
 }
@@ -3237,12 +3660,14 @@ fn build_open_to_close_map(lctx: &mut RawLookaheadCtx<'_>) -> HashMap<usize, usi
         tracker: DoEndElseTracker,
         was_discarded: bool,
         outer_discard_skip_until: usize,
+        last_surv_is_dot: bool,
     }
     let src = lctx.src;
     let tokens = lctx.tokens;
     let mut map = HashMap::new();
     let mut stack: Vec<MapFrame> = Vec::new();
     let mut discard_skip_until = 0usize;
+    let mut root_last_surv_is_dot = false;
     for (i, tok) in tokens.iter().enumerate() {
         if i > 0
             && tokens[i - 1].end <= tok.start
@@ -3263,6 +3688,13 @@ fn build_open_to_close_map(lctx: &mut RawLookaheadCtx<'_>) -> HashMap<usize, usi
             .is_some_and(|f| matches!(f.delim, Delim::Curly));
         let prev_tok_is_dot =
             i > 0 && matches!(&tokens[i - 1].token, Token::Op(op, _) if op == ".");
+        let prev_is_dot = if is_discarded {
+            prev_tok_is_dot
+        } else {
+            stack
+                .last()
+                .map_or(root_last_surv_is_dot, |f| f.last_surv_is_dot)
+        };
         let next_is_field_op = tokens
             .get(i + 1)
             .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
@@ -3270,9 +3702,12 @@ fn build_open_to_close_map(lctx: &mut RawLookaheadCtx<'_>) -> HashMap<usize, usi
             Token::Semi => {
                 if !is_discarded {
                     if let Some(top) = stack.last_mut() {
+                        top.last_surv_is_dot = false;
                         if top.delim == Delim::DoEnd {
                             top.tracker.on_semi();
                         }
+                    } else {
+                        root_last_surv_is_dot = false;
                     }
                 }
             }
@@ -3284,6 +3719,7 @@ fn build_open_to_close_map(lctx: &mut RawLookaheadCtx<'_>) -> HashMap<usize, usi
                     tracker: DoEndElseTracker::default(),
                     was_discarded: is_discarded,
                     outer_discard_skip_until: discard_skip_until,
+                    last_surv_is_dot: false,
                 });
                 if is_discarded {
                     discard_skip_until = 0;
@@ -3301,13 +3737,16 @@ fn build_open_to_close_map(lctx: &mut RawLookaheadCtx<'_>) -> HashMap<usize, usi
                 };
                 if !popped_was_discarded {
                     if let Some(top) = stack.last_mut() {
+                        top.last_surv_is_dot = false;
                         if top.delim == Delim::DoEnd {
                             top.tracker.on_nested_group_complete();
                         }
+                    } else {
+                        root_last_surv_is_dot = false;
                     }
                 }
             }
-            _ if is_do_open_with_curly(tokens, i, in_curly) => {
+            _ if !prev_is_dot && is_do_open_with_curly(tokens, i, in_curly) => {
                 if is_discarded {
                     stack.push(MapFrame {
                         delim: Delim::DoEnd,
@@ -3315,24 +3754,30 @@ fn build_open_to_close_map(lctx: &mut RawLookaheadCtx<'_>) -> HashMap<usize, usi
                         tracker: DoEndElseTracker::default(),
                         was_discarded: true,
                         outer_discard_skip_until: discard_skip_until,
+                        last_surv_is_dot: false,
                     });
                     discard_skip_until = 0;
                 } else {
                     let is_chain = stack.last_mut().is_some_and(|top| {
                         top.delim == Delim::DoEnd && resolve_raw_do_chain(&mut top.tracker, lctx, i)
                     });
-                    if !is_chain {
+                    if is_chain {
+                        if let Some(top) = stack.last_mut() {
+                            top.last_surv_is_dot = false;
+                        }
+                    } else {
                         stack.push(MapFrame {
                             delim: Delim::DoEnd,
                             open_idx: i,
                             tracker: DoEndElseTracker::default(),
                             was_discarded: false,
                             outer_discard_skip_until: discard_skip_until,
+                            last_surv_is_dot: false,
                         });
                     }
                 }
             }
-            _ if is_end_close_with_curly(tokens, i, in_curly) => {
+            _ if !prev_is_dot && is_end_close_with_curly(tokens, i, in_curly) => {
                 let popped_was_discarded = if let Some(frame) = stack.pop() {
                     if frame.delim == Delim::DoEnd {
                         map.insert(frame.open_idx, i);
@@ -3346,19 +3791,26 @@ fn build_open_to_close_map(lctx: &mut RawLookaheadCtx<'_>) -> HashMap<usize, usi
                 };
                 if !popped_was_discarded {
                     if let Some(top) = stack.last_mut() {
+                        top.last_surv_is_dot = false;
                         if top.delim == Delim::DoEnd {
                             top.tracker.on_nested_group_complete();
                         }
+                    } else {
+                        root_last_surv_is_dot = false;
                     }
                 }
             }
             _ => {
                 if !is_discarded {
+                    let cur_is_dot = matches!(&tok.token, Token::Op(op, _) if op == ".");
                     if let Some(top) = stack.last_mut() {
+                        top.last_surv_is_dot = cur_is_dot;
                         if top.delim == Delim::DoEnd {
                             top.tracker
-                                .on_token(&tok.token, prev_tok_is_dot, next_is_field_op);
+                                .on_token(&tok.token, prev_is_dot, next_is_field_op);
                         }
+                    } else {
+                        root_last_surv_is_dot = cur_is_dot;
                     }
                 }
             }
@@ -3393,7 +3845,7 @@ fn raw_actions_header_has_for(tokens: &[RawToken<'_>], idx: usize) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct FmtPendingRange(usize, usize);
+struct FmtPendingRange(usize, usize, usize);
 
 #[derive(Default)]
 struct FmtPendingCondArena(Vec<(Option<usize>, Option<usize>)>);
@@ -3403,19 +3855,19 @@ impl FmtPendingCondArena {
     fn singleton(&mut self, do_idx: Option<usize>) -> FmtPendingRange {
         let id = self.0.len();
         self.0.push((do_idx, None));
-        FmtPendingRange(id, id)
+        FmtPendingRange(id, id, 1)
     }
 
     #[inline]
     fn append(&mut self, a: FmtPendingRange, b: FmtPendingRange) -> FmtPendingRange {
         self.0[a.1].1 = Some(b.0);
-        FmtPendingRange(a.0, b.1)
+        FmtPendingRange(a.0, b.1, a.2 + b.2)
     }
 
     #[inline]
     fn pop_front(&self, q: FmtPendingRange) -> (Option<usize>, Option<FmtPendingRange>) {
         let (do_idx, next) = self.0[q.0];
-        (do_idx, next.map(|h| FmtPendingRange(h, q.1)))
+        (do_idx, next.map(|h| FmtPendingRange(h, q.1, q.2.saturating_sub(1))))
     }
 }
 
@@ -3438,13 +3890,17 @@ fn cond_pre_bar_accepts(bk: CondPreBarKind, is_bar: bool) -> bool {
 #[derive(Clone, Copy)]
 enum CondPreOwner {
     HandleBeforeWith,
-    BindBeforeEq,
+    BindBeforeEq {
+        kw_idx: usize,
+        in_guard: bool,
+    },
     ExpectDo {
         needs_expr: bool,
         has_expr: bool,
         prev_is_op: bool,
         bar_kind: CondPreBarKind,
         tentative: Option<(usize, FmtPendingRange)>,
+        comma_sealed: Option<(usize, usize)>,
     },
 }
 
@@ -3457,6 +3913,7 @@ impl CondPreOwner {
             prev_is_op: needs_expr,
             bar_kind,
             tentative: None,
+            comma_sealed: None,
         }
     }
 
@@ -3464,28 +3921,45 @@ impl CondPreOwner {
     fn is_unsatisfied(&self) -> bool {
         !matches!(self, Self::ExpectDo { tentative: Some(_), .. })
     }
+
+    #[inline]
+    fn is_non_bar(&self) -> bool {
+        matches!(
+            self,
+            Self::ExpectDo {
+                bar_kind: CondPreBarKind::Disallow | CondPreBarKind::Optional,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Default)]
 struct CondPreScope {
     in_curly: bool,
     is_do_end: bool,
+    hard_comma: bool,
     after_else: bool,
+    saw_sep_since_surv: bool,
     owners: Vec<CondPreOwner>,
     handle_stack: Vec<usize>,
     unsat_indices: Vec<usize>,
+    tentative_non_bar_indices: Vec<usize>,
+    non_bar_owner_count: usize,
     tentative_grammar_do: Option<usize>,
     last_surv_idx: Option<usize>,
     last_surv_was_do_open: bool,
     last_surv_was_after_dot: bool,
+    last_surv_was_curly_entry_lit: bool,
     prev_is_op: bool,
 }
 
 impl CondPreScope {
-    fn new(in_curly: bool, is_do_end: bool) -> Self {
+    fn new(in_curly: bool, is_do_end: bool, hard_comma: bool) -> Self {
         Self {
             in_curly,
             is_do_end,
+            hard_comma,
             ..Self::default()
         }
     }
@@ -3495,20 +3969,63 @@ impl CondPreScope {
         self.owners.clear();
         self.handle_stack.clear();
         self.unsat_indices.clear();
+        self.tentative_non_bar_indices.clear();
+        self.non_bar_owner_count = 0;
+        self.tentative_grammar_do = None;
+    }
+
+    #[inline]
+    fn truncate_owners(&mut self, new_len: usize) {
+        while self.owners.len() > new_len {
+            self.pop_owner();
+        }
     }
 
     #[inline]
     fn truncate_above_handle(&mut self) {
         let base = self.handle_stack.last().map_or(0, |&p| p + 1);
-        self.owners.truncate(base);
-        while self.unsat_indices.last().is_some_and(|&u| u >= base) {
+        self.truncate_owners(base);
+    }
+
+    #[inline]
+    fn mark_top_tentative(&mut self, close_idx: usize, range: FmtPendingRange) {
+        let idx = self.owners.len() - 1;
+        let is_nb = self.owners[idx].is_non_bar();
+        if let CondPreOwner::ExpectDo {
+            ref mut has_expr,
+            ref mut prev_is_op,
+            ref mut tentative,
+            ..
+        } = self.owners[idx]
+        {
+            *has_expr = true;
+            *prev_is_op = false;
+            *tentative = Some((close_idx, range));
+        }
+        if self.unsat_indices.last().copied() == Some(idx) {
             self.unsat_indices.pop();
+        }
+        if is_nb && self.tentative_non_bar_indices.last().copied() != Some(idx) {
+            self.tentative_non_bar_indices.push(idx);
         }
     }
 
     #[inline]
     fn on_comma(&mut self) {
+        if self.hard_comma
+            && !matches!(
+                self.owners.last(),
+                Some(CondPreOwner::BindBeforeEq {
+                    in_guard: false,
+                    ..
+                })
+            )
+        {
+            self.clear_owners();
+            return;
+        }
         let base = self.handle_stack.last().map_or(0, |&p| p + 1);
+        let unsat_top = self.unsat_indices.last().copied();
         while self.owners.len() > base {
             if matches!(
                 self.owners.last(),
@@ -3523,6 +4040,67 @@ impl CondPreScope {
                 break;
             }
         }
+        if let Some(&CondPreOwner::ExpectDo {
+            bar_kind: CondPreBarKind::Require,
+            tentative: Some((_, top_q)),
+            ..
+        }) = self.owners.last()
+        {
+            let seal = (self.owners.len() - 1, top_q.2);
+            if let Some(&idx) = self.tentative_non_bar_indices.last() {
+                if idx >= base && unsat_top.is_none_or(|u| idx > u) {
+                    if let CondPreOwner::ExpectDo {
+                        ref mut comma_sealed,
+                        ..
+                    } = self.owners[idx]
+                    {
+                        *comma_sealed = Some(match *comma_sealed {
+                            Some(prev) => prev.min(seal),
+                            None => seal,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_clear_top_comma_sealed(&mut self) {
+        let unsat_top = self.unsat_indices.last().copied();
+        let Some(&idx) = self.tentative_non_bar_indices.last() else {
+            return;
+        };
+        if unsat_top.is_some_and(|u| idx <= u) {
+            return;
+        }
+        let sealed = match self.owners[idx] {
+            CondPreOwner::ExpectDo { comma_sealed, .. } => comma_sealed,
+            _ => None,
+        };
+        let Some((sealed_depth, sealed_cnt)) = sealed else {
+            return;
+        };
+        let cleared = if self.owners.len() <= sealed_depth {
+            true
+        } else {
+            match self.owners[sealed_depth] {
+                CondPreOwner::ExpectDo {
+                    bar_kind: CondPreBarKind::Require,
+                    tentative: Some((_, cur_q)),
+                    ..
+                } => cur_q.2 < sealed_cnt,
+                _ => true,
+            }
+        };
+        if cleared {
+            if let CondPreOwner::ExpectDo {
+                ref mut comma_sealed,
+                ..
+            } = self.owners[idx]
+            {
+                *comma_sealed = None;
+            }
+        }
     }
 
     #[inline]
@@ -3535,6 +4113,11 @@ impl CondPreScope {
         let idx = self.owners.len();
         if owner.is_unsatisfied() {
             self.unsat_indices.push(idx);
+        } else if owner.is_non_bar() {
+            self.tentative_non_bar_indices.push(idx);
+        }
+        if owner.is_non_bar() {
+            self.non_bar_owner_count += 1;
         }
         if matches!(owner, CondPreOwner::HandleBeforeWith) {
             self.handle_stack.push(idx);
@@ -3543,17 +4126,22 @@ impl CondPreScope {
     }
 
     #[inline]
-    fn pop_owner(&mut self) {
-        let Some(idx) = self.owners.len().checked_sub(1) else {
-            return;
-        };
+    fn pop_owner(&mut self) -> Option<CondPreOwner> {
+        let idx = self.owners.len().checked_sub(1)?;
         if self.unsat_indices.last().copied() == Some(idx) {
             self.unsat_indices.pop();
+        }
+        if self.tentative_non_bar_indices.last().copied() == Some(idx) {
+            self.tentative_non_bar_indices.pop();
         }
         if self.handle_stack.last().copied() == Some(idx) {
             self.handle_stack.pop();
         }
-        self.owners.pop();
+        let popped = self.owners.pop()?;
+        if popped.is_non_bar() {
+            self.non_bar_owner_count -= 1;
+        }
+        Some(popped)
     }
 
     #[inline]
@@ -3570,31 +4158,66 @@ impl CondPreScope {
     }
 
     #[inline]
-    fn record_surv(&mut self, idx: usize, is_do: bool, after_dot: bool) {
+    fn record_surv(
+        &mut self,
+        tokens: &[RawToken<'_>],
+        idx: usize,
+        is_do: bool,
+        after_dot: bool,
+    ) {
+        let is_entry_start = self
+            .last_surv_idx
+            .is_none_or(|p| matches!(&tokens[p].token, Token::Op(op, _) if op == ","));
+        self.last_surv_was_curly_entry_lit =
+            self.in_curly && is_entry_start && matches!(tokens[idx].token, Token::Lit(_));
         self.last_surv_idx = Some(idx);
         self.last_surv_was_do_open = is_do;
         self.last_surv_was_after_dot = after_dot;
     }
 }
 
-fn cond_pre_merge_top(owners: &mut Vec<CondPreOwner>, arena: &mut FmtPendingCondArena) {
-    while owners.len() >= 2 {
-        let n = owners.len();
-        let merged = match (owners[n - 2], owners[n - 1]) {
+fn cond_pre_merge_top(scope: &mut CondPreScope, arena: &mut FmtPendingCondArena) {
+    while scope.owners.len() >= 2 {
+        let n = scope.owners.len();
+        let merged = match (scope.owners[n - 2], scope.owners[n - 1]) {
             (
-                CondPreOwner::ExpectDo { bar_kind: b0, tentative: Some((_, q0)), .. },
-                CondPreOwner::ExpectDo { bar_kind: b1, tentative: Some((c1, q1)), .. },
-            ) if b0 == b1 => Some((c1, arena.append(q0, q1))),
+                CondPreOwner::ExpectDo {
+                    bar_kind: b0,
+                    tentative: Some((_, q0)),
+                    comma_sealed: s0,
+                    ..
+                },
+                CondPreOwner::ExpectDo {
+                    bar_kind: b1,
+                    tentative: Some((c1, q1)),
+                    comma_sealed: s1,
+                    ..
+                },
+            ) if b0 == b1 => {
+                let s_new = match (s0, s1) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                Some((c1, arena.append(q0, q1), s_new))
+            }
             _ => None,
         };
-        let Some((c_new, q_new)) = merged else { break };
-        owners.pop();
-        if let Some(CondPreOwner::ExpectDo { has_expr, prev_is_op, tentative, .. }) =
-            owners.last_mut()
+        let Some((c_new, q_new, s_new)) = merged else {
+            break;
+        };
+        scope.pop_owner();
+        if let Some(CondPreOwner::ExpectDo {
+            has_expr,
+            prev_is_op,
+            tentative,
+            comma_sealed,
+            ..
+        }) = scope.owners.last_mut()
         {
             *has_expr = true;
             *prev_is_op = false;
             *tentative = Some((c_new, q_new));
+            *comma_sealed = s_new;
         }
     }
 }
@@ -3670,23 +4293,58 @@ fn cond_pre_on_block(
     is_bar: bool,
     can_be_arms: bool,
 ) {
-    while scope.owners.len() > 1
-        && (matches!(
-            scope.owners.last(),
-            Some(CondPreOwner::ExpectDo { bar_kind: CondPreBarKind::Require, tentative: Some(_), .. })
-                if !is_bar
-        ) || matches!(
-            scope.owners.last(),
-            Some(CondPreOwner::ExpectDo { bar_kind: CondPreBarKind::Disallow, tentative: Some(_), .. })
-                if is_bar
-        ))
-    {
-        scope.pop_owner();
-        scope.on_atom();
+    let mut sealed_cascade = false;
+    while !scope.owners.is_empty() {
+        let has_parent = scope.owners.len() > 1;
+        let should_finalize = match scope.owners.last() {
+            Some(&CondPreOwner::ExpectDo {
+                bar_kind: CondPreBarKind::Require,
+                tentative: Some(_),
+                ..
+            }) => has_parent && !is_bar && scope.non_bar_owner_count > 0,
+            Some(&CondPreOwner::ExpectDo {
+                bar_kind: CondPreBarKind::Disallow,
+                tentative: Some(_),
+                comma_sealed,
+                ..
+            }) => (has_parent && is_bar) || (!is_bar && (comma_sealed.is_some() || sealed_cascade)),
+            Some(&CondPreOwner::ExpectDo {
+                bar_kind: CondPreBarKind::Optional,
+                tentative: Some(_),
+                comma_sealed,
+                ..
+            }) => !is_bar && (comma_sealed.is_some() || sealed_cascade),
+            _ => false,
+        };
+        if !should_finalize {
+            break;
+        }
+        if let Some(CondPreOwner::ExpectDo {
+            bar_kind,
+            comma_sealed,
+            ..
+        }) = scope.pop_owner()
+        {
+            if !is_bar
+                && (comma_sealed.is_some() || sealed_cascade)
+                && bar_kind != CondPreBarKind::Require
+            {
+                sealed_cascade = true;
+            }
+            scope.on_atom();
+        }
     }
-    let Some(top) = scope.owners.last().copied() else { return };
+    let Some(top) = scope.owners.last().copied() else {
+        return;
+    };
     if scope.owners.len() == 1 {
-        if let CondPreOwner::ExpectDo { bar_kind, tentative, .. } = top {
+        if let CondPreOwner::ExpectDo {
+            needs_expr,
+            bar_kind,
+            tentative,
+            ..
+        } = top
+        {
             match tentative {
                 Some((prev_close, q))
                     if cond_pre_bar_accepts(bar_kind, is_bar)
@@ -3706,39 +4364,94 @@ fn cond_pre_on_block(
                         scope.pop_owner();
                     }
                 }
-                None if !(bar_kind == CondPreBarKind::Disallow && is_bar) => scope.pop_owner(),
+                None if !(bar_kind == CondPreBarKind::Disallow && is_bar)
+                    && !(bar_kind == CondPreBarKind::Require
+                        && needs_expr
+                        && !is_bar
+                        && !can_be_arms) =>
+                {
+                    scope.pop_owner();
+                }
                 _ => {}
             }
         }
         return;
     }
     match top {
-        CondPreOwner::ExpectDo { bar_kind, tentative: None, .. } => {
-            if !(bar_kind == CondPreBarKind::Disallow && is_bar) {
+        CondPreOwner::ExpectDo {
+            needs_expr,
+            bar_kind,
+            tentative: None,
+            ..
+        } => {
+            if !(bar_kind == CondPreBarKind::Disallow && is_bar)
+                && !(bar_kind == CondPreBarKind::Require
+                    && needs_expr
+                    && !is_bar
+                    && !can_be_arms)
+            {
                 scope.pop_owner();
             }
         }
-        CondPreOwner::ExpectDo { bar_kind, tentative: Some((_, q)), .. } => {
+        CondPreOwner::ExpectDo {
+            bar_kind,
+            tentative: Some((prev_close, q)),
+            ..
+        } => {
+            let top_accepts_unbarred = !is_bar
+                && bar_kind == CondPreBarKind::Require
+                && do_idx == prev_close + 1
+                && can_be_arms;
             let unsat_accept = scope.unsat_indices.last().copied().filter(|&a| {
                 matches!(
                     scope.owners[a],
                     CondPreOwner::ExpectDo {
+                        needs_expr: true,
                         bar_kind: a_bk,
                         tentative: None,
                         ..
                     } if cond_pre_bar_accepts(a_bk, is_bar)
+                        || (a_bk == CondPreBarKind::Require && can_be_arms)
                 )
             });
             if let Some(a) = unsat_accept {
+                let highest_sealed = if !is_bar {
+                    scope.owners[a + 1..]
+                        .iter()
+                        .rposition(|f| {
+                            matches!(
+                                f,
+                                CondPreOwner::ExpectDo {
+                                    comma_sealed: Some(_),
+                                    ..
+                                }
+                            )
+                        })
+                        .map(|rel| a + 1 + rel)
+                } else {
+                    None
+                };
                 let mut merged_q: Option<FmtPendingRange> = None;
-                for frame in &scope.owners[a + 1..] {
+                for (rel, frame) in scope.owners[a + 1..].iter().enumerate() {
+                    let idx = a + 1 + rel;
                     if let CondPreOwner::ExpectDo {
                         bar_kind: f_bk,
-                        tentative: Some((_, fq)),
+                        tentative: Some((f_close, fq)),
                         ..
                     } = *frame
                     {
-                        if cond_pre_bar_accepts(f_bk, is_bar) {
+                        if !is_bar
+                            && f_bk != CondPreBarKind::Require
+                            && highest_sealed.is_some_and(|hs| idx <= hs)
+                        {
+                            continue;
+                        }
+                        if cond_pre_bar_accepts(f_bk, is_bar)
+                            || (!is_bar
+                                && f_bk == CondPreBarKind::Require
+                                && do_idx == f_close + 1
+                                && can_be_arms)
+                        {
                             merged_q = Some(match merged_q {
                                 Some(acc) => arena.append(acc, fq),
                                 None => fq,
@@ -3746,21 +4459,10 @@ fn cond_pre_on_block(
                         }
                     }
                 }
-                scope.owners.truncate(a + 1);
-                scope.unsat_indices.pop();
-                let final_q = merged_q.unwrap_or(q);
-                if let CondPreOwner::ExpectDo {
-                    has_expr,
-                    prev_is_op,
-                    tentative,
-                    ..
-                } = &mut scope.owners[a]
-                {
-                    *has_expr = true;
-                    *prev_is_op = false;
-                    *tentative = Some((close_idx, final_q));
-                }
-                cond_pre_merge_top(&mut scope.owners, arena);
+                scope.truncate_owners(a + 1);
+                let final_q = merged_q.unwrap_or_else(|| arena.singleton(None));
+                scope.mark_top_tentative(close_idx, final_q);
+                cond_pre_merge_top(scope, arena);
             } else {
                 let below_accepts = matches!(
                     scope.owners[scope.owners.len() - 2],
@@ -3793,8 +4495,11 @@ fn cond_pre_on_block(
                             scope.pop_owner();
                         }
                     }
-                    cond_pre_merge_top(&mut scope.owners, arena);
-                } else if cond_pre_bar_accepts(bar_kind, is_bar) {
+                    cond_pre_merge_top(scope, arena);
+                    if is_bar && bar_kind == CondPreBarKind::Require {
+                        scope.maybe_clear_top_comma_sealed();
+                    }
+                } else if cond_pre_bar_accepts(bar_kind, is_bar) || top_accepts_unbarred {
                     let (opt_f, rest) = arena.pop_front(q);
                     if let Some(f_idx) = opt_f {
                         flags[f_idx] = true;
@@ -3808,11 +4513,46 @@ fn cond_pre_on_block(
                     } else {
                         scope.pop_owner();
                     }
+                    if is_bar && bar_kind == CondPreBarKind::Require {
+                        scope.maybe_clear_top_comma_sealed();
+                    }
                 }
             }
         }
         _ => {}
     }
+}
+
+#[inline]
+fn cond_pre_needs_can_be_arms(scope: &CondPreScope, do_idx: usize) -> bool {
+    let top_needs = matches!(
+        scope.owners.last(),
+        Some(CondPreOwner::ExpectDo {
+            needs_expr: true,
+            bar_kind: CondPreBarKind::Require,
+            tentative: None,
+            ..
+        })
+    ) || matches!(
+        scope.owners.last(),
+        Some(CondPreOwner::ExpectDo {
+            bar_kind: CondPreBarKind::Require,
+            tentative: Some((pc, _)),
+            ..
+        }) if do_idx == *pc + 1
+    );
+    top_needs
+        || scope.unsat_indices.last().is_some_and(|&a| {
+            matches!(
+                scope.owners[a],
+                CondPreOwner::ExpectDo {
+                    needs_expr: true,
+                    bar_kind: CondPreBarKind::Require,
+                    tentative: None,
+                    ..
+                }
+            )
+        })
 }
 
 /// Single-pass O(N) precomputation over `ctx.tokens` marking every `do` index
@@ -3834,11 +4574,13 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
         follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
         follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
+        handle_with_end: &mut ctx.caches.raw_handle_with_end,
+        bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
     };
 
     let mut flags = vec![false; tokens.len()];
     let mut arena = FmtPendingCondArena::default();
-    let mut scopes: Vec<CondPreScope> = vec![CondPreScope::new(false, false)];
+    let mut scopes: Vec<CondPreScope> = vec![CondPreScope::new(false, false, false)];
 
     let mut i = 0usize;
     while i < tokens.len() {
@@ -3847,6 +4589,21 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
             && tokens[i - 1].end <= tokens[i].start
             && src[tokens[i - 1].end..tokens[i].start].contains('\n')
         {
+            scope.saw_sep_since_surv = true;
+            scope.after_else = false;
+        }
+        if matches!(tokens[i].token, Token::Discard) {
+            let (next_i, saw_sep) = skip_raw_tokens_discard_with_sep_cached(&mut lctx, i);
+            if next_i > i {
+                if saw_sep {
+                    scope.after_else = false;
+                }
+                i = next_i;
+                continue;
+            }
+        }
+        if scope.saw_sep_since_surv {
+            scope.saw_sep_since_surv = false;
             scope.after_else = false;
             if let Some(prev_idx) = scope.last_surv_idx {
                 if !newline_continues_stmt(
@@ -3860,12 +4617,18 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                 ) {
                     scope.truncate_above_handle();
                     scope.prev_is_op = false;
+                    scope.last_surv_idx = None;
+                    scope.last_surv_was_do_open = false;
+                    scope.last_surv_was_after_dot = false;
+                    scope.last_surv_was_curly_entry_lit = false;
                 }
             }
         }
 
         let in_curly = scope.in_curly;
-        let prev_is_dot = i > 0 && matches!(&tokens[i - 1].token, Token::Op(op, _) if op == ".");
+        let prev_is_dot = scope
+            .last_surv_idx
+            .is_some_and(|pi| matches!(&tokens[pi].token, Token::Op(op, _) if op == "."));
         let next_is_field_op = tokens
             .get(i + 1)
             .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
@@ -3877,22 +4640,14 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                 scope.clear_owners();
                 scope.prev_is_op = false;
                 scope.last_surv_idx = None;
+                scope.last_surv_was_curly_entry_lit = false;
             }
-            Token::Discard => {
-                let next_i = skip_raw_tokens_discard_cached(&mut lctx, i);
-                if next_i > i {
-                    let had_sep_after_discard = i + 1 < next_i
-                        && tokens[i].end <= tokens[i + 1].start
-                        && src[tokens[i].end..tokens[i + 1].start].contains('\n');
-                    scope.after_else = was_after_else && !had_sep_after_discard;
-                    i = next_i;
-                    continue;
-                }
-            }
+            Token::Discard => {}
             Token::Open(d) => {
                 scopes.push(CondPreScope::new(
                     matches!(d, Delim::Curly),
                     matches!(d, Delim::DoEnd),
+                    matches!(d, Delim::Square | Delim::Set | Delim::Curly),
                 ));
             }
             Token::Close(_) => {
@@ -3902,31 +4657,26 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                 let p = scopes.last_mut().unwrap();
                 p.on_atom();
                 p.prev_is_op = false;
-                p.record_surv(i, false, false);
+                p.record_surv(tokens, i, false, false);
             }
-            _ if is_do_open_with_curly(tokens, i, in_curly) => {
+            _ if !prev_is_dot && is_do_open_with_curly(tokens, i, in_curly) => {
                 if let Some(&close_idx) = map.get(&i) {
                     if scope.tentative_grammar_do == Some(i) {
                         scope.tentative_grammar_do = None;
                     } else {
                         let is_expr_blk = match scope.owners.last() {
                             Some(&CondPreOwner::ExpectDo {
-                                needs_expr: true, has_expr, prev_is_op, ..
+                                needs_expr: true,
+                                has_expr,
+                                prev_is_op,
+                                ..
                             }) => !has_expr || prev_is_op,
                             _ => scope.owners.is_empty() && scope.prev_is_op,
                         };
                         if !is_expr_blk {
                             let is_bar = raw_tokens_next_is_bar_cached(&mut lctx, i);
                             let can_be_arms = !is_bar
-                                && scope.owners.len() == 1
-                                && matches!(
-                                    scope.owners[0],
-                                    CondPreOwner::ExpectDo {
-                                        bar_kind: CondPreBarKind::Require,
-                                        tentative: Some((pc, _)),
-                                        ..
-                                    } if i == pc + 1
-                                )
+                                && cond_pre_needs_can_be_arms(scope, i)
                                 && raw_block_can_be_match_arms(src, tokens, i, close_idx, map);
                             cond_pre_on_block(
                                 scope,
@@ -3939,29 +4689,36 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                             );
                         }
                     }
-                    scope.record_surv(i, true, false);
-                    scopes.push(CondPreScope::new(false, true));
+                    scope.record_surv(tokens, i, true, false);
+                    scopes.push(CondPreScope::new(false, true, false));
                 } else {
                     scope.clear_owners();
                     scope.prev_is_op = false;
-                    scope.record_surv(i, true, false);
+                    scope.record_surv(tokens, i, true, false);
                 }
             }
-            _ if is_end_close_with_curly(tokens, i, in_curly) => {
+            _ if !prev_is_dot && is_end_close_with_curly(tokens, i, in_curly) => {
                 if scopes.len() > 1 {
                     scopes.pop();
                 }
                 let p = scopes.last_mut().unwrap();
                 p.on_atom();
                 p.prev_is_op = false;
-                p.record_surv(i, false, false);
+                p.record_surv(tokens, i, false, false);
             }
             Token::Op(op, _) => {
-                if op == "=" && matches!(scope.owners.last(), Some(CondPreOwner::BindBeforeEq)) {
+                if op == "="
+                    && matches!(scope.owners.last(), Some(CondPreOwner::BindBeforeEq { .. }))
+                {
                     *scope.owners.last_mut().unwrap() =
                         CondPreOwner::expect(true, CondPreBarKind::Disallow);
+                    scope.non_bar_owner_count += 1;
                 } else if op == "=" && scope.no_unsat_above_handle() {
                     scope.truncate_above_handle();
+                } else if op == "->"
+                    && matches!(scope.owners.last(), Some(CondPreOwner::BindBeforeEq { .. }))
+                {
+                    scope.pop_owner();
                 } else if op == "," {
                     scope.on_comma();
                     if let Some(CondPreOwner::ExpectDo { prev_is_op, .. }) =
@@ -3975,40 +4732,53 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                     *prev_is_op = true;
                 }
                 scope.prev_is_op = true;
-                scope.record_surv(i, false, prev_is_dot);
+                scope.record_surv(tokens, i, false, prev_is_dot);
             }
             Token::Iden(w) if !prev_is_dot && !next_is_field_op => {
                 let is_else_head = scope.is_do_end && was_after_else;
                 match w.as_str() {
                     "cond" => {
-                        let is_cond_bar = i + 1 < tokens.len()
-                            && tokens[i].end <= tokens[i + 1].start
-                            && !src[tokens[i].end..tokens[i + 1].start].contains('\n')
-                            && is_do_open_with_curly(tokens, i + 1, in_curly)
-                            && raw_tokens_next_is_bar_cached(&mut lctx, i + 1);
+                        let (do_idx, had_sep) = next_surv_and_sep(&mut lctx, i + 1);
+                        let is_cond_bar = !had_sep
+                            && do_idx < tokens.len()
+                            && is_do_open_with_curly(tokens, do_idx, in_curly)
+                            && raw_tokens_next_is_bar_cached(&mut lctx, do_idx);
                         if is_cond_bar {
-                            let do_idx = i + 1;
+                            if matches!(
+                                scope.owners.last(),
+                                Some(CondPreOwner::ExpectDo {
+                                    needs_expr: false,
+                                    bar_kind: CondPreBarKind::Require,
+                                    tentative: None,
+                                    ..
+                                })
+                            ) {
+                                scope.on_atom();
+                                scope.prev_is_op = false;
+                                scope.record_surv(tokens, i, false, false);
+                                i += 1;
+                                continue;
+                            }
                             let close_idx = map.get(&do_idx).copied().unwrap_or(do_idx);
-                            if let Some(CondPreOwner::ExpectDo {
-                                bar_kind: CondPreBarKind::Require | CondPreBarKind::Optional,
-                                has_expr,
-                                prev_is_op,
-                                tentative: t @ None,
-                                ..
-                            }) = scope.owners.last_mut()
-                            {
-                                *has_expr = true;
-                                *prev_is_op = false;
-                                *t = Some((close_idx, arena.singleton(Some(do_idx))));
-                                scope.unsat_indices.pop();
-                                cond_pre_merge_top(&mut scope.owners, &mut arena);
+                            if matches!(
+                                scope.owners.last(),
+                                Some(CondPreOwner::ExpectDo {
+                                    needs_expr: true,
+                                    bar_kind: CondPreBarKind::Require | CondPreBarKind::Optional,
+                                    tentative: None,
+                                    ..
+                                })
+                            ) {
+                                let range = arena.singleton(Some(do_idx));
+                                scope.mark_top_tentative(close_idx, range);
+                                cond_pre_merge_top(scope, &mut arena);
                             } else {
                                 flags[do_idx] = true;
                             }
                             scope.prev_is_op = false;
-                            scope.record_surv(do_idx, true, false);
-                            scopes.push(CondPreScope::new(false, true));
-                            i += 2;
+                            scope.record_surv(tokens, do_idx, true, false);
+                            scopes.push(CondPreScope::new(false, true, false));
+                            i = do_idx + 1;
                             continue;
                         }
                         scope.on_atom();
@@ -4026,11 +4796,9 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                         scope.prev_is_op = true;
                     }
                     "with" => {
-                        if let Some(pos) = scope.handle_stack.pop() {
-                            scope.owners.truncate(pos + 1);
-                            while scope.unsat_indices.last().is_some_and(|&u| u > pos) {
-                                scope.unsat_indices.pop();
-                            }
+                        if let Some(pos) = scope.handle_stack.last().copied() {
+                            scope.truncate_owners(pos + 1);
+                            scope.handle_stack.pop();
                             *scope.owners.last_mut().unwrap() =
                                 CondPreOwner::expect(false, CondPreBarKind::Require);
                         } else if scope.no_unsat_above_handle() {
@@ -4040,15 +4808,84 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                     }
                     "if-let" | "when-match" => {
                         if !is_else_head {
-                            scope.push_owner(CondPreOwner::BindBeforeEq);
+                            let next_disqualifies = matches!(
+                                tokens.get(i + 1).map(|t| &t.token),
+                                Some(Token::Op(op, _)) if op == "," || op == "->"
+                            );
+                            let prev_allows = !next_disqualifies
+                                && (!scope.hard_comma
+                                    || (scope.last_surv_idx.is_none()
+                                        || scope.last_surv_was_do_open
+                                        || scope.last_surv_idx.is_some_and(|p| {
+                                            !scope.last_surv_was_after_dot
+                                                && match &tokens[p].token {
+                                                    Token::Op(op, _) => matches!(
+                                                        op.as_str(),
+                                                        "=" | ":="
+                                                            | "->"
+                                                            | "=>"
+                                                            | "::"
+                                                            | ","
+                                                            | ".."
+                                                            | "|>"
+                                                            | "|?>"
+                                                    ),
+                                                    Token::Iden(kw) => matches!(
+                                                        kw.as_str(),
+                                                        "do" | "else"
+                                                            | "defer"
+                                                            | "if"
+                                                            | "match"
+                                                            | "where"
+                                                    ),
+                                                    Token::Lit(_) => {
+                                                        scope.last_surv_was_curly_entry_lit
+                                                    }
+                                                    _ => false,
+                                                }
+                                        })));
+                            if prev_allows {
+                                scope.push_owner(CondPreOwner::BindBeforeEq {
+                                    kw_idx: i,
+                                    in_guard: false,
+                                });
+                            }
                         }
                         scope.prev_is_op = true;
                     }
                     "if" => {
-                        if !is_else_head
-                            && !matches!(scope.owners.last(), Some(CondPreOwner::BindBeforeEq))
-                        {
-                            scope.push_owner(CondPreOwner::expect(true, CondPreBarKind::Disallow));
+                        if !is_else_head {
+                            if let Some(CondPreOwner::BindBeforeEq {
+                                kw_idx,
+                                ref mut in_guard,
+                            }) = scope.owners.last_mut()
+                            {
+                                if i > *kw_idx + 1 {
+                                    *in_guard = true;
+                                }
+                            } else {
+                                scope.push_owner(CondPreOwner::expect(
+                                    true,
+                                    CondPreBarKind::Disallow,
+                                ));
+                            }
+                        }
+                        scope.prev_is_op = true;
+                    }
+                    "where" => {
+                        match scope.owners.last_mut() {
+                            Some(CondPreOwner::BindBeforeEq {
+                                kw_idx,
+                                ref mut in_guard,
+                            }) => {
+                                if i > *kw_idx + 1 {
+                                    *in_guard = true;
+                                }
+                            }
+                            Some(CondPreOwner::ExpectDo { prev_is_op, .. }) => {
+                                *prev_is_op = true;
+                            }
+                            _ => {}
                         }
                         scope.prev_is_op = true;
                     }
@@ -4077,20 +4914,19 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                                 })
                             });
                         if let Some((g, close_idx)) = eligible_pair {
-                            if let Some(CondPreOwner::ExpectDo {
-                                needs_expr: true,
-                                bar_kind: CondPreBarKind::Disallow | CondPreBarKind::Optional,
-                                has_expr,
-                                prev_is_op,
-                                tentative: t @ None,
-                            }) = scope.owners.last_mut()
-                            {
-                                *has_expr = true;
-                                *prev_is_op = false;
-                                *t = Some((close_idx, arena.singleton(None)));
-                                scope.unsat_indices.pop();
+                            if matches!(
+                                scope.owners.last(),
+                                Some(CondPreOwner::ExpectDo {
+                                    needs_expr: true,
+                                    bar_kind: CondPreBarKind::Disallow | CondPreBarKind::Optional,
+                                    tentative: None,
+                                    ..
+                                })
+                            ) {
+                                let range = arena.singleton(None);
+                                scope.mark_top_tentative(close_idx, range);
                                 scope.tentative_grammar_do = Some(g);
-                                cond_pre_merge_top(&mut scope.owners, &mut arena);
+                                cond_pre_merge_top(scope, &mut arena);
                                 scope.prev_is_op = false;
                             } else {
                                 scope.push_owner(CondPreOwner::expect(
@@ -4109,7 +4945,7 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                         scope.prev_is_op = true;
                     }
                     "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise"
-                    | "warn" | "where" => {
+                    | "warn" => {
                         if let Some(CondPreOwner::ExpectDo { prev_is_op, .. }) =
                             scope.owners.last_mut()
                         {
@@ -4122,12 +4958,12 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                         scope.prev_is_op = false;
                     }
                 }
-                scope.record_surv(i, false, false);
+                scope.record_surv(tokens, i, false, false);
             }
             _ => {
                 scope.on_atom();
                 scope.prev_is_op = false;
-                scope.record_surv(i, false, prev_is_dot);
+                scope.record_surv(tokens, i, false, prev_is_dot);
             }
         }
         i += 1;
@@ -4136,7 +4972,11 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
     flags
 }
 
-fn consume_do_owner(stack: &mut FmtDoOwnerStack) -> BlockKind {
+fn consume_do_owner(
+    ctx: &mut FmtScanCtx<'_>,
+    do_idx: usize,
+    stack: &mut FmtDoOwnerStack,
+) -> BlockKind {
     match stack.owners.last().copied() {
         Some(FmtDoOwner::ImmediateMatch) => {
             stack.owners.pop();
@@ -4147,8 +4987,22 @@ fn consume_do_owner(stack: &mut FmtDoOwnerStack) -> BlockKind {
             prev_is_op,
         }) => {
             if has_expr && !prev_is_op {
-                stack.owners.pop();
-                BlockKind::Match
+                let is_bar = raw_tokens_next_is_bar(ctx.src, ctx.tokens, do_idx, &mut ctx.caches);
+                let can_be_arms = if is_bar {
+                    true
+                } else {
+                    ctx.caches.ensure_open_to_close(ctx.src, ctx.tokens);
+                    let map = ctx.caches.open_to_close.as_ref().unwrap();
+                    map.get(&do_idx).is_none_or(|&c| {
+                        raw_block_can_be_match_arms(ctx.src, ctx.tokens, do_idx, c, map)
+                    })
+                };
+                if can_be_arms {
+                    stack.owners.pop();
+                    BlockKind::Match
+                } else {
+                    BlockKind::Normal
+                }
             } else {
                 BlockKind::Normal
             }
@@ -4157,13 +5011,21 @@ fn consume_do_owner(stack: &mut FmtDoOwnerStack) -> BlockKind {
             needs_expr,
             has_expr,
             prev_is_op,
+            is_optional_pipe,
         }) => {
             if !needs_expr || (has_expr && !prev_is_op) {
                 stack.owners.pop();
+                if is_optional_pipe
+                    && raw_tokens_next_is_bar(ctx.src, ctx.tokens, do_idx, &mut ctx.caches)
+                {
+                    return BlockKind::Match;
+                }
             }
             BlockKind::Normal
         }
-        Some(FmtDoOwner::HandleBeforeWith | FmtDoOwner::BindBeforeEq) | None => BlockKind::Normal,
+        Some(FmtDoOwner::HandleBeforeWith | FmtDoOwner::BindBeforeEq { .. }) | None => {
+            BlockKind::Normal
+        }
     }
 }
 
@@ -4200,6 +5062,8 @@ fn skip_raw_discards_with_caches(
         follow_from_clean: &mut caches.raw_follow_from_clean,
         follow_hard_false: &mut caches.raw_follow_hard_false,
         delim_end: &mut caches.raw_delim_end,
+        handle_with_end: &mut caches.raw_handle_with_end,
+        bind_eq_end: &mut caches.raw_bind_eq_end,
     };
     skip_raw_discards_with_lctx(&mut lctx, pos, limit)
 }
@@ -4325,6 +5189,8 @@ fn trailing_eol_semi_is_semantic_for(
             follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
             follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
             delim_end: &mut ctx.caches.raw_delim_end,
+            handle_with_end: &mut ctx.caches.raw_handle_with_end,
+            bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
         };
         let mut has_top_eq = false;
         let mut j = after_colon;
@@ -4396,6 +5262,8 @@ fn trailing_eol_semi_is_semantic_for(
         follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
         follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
+        handle_with_end: &mut ctx.caches.raw_handle_with_end,
+        bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
     };
     let mut j = after_head;
     let mut saw_param_tok = false;
@@ -4490,14 +5358,27 @@ fn should_keep_semi(
     (false, tokens.len())
 }
 
-fn recited_multi_clause_bar_with_lctx(
+#[inline]
+fn merge_multi_recite_dep(src: &str, a: MultiReciteDep, b: MultiReciteDep) -> MultiReciteDep {
+    match (a, b) {
+        (MultiReciteDep::None, x) | (x, MultiReciteDep::None) => x,
+        (MultiReciteDep::One(sa), MultiReciteDep::One(sb))
+            if src[sa.0..sa.1] == src[sb.0..sb.1] =>
+        {
+            MultiReciteDep::One(sa)
+        }
+        _ => MultiReciteDep::Mixed,
+    }
+}
+
+fn any_recited_clause_bar_with_lctx(
     lctx: &mut RawLookaheadCtx<'_>,
     idx: usize,
-    name: &str,
-) -> Option<usize> {
-    if !matches!(&lctx.tokens.get(idx)?.token, Token::Iden(w) if w == name) {
+) -> Option<((usize, usize), usize)> {
+    if !matches!(lctx.tokens.get(idx)?.token, Token::Iden(_)) {
         return None;
     }
+    let name_span = (lctx.tokens[idx].start, lctx.tokens[idx].end);
     let mut prev_end = lctx.tokens[idx].end;
     let mut p = idx + 1;
     while p < lctx.tokens.len() && matches!(lctx.tokens[p].token, Token::Discard) {
@@ -4518,10 +5399,19 @@ fn recited_multi_clause_bar_with_lctx(
         && !lctx.src[prev_end..lctx.tokens[p].start].contains('\n')
         && matches!(&lctx.tokens[p].token, Token::Op(op, _) if op == "|")
     {
-        Some(p)
+        Some((name_span, p))
     } else {
         None
     }
+}
+
+fn recited_multi_clause_bar_with_lctx(
+    lctx: &mut RawLookaheadCtx<'_>,
+    idx: usize,
+    name: &str,
+) -> Option<usize> {
+    let (sp, bar_idx) = any_recited_clause_bar_with_lctx(lctx, idx)?;
+    (&lctx.src[sp.0..sp.1] == name).then_some(bar_idx)
 }
 
 fn is_recited_multi_clause_start(ctx: &mut FmtScanCtx<'_>, idx: usize, name: &str) -> bool {
@@ -4536,8 +5426,70 @@ fn is_recited_multi_clause_start(ctx: &mut FmtScanCtx<'_>, idx: usize, name: &st
         follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
         follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
+        handle_with_end: &mut ctx.caches.raw_handle_with_end,
+        bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
     };
     recited_multi_clause_bar_with_lctx(&mut lctx, idx, name).is_some()
+}
+
+fn commit_multi_recite_cache(
+    src: &str,
+    name: &str,
+    enclosing_in_curly: bool,
+    visited: Vec<(usize, MultiReciteDep)>,
+    mut acc_dep: MultiReciteDep,
+    res: bool,
+    caches: &mut ScanCaches,
+) {
+    for (vi, c_dep) in visited.into_iter().rev() {
+        acc_dep = merge_multi_recite_dep(src, acc_dep, c_dep);
+        let key = (vi, enclosing_in_curly);
+        match acc_dep {
+            MultiReciteDep::None => {
+                caches.raw_multi_recite.insert(key, MultiReciteEntry::Any(res));
+            }
+            MultiReciteDep::One(sp) => {
+                let is_match = &src[sp.0..sp.1] == name;
+                match caches.raw_multi_recite.get_mut(&key) {
+                    Some(MultiReciteEntry::Any(_)) => {}
+                    Some(MultiReciteEntry::Except {
+                        name_span,
+                        other_res,
+                        match_res,
+                    }) if src[name_span.0..name_span.1] == src[sp.0..sp.1] => {
+                        if is_match {
+                            *match_res = Some(res);
+                        } else {
+                            *other_res = Some(res);
+                        }
+                    }
+                    _ => {
+                        let entry = if is_match {
+                            MultiReciteEntry::Except {
+                                name_span: sp,
+                                other_res: None,
+                                match_res: Some(res),
+                            }
+                        } else {
+                            MultiReciteEntry::Except {
+                                name_span: sp,
+                                other_res: Some(res),
+                                match_res: None,
+                            }
+                        };
+                        caches.raw_multi_recite.insert(key, entry);
+                    }
+                }
+            }
+            MultiReciteDep::Mixed => {
+                caches
+                    .raw_multi_recite_named
+                    .entry(key)
+                    .or_default()
+                    .insert(name.to_string(), res);
+            }
+        }
+    }
 }
 
 /// Checks whether a multi-line `name :: multi` block starting its first clause
@@ -4552,181 +5504,279 @@ fn multi_block_allows_recite(
     caches: &mut ScanCaches,
 ) -> bool {
     caches.ensure_open_to_close(src, tokens);
-    let map = caches.open_to_close.as_ref().unwrap();
-    let mut lctx = RawLookaheadCtx {
-        src,
-        tokens,
-        open_to_close: Some(map),
-        discard_end: &mut caches.raw_discard_end,
-        next_is_bar: &mut caches.raw_next_is_bar,
-        do_block_end: &mut caches.raw_do_block_end,
-        following_do: &mut caches.raw_following_do,
-        follow_from_clean: &mut caches.raw_follow_from_clean,
-        follow_hard_false: &mut caches.raw_follow_hard_false,
-        delim_end: &mut caches.raw_delim_end,
-    };
-    let mut i = first_clause_idx;
-    while i < tokens.len() {
-        i = skip_raw_discards_with_lctx(&mut lctx, i, tokens.len());
-        if i >= tokens.len() {
-            break;
-        }
-        let starts_bar = matches!(&tokens[i].token, Token::Op(op, _) if op == "|");
-        let recited_bar = if starts_bar {
-            None
-        } else {
-            recited_multi_clause_bar_with_lctx(&mut lctx, i, name)
+    let mut visited: Vec<(usize, MultiReciteDep)> = Vec::new();
+    let (res, tail_dep) = {
+        let map = caches.open_to_close.as_ref().unwrap();
+        let mut lctx = RawLookaheadCtx {
+            src,
+            tokens,
+            open_to_close: Some(map),
+            discard_end: &mut caches.raw_discard_end,
+            next_is_bar: &mut caches.raw_next_is_bar,
+            do_block_end: &mut caches.raw_do_block_end,
+            following_do: &mut caches.raw_following_do,
+            follow_from_clean: &mut caches.raw_follow_from_clean,
+            follow_hard_false: &mut caches.raw_follow_hard_false,
+            delim_end: &mut caches.raw_delim_end,
+            handle_with_end: &mut caches.raw_handle_with_end,
+            bind_eq_end: &mut caches.raw_bind_eq_end,
         };
-        if !starts_bar && recited_bar.is_none() {
-            break;
-        }
-        let mut saw_arrow = false;
-        let mut saw_bar_after_arrow = false;
-        let mut j = if let Some(b) = recited_bar { b + 1 } else { i + 1 };
-        let mut prev_surv = j.saturating_sub(1);
-        let mut prev_surv_was_after_dot = false;
-        while j < tokens.len() {
-            if tokens[j - 1].end <= tokens[j].start
-                && src[tokens[j - 1].end..tokens[j].start].contains('\n')
-            {
+        let mut i = first_clause_idx;
+        let mut res = true;
+        let mut tail_dep = MultiReciteDep::None;
+        'clauses: while i < tokens.len() {
+            i = skip_raw_discards_with_lctx(&mut lctx, i, tokens.len());
+            if i >= tokens.len() {
                 break;
             }
-            match &tokens[j].token {
-                Token::Discard => {
+            let key = (i, enclosing_in_curly);
+            if let Some(entry) = caches.raw_multi_recite.get(&key) {
+                match *entry {
+                    MultiReciteEntry::Any(r) => {
+                        res = r;
+                        tail_dep = MultiReciteDep::None;
+                        break;
+                    }
+                    MultiReciteEntry::Except {
+                        name_span,
+                        other_res,
+                        match_res,
+                    } => {
+                        let cached_r = if &src[name_span.0..name_span.1] == name {
+                            match_res
+                        } else {
+                            other_res
+                        };
+                        if let Some(r) = cached_r {
+                            res = r;
+                            tail_dep = MultiReciteDep::One(name_span);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(&r) = caches
+                .raw_multi_recite_named
+                .get(&key)
+                .and_then(|m| m.get(name))
+            {
+                res = r;
+                tail_dep = MultiReciteDep::Mixed;
+                break;
+            }
+            let clause_start = i;
+            let mut clause_dep = MultiReciteDep::None;
+            let starts_bar = matches!(&tokens[i].token, Token::Op(op, _) if op == "|");
+            let recited_bar = if starts_bar {
+                None
+            } else if let Some((sp, bar_idx)) = any_recited_clause_bar_with_lctx(&mut lctx, i) {
+                clause_dep = merge_multi_recite_dep(src, clause_dep, MultiReciteDep::One(sp));
+                (&src[sp.0..sp.1] == name).then_some(bar_idx)
+            } else {
+                None
+            };
+            if !starts_bar && recited_bar.is_none() {
+                visited.push((clause_start, clause_dep));
+                break;
+            }
+            let mut saw_arrow = false;
+            let mut saw_bar_after_arrow = false;
+            let mut j = if let Some(b) = recited_bar { b + 1 } else { i + 1 };
+            let mut prev_surv = j.saturating_sub(1);
+            let mut prev_surv_was_after_dot = false;
+            while j < tokens.len() {
+                if tokens[j - 1].end <= tokens[j].start
+                    && src[tokens[j - 1].end..tokens[j].start].contains('\n')
+                {
+                    break;
+                }
+                if matches!(tokens[j].token, Token::Discard) {
                     let next_j = skip_raw_discards_with_lctx(&mut lctx, j, tokens.len());
                     j = if next_j > j { next_j } else { j + 1 };
                     continue;
                 }
-                Token::Semi | Token::Close(_) => return true,
-                Token::Open(_) => {
-                    if let Some(&close_idx) = map.get(&j) {
-                        prev_surv = close_idx;
-                        prev_surv_was_after_dot = false;
-                        j = close_idx + 1;
-                        continue;
-                    }
-                    return false;
-                }
-                _ if is_do_open_with_curly(tokens, j, enclosing_in_curly) => {
-                    if let Some(&close_idx) = map.get(&j) {
-                        prev_surv = close_idx;
-                        prev_surv_was_after_dot = false;
-                        j = close_idx + 1;
-                        continue;
-                    }
-                    return false;
-                }
-                _ if is_end_close_with_curly(tokens, j, enclosing_in_curly) => return true,
-                Token::Op(op, _) if op == "->" => {
-                    if saw_bar_after_arrow {
-                        return false;
-                    }
-                    saw_arrow = true;
-                    prev_surv_was_after_dot = false;
-                    prev_surv = j;
-                }
-                Token::Op(op, _) if op == "|" && saw_arrow => {
-                    saw_bar_after_arrow = true;
-                    prev_surv_was_after_dot = false;
-                    prev_surv = j;
-                }
-                _ => {
-                    prev_surv_was_after_dot =
-                        matches!(&tokens[prev_surv].token, Token::Op(op, _) if op == ".");
-                    prev_surv = j;
-                }
-            }
-            j += 1;
-        }
-        // Advance past any continuation lines belonging to this arm body,
-        // rejecting top-level `| ... ->` secondary arms on continuation lines.
-        while j < tokens.len() {
-            j = skip_raw_discards_with_lctx(&mut lctx, j, tokens.len());
-            if j >= tokens.len() {
-                return true;
-            }
-            if matches!(tokens[j].token, Token::Semi) {
-                return true;
-            }
-            if matches!(&tokens[j].token, Token::Op(op, _) if op == "|")
-                || recited_multi_clause_bar_with_lctx(&mut lctx, j, name).is_some()
-            {
-                break;
-            }
-            let next_after_j = skip_raw_discards_with_lctx(&mut lctx, j + 1, tokens.len());
-            let is_cont = newline_continues_stmt(
-                &tokens[prev_surv],
-                false,
-                prev_surv_was_after_dot,
-                &tokens[j],
-                tokens.get(next_after_j),
-                enclosing_in_curly,
-                false,
-            );
-            if !is_cont {
-                return true;
-            }
-            // Scan through this continuation line, checking for additional arms.
-            let mut k = j;
-            while k < tokens.len() {
-                if k > j
-                    && tokens[k - 1].end <= tokens[k].start
-                    && src[tokens[k - 1].end..tokens[k].start].contains('\n')
-                {
-                    break;
-                }
-                match &tokens[k].token {
-                    Token::Discard => {
-                        let next_k = skip_raw_discards_with_lctx(&mut lctx, k, tokens.len());
-                        k = if next_k > k { next_k } else { k + 1 };
-                        continue;
+                let prev_surv_is_dot =
+                    matches!(&tokens[prev_surv].token, Token::Op(op, _) if op == ".");
+                match &tokens[j].token {
+                    Token::Semi | Token::Close(_) => {
+                        visited.push((clause_start, clause_dep));
+                        break 'clauses;
                     }
                     Token::Open(_) => {
-                        if let Some(&close_idx) = map.get(&k) {
+                        if let Some(&close_idx) = map.get(&j) {
                             prev_surv = close_idx;
                             prev_surv_was_after_dot = false;
-                            k = close_idx + 1;
+                            j = close_idx + 1;
                             continue;
                         }
-                        return false;
+                        visited.push((clause_start, clause_dep));
+                        res = false;
+                        break 'clauses;
                     }
-                    _ if is_do_open_with_curly(tokens, k, enclosing_in_curly) => {
-                        if let Some(&close_idx) = map.get(&k) {
+                    _ if !prev_surv_is_dot
+                        && is_do_open_with_curly(tokens, j, enclosing_in_curly) =>
+                    {
+                        if let Some(&close_idx) = map.get(&j) {
                             prev_surv = close_idx;
                             prev_surv_was_after_dot = false;
-                            k = close_idx + 1;
+                            j = close_idx + 1;
                             continue;
                         }
-                        return false;
+                        visited.push((clause_start, clause_dep));
+                        res = false;
+                        break 'clauses;
                     }
-                    Token::Semi | Token::Close(_) => return true,
-                    _ if is_end_close_with_curly(tokens, k, enclosing_in_curly) => return true,
+                    _ if !prev_surv_is_dot
+                        && is_end_close_with_curly(tokens, j, enclosing_in_curly) =>
+                    {
+                        visited.push((clause_start, clause_dep));
+                        break 'clauses;
+                    }
                     Token::Op(op, _) if op == "->" => {
                         if saw_bar_after_arrow {
-                            return false;
+                            visited.push((clause_start, clause_dep));
+                            res = false;
+                            break 'clauses;
                         }
                         saw_arrow = true;
                         prev_surv_was_after_dot = false;
-                        prev_surv = k;
+                        prev_surv = j;
                     }
                     Token::Op(op, _) if op == "|" && saw_arrow => {
                         saw_bar_after_arrow = true;
                         prev_surv_was_after_dot = false;
-                        prev_surv = k;
+                        prev_surv = j;
                     }
                     _ => {
-                        prev_surv_was_after_dot =
-                            matches!(&tokens[prev_surv].token, Token::Op(op, _) if op == ".");
-                        prev_surv = k;
+                        prev_surv_was_after_dot = prev_surv_is_dot;
+                        prev_surv = j;
                     }
                 }
-                k += 1;
+                j += 1;
             }
-            j = k;
+            // Advance past any continuation lines belonging to this arm body,
+            // rejecting top-level `| ... ->` secondary arms on continuation lines.
+            while j < tokens.len() {
+                j = skip_raw_discards_with_lctx(&mut lctx, j, tokens.len());
+                if j >= tokens.len() || matches!(tokens[j].token, Token::Semi) {
+                    visited.push((clause_start, clause_dep));
+                    break 'clauses;
+                }
+                let is_next_clause = if matches!(&tokens[j].token, Token::Op(op, _) if op == "|") {
+                    true
+                } else if let Some((sp, _)) = any_recited_clause_bar_with_lctx(&mut lctx, j) {
+                    clause_dep = merge_multi_recite_dep(src, clause_dep, MultiReciteDep::One(sp));
+                    &src[sp.0..sp.1] == name
+                } else {
+                    false
+                };
+                if is_next_clause {
+                    break;
+                }
+                let next_after_j = skip_raw_discards_with_lctx(&mut lctx, j + 1, tokens.len());
+                let is_cont = newline_continues_stmt(
+                    &tokens[prev_surv],
+                    false,
+                    prev_surv_was_after_dot,
+                    &tokens[j],
+                    tokens.get(next_after_j),
+                    enclosing_in_curly,
+                    false,
+                );
+                if !is_cont {
+                    visited.push((clause_start, clause_dep));
+                    break 'clauses;
+                }
+                // Scan through this continuation line, checking for additional arms.
+                let mut k = j;
+                while k < tokens.len() {
+                    if k > j
+                        && tokens[k - 1].end <= tokens[k].start
+                        && src[tokens[k - 1].end..tokens[k].start].contains('\n')
+                    {
+                        break;
+                    }
+                    if matches!(tokens[k].token, Token::Discard) {
+                        let next_k = skip_raw_discards_with_lctx(&mut lctx, k, tokens.len());
+                        k = if next_k > k { next_k } else { k + 1 };
+                        continue;
+                    }
+                    let prev_surv_is_dot =
+                        matches!(&tokens[prev_surv].token, Token::Op(op, _) if op == ".");
+                    match &tokens[k].token {
+                        Token::Open(_) => {
+                            if let Some(&close_idx) = map.get(&k) {
+                                prev_surv = close_idx;
+                                prev_surv_was_after_dot = false;
+                                k = close_idx + 1;
+                                continue;
+                            }
+                            visited.push((clause_start, clause_dep));
+                            res = false;
+                            break 'clauses;
+                        }
+                        _ if !prev_surv_is_dot
+                            && is_do_open_with_curly(tokens, k, enclosing_in_curly) =>
+                        {
+                            if let Some(&close_idx) = map.get(&k) {
+                                prev_surv = close_idx;
+                                prev_surv_was_after_dot = false;
+                                k = close_idx + 1;
+                                continue;
+                            }
+                            visited.push((clause_start, clause_dep));
+                            res = false;
+                            break 'clauses;
+                        }
+                        Token::Semi | Token::Close(_) => {
+                            visited.push((clause_start, clause_dep));
+                            break 'clauses;
+                        }
+                        _ if !prev_surv_is_dot
+                            && is_end_close_with_curly(tokens, k, enclosing_in_curly) =>
+                        {
+                            visited.push((clause_start, clause_dep));
+                            break 'clauses;
+                        }
+                        Token::Op(op, _) if op == "->" => {
+                            if saw_bar_after_arrow {
+                                visited.push((clause_start, clause_dep));
+                                res = false;
+                                break 'clauses;
+                            }
+                            saw_arrow = true;
+                            prev_surv_was_after_dot = false;
+                            prev_surv = k;
+                        }
+                        Token::Op(op, _) if op == "|" && saw_arrow => {
+                            saw_bar_after_arrow = true;
+                            prev_surv_was_after_dot = false;
+                            prev_surv = k;
+                        }
+                        _ => {
+                            prev_surv_was_after_dot = prev_surv_is_dot;
+                            prev_surv = k;
+                        }
+                    }
+                    k += 1;
+                }
+                j = k;
+            }
+            visited.push((clause_start, clause_dep));
+            i = j;
         }
-        i = j;
-    }
-    true
+        (res, tail_dep)
+    };
+    commit_multi_recite_cache(
+        src,
+        name,
+        enclosing_in_curly,
+        visited,
+        tail_dep,
+        res,
+        caches,
+    );
+    res
 }
 
 fn detect_multi_header<'a>(
@@ -4790,6 +5840,8 @@ fn detect_multi_header<'a>(
             follow_from_clean: &mut caches.raw_follow_from_clean,
             follow_hard_false: &mut caches.raw_follow_hard_false,
             delim_end: &mut caches.raw_delim_end,
+            handle_with_end: &mut caches.raw_handle_with_end,
+            bind_eq_end: &mut caches.raw_bind_eq_end,
         };
         recited_multi_clause_bar_with_lctx(&mut lctx, k, name).is_some()
     };
@@ -4933,13 +5985,15 @@ fn count_leading_closes(
     tokens: &[RawToken<'_>],
     idx: usize,
     delim_stack: &[OpenDelim],
+    first_prev_is_dot: bool,
 ) -> usize {
     let mut count = 0;
     let mut i = idx;
     let mut sim_depth = delim_stack.len();
     while i < tokens.len()
         && (matches!(tokens[i].token, Token::Close(_))
-            || is_end_close_token(tokens, i, &delim_stack[..sim_depth]))
+            || (!(i == idx && first_prev_is_dot)
+                && is_end_close_token(tokens, i, &delim_stack[..sim_depth])))
     {
         count += 1;
         sim_depth = sim_depth.saturating_sub(1);

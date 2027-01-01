@@ -1708,7 +1708,10 @@ impl Lexer {
             }
             Token::Iden(kw) => {
                 !frame.last_non_sep_was_after_dot
-                    && matches!(kw.as_str(), "do" | "else" | "defer" | "if" | "match")
+                    && matches!(
+                        kw.as_str(),
+                        "do" | "else" | "defer" | "if" | "match" | "where"
+                    )
             }
             Token::Lit(_) => frame.last_brace_key_lit_idx == Some(idx),
             _ => false,
