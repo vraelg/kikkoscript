@@ -2,7 +2,10 @@ mod atoms;
 mod control;
 mod decls;
 
-pub(crate) use control::split_arm_ranges_with_cond_bind;
+pub(crate) use control::{
+    block_can_be_match_arms, find_owner_block, has_newline_between_spans,
+    split_arm_ranges_with_cond_bind,
+};
 pub(crate) use decls::validate_grammar_flag_set;
 
 use crate::{
@@ -217,7 +220,16 @@ impl PlaceholderFnCtx {
 }
 
 type StandaloneSigRunKey = (usize, usize, SpanKey);
-type MatchOwnerCacheKey = (u64, usize, usize);
+pub(crate) type OwnerBlockCacheKey = (u64, usize, usize, bool);
+
+/// Per-pass memoization for `find_owner_block`, pairing exact slice-length
+/// entries with prefix-invariant definitively closed owner entries
+/// (`(slice_id, start, outer_is_match) -> found` valid whenever `found < trees.len()`).
+#[derive(Debug, Default)]
+pub(crate) struct OwnerBlockCache {
+    pub(crate) full: HashMap<OwnerBlockCacheKey, Option<usize>>,
+    pub(crate) definite: HashMap<(u64, usize, bool), usize>,
+}
 
 #[derive(Debug, Clone)]
 struct StandaloneSigRunState {
@@ -279,10 +291,14 @@ pub struct Parser {
     /// `name :: ...` lookahead, `multi` conflict checks, and trailing-`;` probes
     /// O(N) total across the block even when nested blocks are parsed.
     standalone_sig_run_cache: HashMap<StandaloneSigRunKey, StandaloneSigRunState>,
-    /// Memoized `match` arms block resolution keyed by
-    /// `(cur_slice_id, slice_len, scrut_start)` with zero raw pointers, covering
-    /// both source slices and macro-expanded slices in O(N).
-    match_owner_cache: HashMap<MatchOwnerCacheKey, Option<usize>>,
+    /// Memoized `if` and `match` owner block resolution keyed by
+    /// `(cur_slice_id, slice_len, start, outer_is_match)` (plus prefix-invariant
+    /// definite resolutions) with zero raw pointers, covering both source slices
+    /// and macro-expanded slices in O(N).
+    owner_block_cache: OwnerBlockCache,
+    /// Per-slice memoization of `block_is_eligible_grammar_body` keyed by
+    /// `(cur_slice_id, blk_idx)` so each block is scanned at most once per slice.
+    grammar_body_eligible_cache: HashMap<(u64, usize), bool>,
     /// Next monotonic slice scope identifier allocated by `with_slice_scope`.
     next_slice_id: u64,
     /// Active slice scope identifier for the current expression slice.
@@ -471,7 +487,8 @@ impl Parser {
             schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
             standalone_sig_valid_cache: HashMap::new(),
             standalone_sig_run_cache: HashMap::new(),
-            match_owner_cache: HashMap::new(),
+            owner_block_cache: OwnerBlockCache::default(),
+            grammar_body_eligible_cache: HashMap::new(),
             next_slice_id: 1,
             cur_slice_id: 0,
         };
@@ -619,10 +636,13 @@ impl Parser {
     /// `trees[start]` is `TokenTree::Iden("grammar")`) and returns the index of
     /// the body `TokenTree::Block` when that block is eligible as a grammar body
     /// (does not start with `|`, has no top-level `else`, and is not a barless
-    /// match-arms block).
-    pub(super) fn grammar_header_block_idx(
+    /// match-arms block), memoizing block eligibility per `(slice_id, blk_idx)`
+    /// when `grammar_cache` is provided.
+    pub(super) fn grammar_header_block_idx_cached(
         trees: &[Spanned<TokenTree>],
         start: usize,
+        slice_id: u64,
+        grammar_cache: Option<&mut HashMap<(u64, usize), bool>>,
     ) -> Option<usize> {
         let after_kw = start + 1;
         let blk_idx = if matches!(
@@ -641,7 +661,25 @@ impl Parser {
         } else {
             return None;
         };
-        control::block_is_eligible_grammar_body(&trees[blk_idx].item).then_some(blk_idx)
+        let eligible = if let Some(cache) = grammar_cache {
+            *cache
+                .entry((slice_id, blk_idx))
+                .or_insert_with(|| control::block_is_eligible_grammar_body(&trees[blk_idx].item))
+        } else {
+            control::block_is_eligible_grammar_body(&trees[blk_idx].item)
+        };
+        eligible.then_some(blk_idx)
+    }
+
+    #[inline(never)]
+    fn is_grammar_header_at(&mut self, trees: &[Spanned<TokenTree>], idx: usize) -> bool {
+        Self::grammar_header_block_idx_cached(
+            trees,
+            idx,
+            self.cur_slice_id,
+            Some(&mut self.grammar_body_eligible_cache),
+        )
+        .is_some()
     }
 
     /// Recognizes `actions <Name> for <seg>[.<seg>]* <Block>` starting at
@@ -2265,7 +2303,8 @@ impl Parser {
             schema_budget: MAX_GRAMMAR_SCHEMA_BUDGET,
             standalone_sig_valid_cache: HashMap::new(),
             standalone_sig_run_cache: HashMap::new(),
-            match_owner_cache: HashMap::new(),
+            owner_block_cache: OwnerBlockCache::default(),
+            grammar_body_eligible_cache: HashMap::new(),
             next_slice_id: 1,
             cur_slice_id: 0,
         };
@@ -4095,7 +4134,7 @@ impl Parser {
             && !self.in_pattern
             && iden == "grammar"
             && Self::cur_allows_grammar_header(cur)
-            && Self::grammar_header_block_idx(cur.trees, cur.idx).is_some()
+            && self.is_grammar_header_at(cur.trees, cur.idx)
         {
             self.parse_grammar(cur)
         } else if !self.in_type_expr

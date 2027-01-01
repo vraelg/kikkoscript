@@ -10,9 +10,10 @@ use crate::{
     compat::*,
     compiler::{lex::Lexer, read::Reader, syntax::Syntax},
     construct::token::{
-        follow_owners_on_atom, follow_owners_on_do, follow_owners_on_group_complete,
-        follow_owners_on_op, follow_owners_on_word, is_valid_sig_binding_name, Delim,
-        DoEndElseTracker, FollowDoAction, FollowOwnerState, Token,
+        check_and_record_hard_false, commit_hard_false, follow_owners_on_atom, follow_owners_on_do,
+        follow_owners_on_group_complete, follow_owners_on_op, follow_owners_on_word,
+        is_valid_sig_binding_name, Delim, DoEndElseTracker, FollowDoAction, FollowOwnerState,
+        GrammarBodyTrack, Token,
     },
 };
 
@@ -142,10 +143,14 @@ struct ScanCaches {
     raw_discard_end: HashMap<usize, usize>,
     /// Per-pass memoized `do |` bar-block lookahead verdicts in `tokens`.
     raw_next_is_bar: HashMap<usize, bool>,
-    /// Per-pass memoized `(after_end_idx, has_top_level_else)` for `do ... end` blocks.
-    raw_do_block_end: HashMap<usize, Option<(usize, bool)>>,
+    /// Per-pass memoized `(after_end_idx, has_top_level_else, eligible_grammar)` for `do ... end` blocks.
+    raw_do_block_end: HashMap<usize, Option<(usize, bool, bool)>>,
     /// Per-pass memoized `else if` header following-`do` verdicts for `DoEndElseTracker`.
     raw_following_do: HashMap<usize, bool>,
+    /// Per-pass memoized following-`do` verdicts from clean checkpoints in `RawFollowFrame`.
+    raw_follow_from_clean: HashMap<usize, bool>,
+    /// Per-pass memoized hard-false suffix checkpoints in `RawFollowFrame`.
+    raw_follow_hard_false: HashMap<usize, u8>,
     /// Per-pass memoized close-after indices for `Token::Open` groups.
     raw_delim_end: HashMap<usize, usize>,
 }
@@ -161,6 +166,8 @@ impl ScanCaches {
                 next_is_bar: &mut self.raw_next_is_bar,
                 do_block_end: &mut self.raw_do_block_end,
                 following_do: &mut self.raw_following_do,
+                follow_from_clean: &mut self.raw_follow_from_clean,
+                follow_hard_false: &mut self.raw_follow_hard_false,
                 delim_end: &mut self.raw_delim_end,
             };
             let map = build_open_to_close_map(&mut lctx);
@@ -1719,12 +1726,7 @@ fn update_do_owners_for_token(
                     let gb = raw_grammar_header_do_idx(tokens, idx, enclosing_in_curly);
                     let pushes_grammar = gb.is_some_and(|g| {
                         ctx.caches.ensure_open_to_close(ctx.src, tokens);
-                        let close_opt = ctx
-                            .caches
-                            .open_to_close
-                            .as_ref()
-                            .and_then(|m| m.get(&g).copied());
-                        let eligible = close_opt.is_some_and(|c| {
+                        let eligible = {
                             let map = ctx.caches.open_to_close.as_ref().unwrap();
                             let mut lctx = RawLookaheadCtx {
                                 src: ctx.src,
@@ -1734,10 +1736,12 @@ fn update_do_owners_for_token(
                                 next_is_bar: &mut ctx.caches.raw_next_is_bar,
                                 do_block_end: &mut ctx.caches.raw_do_block_end,
                                 following_do: &mut ctx.caches.raw_following_do,
+                                follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+                                follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
                                 delim_end: &mut ctx.caches.raw_delim_end,
                             };
-                            raw_block_is_eligible_grammar_body(&mut lctx, g, c, map)
-                        });
+                            raw_do_block_eligible_grammar_cached(&mut lctx, g)
+                        };
                         if !eligible {
                             return false;
                         }
@@ -1798,8 +1802,10 @@ struct RawLookaheadCtx<'a> {
     open_to_close: Option<&'a HashMap<usize, usize>>,
     discard_end: &'a mut HashMap<usize, usize>,
     next_is_bar: &'a mut HashMap<usize, bool>,
-    do_block_end: &'a mut HashMap<usize, Option<(usize, bool)>>,
+    do_block_end: &'a mut HashMap<usize, Option<(usize, bool, bool)>>,
     following_do: &'a mut HashMap<usize, bool>,
+    follow_from_clean: &'a mut HashMap<usize, bool>,
+    follow_hard_false: &'a mut HashMap<usize, u8>,
     delim_end: &'a mut HashMap<usize, usize>,
 }
 
@@ -1822,7 +1828,11 @@ enum RawGroupEntry {
     DoEnd {
         do_idx: usize,
         tracker: DoEndElseTracker,
-        has_top_level_else: bool,
+        grammar_track: GrammarBodyTrack,
+        last_surv_idx: Option<usize>,
+        last_surv_was_after_dot: bool,
+        last_raw_idx: Option<usize>,
+        saw_non_discard_nl: bool,
     },
     Other {
         open_idx: usize,
@@ -1841,8 +1851,9 @@ enum RawScanMode {
 }
 
 enum PendingRawSub {
-    BarForDo { do_idx: usize },
-    FollowForDo { do_idx: usize, next_is_bar: bool },
+    Bar { do_idx: usize },
+    GrammarCheck { do_idx: usize, next_is_bar: bool },
+    Follow { do_idx: usize, next_is_bar: bool },
 }
 
 struct RawGroupScanFrame {
@@ -1869,6 +1880,11 @@ struct RawFollowFrame {
     prev_is_op: bool,
     last_surv_idx: Option<usize>,
     last_surv_was_after_dot: bool,
+    last_raw_idx: Option<usize>,
+    saw_non_discard_nl: bool,
+    visited_clean: Vec<usize>,
+    visited_suffix: Vec<(usize, usize, bool)>,
+    saw_soft_stop: bool,
 }
 
 enum RawLookFrame {
@@ -1880,7 +1896,7 @@ enum RawLookFrame {
 enum RawLookVal {
     Discard(usize),
     Bool(bool),
-    DoEnd(Option<(usize, bool)>),
+    DoEnd(Option<(usize, bool, bool)>),
 }
 
 enum RawStepAction {
@@ -1910,7 +1926,11 @@ fn new_raw_do_block_frame(do_idx: usize) -> RawLookFrame {
         group_stack: vec![RawGroupEntry::DoEnd {
             do_idx,
             tracker: DoEndElseTracker::default(),
-            has_top_level_else: false,
+            grammar_track: GrammarBodyTrack::default(),
+            last_surv_idx: None,
+            last_surv_was_after_dot: false,
+            last_raw_idx: Some(do_idx),
+            saw_non_discard_nl: false,
         }],
         pending: None,
     }))
@@ -1925,6 +1945,11 @@ fn new_raw_follow_frame(do_idx: usize) -> RawLookFrame {
         prev_is_op: false,
         last_surv_idx: None,
         last_surv_was_after_dot: false,
+        last_raw_idx: None,
+        saw_non_discard_nl: false,
+        visited_clean: Vec::new(),
+        visited_suffix: Vec::new(),
+        saw_soft_stop: false,
     }))
 }
 
@@ -2018,13 +2043,17 @@ fn step_raw_discard_base(
             }
             if *d == Delim::DoEnd {
                 if let Some(&cached) = ctx.do_block_end.get(p) {
-                    *p = cached.map_or(ctx.tokens.len(), |(e, _)| e);
+                    *p = cached.map_or(ctx.tokens.len(), |(e, _, _)| e);
                     return complete_one_raw_discard(ctx, p, discard_stack);
                 }
                 group_stack.push(RawGroupEntry::DoEnd {
                     do_idx: *p,
                     tracker: DoEndElseTracker::default(),
-                    has_top_level_else: false,
+                    grammar_track: GrammarBodyTrack::default(),
+                    last_surv_idx: None,
+                    last_surv_was_after_dot: false,
+                    last_raw_idx: Some(*p),
+                    saw_non_discard_nl: false,
                 });
             } else {
                 group_stack.push(RawGroupEntry::Other {
@@ -2040,13 +2069,17 @@ fn step_raw_discard_base(
                 return complete_one_raw_discard(ctx, p, discard_stack);
             }
             if let Some(&cached) = ctx.do_block_end.get(p) {
-                *p = cached.map_or(ctx.tokens.len(), |(e, _)| e);
+                *p = cached.map_or(ctx.tokens.len(), |(e, _, _)| e);
                 return complete_one_raw_discard(ctx, p, discard_stack);
             }
             group_stack.push(RawGroupEntry::DoEnd {
                 do_idx: *p,
                 tracker: DoEndElseTracker::default(),
-                has_top_level_else: false,
+                grammar_track: GrammarBodyTrack::default(),
+                last_surv_idx: None,
+                last_surv_was_after_dot: false,
+                last_raw_idx: Some(*p),
+                saw_non_discard_nl: false,
             });
             *p += 1;
         }
@@ -2118,6 +2151,39 @@ fn step_raw_discard_base(
     None
 }
 
+#[inline]
+fn raw_do_track_nl_sep(
+    tokens: &[RawToken<'_>],
+    entry: &mut RawGroupEntry,
+    p: usize,
+) {
+    if let RawGroupEntry::DoEnd {
+        grammar_track,
+        last_surv_idx: Some(prev_idx),
+        last_surv_was_after_dot,
+        saw_non_discard_nl,
+        ..
+    } = entry
+    {
+        if *saw_non_discard_nl {
+            let prev = &tokens[*prev_idx];
+            let curr = &tokens[p];
+            if !newline_continues_stmt(
+                prev,
+                false,
+                *last_surv_was_after_dot,
+                curr,
+                tokens.get(p + 1),
+                false,
+                false,
+            ) {
+                grammar_track.on_stmt_sep();
+            }
+            *saw_non_discard_nl = false;
+        }
+    }
+}
+
 fn finish_raw_group_pop(
     ctx: &mut RawLookaheadCtx<'_>,
     frame: &mut RawGroupScanFrame,
@@ -2126,13 +2192,15 @@ fn finish_raw_group_pop(
     match popped {
         RawGroupEntry::DoEnd {
             do_idx,
-            has_top_level_else,
+            grammar_track,
             ..
         } => {
+            let has_else = grammar_track.has_top_level_else;
+            let eligible = grammar_track.is_eligible_grammar();
             ctx.do_block_end
-                .insert(do_idx, Some((frame.p, has_top_level_else)));
+                .insert(do_idx, Some((frame.p, has_else, eligible)));
             if matches!(frame.mode, RawScanMode::DoBlock { .. }) && frame.group_stack.is_empty() {
-                return Some(RawLookVal::DoEnd(Some((frame.p, has_top_level_else))));
+                return Some(RawLookVal::DoEnd(Some((frame.p, has_else, eligible))));
             }
         }
         RawGroupEntry::Other { open_idx, .. } => {
@@ -2154,8 +2222,22 @@ fn finish_raw_group_pop(
             return None;
         }
     }
-    if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-        tr.on_nested_group_complete();
+    if let Some(RawGroupEntry::DoEnd {
+        tracker,
+        grammar_track,
+        last_surv_idx,
+        last_surv_was_after_dot,
+        last_raw_idx,
+        saw_non_discard_nl,
+        ..
+    }) = frame.group_stack.last_mut()
+    {
+        tracker.on_nested_group_complete();
+        grammar_track.on_other_token();
+        *last_surv_idx = frame.p.checked_sub(1);
+        *last_surv_was_after_dot = false;
+        *last_raw_idx = frame.p.checked_sub(1);
+        *saw_non_discard_nl = false;
     }
     None
 }
@@ -2172,15 +2254,15 @@ fn apply_raw_do_decision(
     if is_chain {
         if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
             match cached {
-                Some((end_p, sub_else)) => {
+                Some((end_p, sub_else, _)) => {
                     frame.p = end_p;
                     if let Some(mut popped) = frame.group_stack.pop() {
                         if let RawGroupEntry::DoEnd {
-                            ref mut has_top_level_else,
+                            ref mut grammar_track,
                             ..
                         } = popped
                         {
-                            *has_top_level_else |= sub_else;
+                            grammar_track.has_top_level_else |= sub_else;
                         }
                         if let Some(done) = finish_raw_group_pop(ctx, frame, popped) {
                             return Some(done);
@@ -2194,21 +2276,65 @@ fn apply_raw_do_decision(
                 }
             }
         }
+        if let Some(RawGroupEntry::DoEnd {
+            last_surv_idx,
+            last_surv_was_after_dot,
+            last_raw_idx,
+            saw_non_discard_nl,
+            ..
+        }) = frame.group_stack.last_mut()
+        {
+            *last_surv_idx = None;
+            *last_surv_was_after_dot = false;
+            *last_raw_idx = Some(do_idx);
+            *saw_non_discard_nl = false;
+        }
         frame.p = do_idx + 1;
         return None;
     }
+    if let Some(top) = frame.group_stack.last_mut() {
+        raw_do_track_nl_sep(ctx.tokens, top, do_idx);
+    }
     if let Some(close_idx) = ctx.open_to_close.and_then(|m| m.get(&do_idx).copied()) {
-        if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-            tr.on_nested_group_complete();
+        if let Some(RawGroupEntry::DoEnd {
+            tracker,
+            grammar_track,
+            last_surv_idx,
+            last_surv_was_after_dot,
+            last_raw_idx,
+            saw_non_discard_nl,
+            ..
+        }) = frame.group_stack.last_mut()
+        {
+            tracker.on_nested_group_complete();
+            grammar_track.on_other_token();
+            *last_surv_idx = Some(close_idx);
+            *last_surv_was_after_dot = false;
+            *last_raw_idx = Some(close_idx);
+            *saw_non_discard_nl = false;
         }
         frame.p = close_idx + 1;
         return None;
     }
     if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
         match cached {
-            Some((end_p, _)) => {
-                if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-                    tr.on_nested_group_complete();
+            Some((end_p, _, _)) => {
+                if let Some(RawGroupEntry::DoEnd {
+                    tracker,
+                    grammar_track,
+                    last_surv_idx,
+                    last_surv_was_after_dot,
+                    last_raw_idx,
+                    saw_non_discard_nl,
+                    ..
+                }) = frame.group_stack.last_mut()
+                {
+                    tracker.on_nested_group_complete();
+                    grammar_track.on_other_token();
+                    *last_surv_idx = end_p.checked_sub(1);
+                    *last_surv_was_after_dot = false;
+                    *last_raw_idx = end_p.checked_sub(1);
+                    *saw_non_discard_nl = false;
                 }
                 frame.p = end_p;
                 return None;
@@ -2222,10 +2348,64 @@ fn apply_raw_do_decision(
     frame.group_stack.push(RawGroupEntry::DoEnd {
         do_idx,
         tracker: DoEndElseTracker::default(),
-        has_top_level_else: false,
+        grammar_track: GrammarBodyTrack::default(),
+        last_surv_idx: None,
+        last_surv_was_after_dot: false,
+        last_raw_idx: Some(do_idx),
+        saw_non_discard_nl: false,
     });
     frame.p = do_idx + 1;
     None
+}
+
+fn step_raw_do_after_grammar(
+    ctx: &mut RawLookaheadCtx<'_>,
+    frame: &mut RawGroupScanFrame,
+    do_idx: usize,
+    next_is_bar: bool,
+) -> Option<RawStepAction> {
+    let needs_follow = raw_group_top_tracker_mut(&mut frame.group_stack)
+        .is_some_and(|tr| tr.needs_following_do_lookahead(next_is_bar));
+    let has_follow = if needs_follow {
+        if let Some(&cached) = ctx.following_do.get(&do_idx) {
+            cached
+        } else {
+            frame.pending = Some(PendingRawSub::Follow {
+                do_idx,
+                next_is_bar,
+            });
+            return Some(RawStepAction::Push(new_raw_follow_frame(do_idx)));
+        }
+    } else {
+        false
+    };
+    apply_raw_do_decision(ctx, frame, do_idx, next_is_bar, has_follow).map(RawStepAction::Return)
+}
+
+fn step_raw_do_after_bar(
+    ctx: &mut RawLookaheadCtx<'_>,
+    frame: &mut RawGroupScanFrame,
+    do_idx: usize,
+    next_is_bar: bool,
+) -> Option<RawStepAction> {
+    let needs_grammar = raw_group_top_tracker_mut(&mut frame.group_stack)
+        .is_some_and(|tr| tr.needs_grammar_body_check(next_is_bar));
+    if needs_grammar {
+        if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
+            if !cached.is_none_or(|(_, _, elig)| elig) {
+                if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
+                    tr.cancel_ineligible_grammar_header();
+                }
+            }
+        } else {
+            frame.pending = Some(PendingRawSub::GrammarCheck {
+                do_idx,
+                next_is_bar,
+            });
+            return Some(RawStepAction::Push(new_raw_do_block_frame(do_idx)));
+        }
+    }
+    step_raw_do_after_grammar(ctx, frame, do_idx, next_is_bar)
 }
 
 fn step_raw_group_scan(
@@ -2235,46 +2415,40 @@ fn step_raw_group_scan(
 ) -> RawStepAction {
     if let Some(pending) = frame.pending.take() {
         let val = resumed.take().expect("resumed value for raw sub-query");
-        match pending {
-            PendingRawSub::BarForDo { do_idx } => {
+        let pending_act = match pending {
+            PendingRawSub::Bar { do_idx } => {
                 let RawLookVal::Bool(next_is_bar) = val else {
                     unreachable!();
                 };
-                let needs_follow = raw_group_top_tracker_mut(&mut frame.group_stack)
-                    .is_some_and(|tr| tr.needs_following_do_lookahead(next_is_bar));
-                if needs_follow {
-                    if let Some(&cached) = ctx.following_do.get(&do_idx) {
-                        if let Some(done) =
-                            apply_raw_do_decision(ctx, frame, do_idx, next_is_bar, cached)
-                        {
-                            return RawStepAction::Return(done);
-                        }
-                    } else {
-                        frame.pending = Some(PendingRawSub::FollowForDo {
-                            do_idx,
-                            next_is_bar,
-                        });
-                        return RawStepAction::Push(new_raw_follow_frame(do_idx));
-                    }
-                } else if let Some(done) =
-                    apply_raw_do_decision(ctx, frame, do_idx, next_is_bar, false)
-                {
-                    return RawStepAction::Return(done);
-                }
+                step_raw_do_after_bar(ctx, frame, do_idx, next_is_bar)
             }
-            PendingRawSub::FollowForDo {
+            PendingRawSub::GrammarCheck {
+                do_idx,
+                next_is_bar,
+            } => {
+                let RawLookVal::DoEnd(info) = val else {
+                    unreachable!();
+                };
+                if !info.is_none_or(|(_, _, elig)| elig) {
+                    if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
+                        tr.cancel_ineligible_grammar_header();
+                    }
+                }
+                step_raw_do_after_grammar(ctx, frame, do_idx, next_is_bar)
+            }
+            PendingRawSub::Follow {
                 do_idx,
                 next_is_bar,
             } => {
                 let RawLookVal::Bool(has_follow) = val else {
                     unreachable!();
                 };
-                if let Some(done) =
-                    apply_raw_do_decision(ctx, frame, do_idx, next_is_bar, has_follow)
-                {
-                    return RawStepAction::Return(done);
-                }
+                apply_raw_do_decision(ctx, frame, do_idx, next_is_bar, has_follow)
+                    .map(RawStepAction::Return)
             }
+        };
+        if let Some(act) = pending_act {
+            return act;
         }
     } else if let Some(RawLookVal::Discard(next_p)) = resumed.take() {
         frame.p = if next_p > frame.p { next_p } else { frame.p + 1 };
@@ -2295,12 +2469,25 @@ fn step_raw_group_scan(
         }
 
         let p = frame.p;
-        if p > 0
-            && ctx.tokens[p - 1].end <= ctx.tokens[p].start
-            && ctx.src[ctx.tokens[p - 1].end..ctx.tokens[p].start].contains('\n')
+        if let Some(RawGroupEntry::DoEnd {
+            tracker,
+            last_surv_idx,
+            last_raw_idx,
+            saw_non_discard_nl,
+            ..
+        }) = frame.group_stack.last_mut()
         {
-            if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-                tr.on_sep();
+            if *last_raw_idx != Some(p) {
+                if p > 0
+                    && ctx.tokens[p - 1].end <= ctx.tokens[p].start
+                    && ctx.src[ctx.tokens[p - 1].end..ctx.tokens[p].start].contains('\n')
+                {
+                    tracker.on_sep();
+                    if last_surv_idx.is_some() {
+                        *saw_non_discard_nl = true;
+                    }
+                }
+                *last_raw_idx = Some(p);
             }
         }
         let in_curly = matches!(
@@ -2338,15 +2525,44 @@ fn step_raw_group_scan(
                 }
             }
             Token::Semi => {
-                if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-                    tr.on_semi();
+                if let Some(RawGroupEntry::DoEnd {
+                    tracker,
+                    grammar_track,
+                    last_surv_idx,
+                    last_surv_was_after_dot,
+                    saw_non_discard_nl,
+                    ..
+                }) = frame.group_stack.last_mut()
+                {
+                    tracker.on_semi();
+                    grammar_track.on_stmt_sep();
+                    *last_surv_idx = None;
+                    *last_surv_was_after_dot = false;
+                    *saw_non_discard_nl = false;
                 }
                 frame.p += 1;
             }
             Token::Open(d) => {
+                if let Some(top) = frame.group_stack.last_mut() {
+                    raw_do_track_nl_sep(ctx.tokens, top, p);
+                }
                 if let Some(after_close) = ctx.cached_delim_after(p) {
-                    if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-                        tr.on_nested_group_complete();
+                    if let Some(RawGroupEntry::DoEnd {
+                        tracker,
+                        grammar_track,
+                        last_surv_idx,
+                        last_surv_was_after_dot,
+                        last_raw_idx,
+                        saw_non_discard_nl,
+                        ..
+                    }) = frame.group_stack.last_mut()
+                    {
+                        tracker.on_nested_group_complete();
+                        grammar_track.on_other_token();
+                        *last_surv_idx = after_close.checked_sub(1);
+                        *last_surv_was_after_dot = false;
+                        *last_raw_idx = after_close.checked_sub(1);
+                        *saw_non_discard_nl = false;
                     }
                     frame.p = after_close;
                 } else {
@@ -2354,7 +2570,11 @@ fn step_raw_group_scan(
                         frame.group_stack.push(RawGroupEntry::DoEnd {
                             do_idx: p,
                             tracker: DoEndElseTracker::default(),
-                            has_top_level_else: false,
+                            grammar_track: GrammarBodyTrack::default(),
+                            last_surv_idx: None,
+                            last_surv_was_after_dot: false,
+                            last_raw_idx: Some(p),
+                            saw_non_discard_nl: false,
                         });
                     } else {
                         frame.group_stack.push(RawGroupEntry::Other {
@@ -2380,7 +2600,7 @@ fn step_raw_group_scan(
                     if let Some(cached) = raw_peek_bar_fast(ctx, p) {
                         cached
                     } else {
-                        frame.pending = Some(PendingRawSub::BarForDo { do_idx: p });
+                        frame.pending = Some(PendingRawSub::Bar { do_idx: p });
                         return RawStepAction::Push(RawLookFrame::BarQuery {
                             do_idx: p,
                             p: p + 1,
@@ -2389,25 +2609,8 @@ fn step_raw_group_scan(
                 } else {
                     false
                 };
-                let needs_follow = raw_group_top_tracker_mut(&mut frame.group_stack)
-                    .is_some_and(|tr| tr.needs_following_do_lookahead(next_is_bar));
-                let has_follow = if needs_follow {
-                    if let Some(&cached) = ctx.following_do.get(&p) {
-                        cached
-                    } else {
-                        frame.pending = Some(PendingRawSub::FollowForDo {
-                            do_idx: p,
-                            next_is_bar,
-                        });
-                        return RawStepAction::Push(new_raw_follow_frame(p));
-                    }
-                } else {
-                    false
-                };
-                if let Some(done) =
-                    apply_raw_do_decision(ctx, frame, p, next_is_bar, has_follow)
-                {
-                    return RawStepAction::Return(done);
+                if let Some(act) = step_raw_do_after_bar(ctx, frame, p, next_is_bar) {
+                    return act;
                 }
             }
             _ if is_end_close_with_curly(ctx.tokens, p, in_curly) => {
@@ -2420,20 +2623,31 @@ fn step_raw_group_scan(
                 }
             }
             _ => {
-                if !prev_is_dot
-                    && !next_is_field_op
-                    && matches!(&ctx.tokens[p].token, Token::Iden(w) if w == "else")
-                {
-                    if let Some(RawGroupEntry::DoEnd {
-                        ref mut has_top_level_else,
+                if let Some(top) = frame.group_stack.last_mut() {
+                    raw_do_track_nl_sep(ctx.tokens, top, p);
+                    if let RawGroupEntry::DoEnd {
+                        tracker,
+                        grammar_track,
+                        last_surv_idx,
+                        last_surv_was_after_dot,
+                        saw_non_discard_nl,
                         ..
-                    }) = frame.group_stack.last_mut()
+                    } = top
                     {
-                        *has_top_level_else = true;
+                        match &ctx.tokens[p].token {
+                            Token::Op(op, _) => grammar_track.on_op(op),
+                            Token::Iden(w)
+                                if w == "else" && !prev_is_dot && !next_is_field_op =>
+                            {
+                                grammar_track.on_else();
+                            }
+                            _ => grammar_track.on_other_token(),
+                        }
+                        *last_surv_idx = Some(p);
+                        *last_surv_was_after_dot = prev_is_dot;
+                        *saw_non_discard_nl = false;
+                        tracker.on_token(&ctx.tokens[p].token, prev_is_dot, next_is_field_op);
                     }
-                }
-                if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-                    tr.on_token(&ctx.tokens[p].token, prev_is_dot, next_is_field_op);
                 }
                 frame.p += 1;
             }
@@ -2546,6 +2760,27 @@ fn skip_raw_balanced_delim_inline(ctx: &mut RawLookaheadCtx<'_>, open_idx: usize
     p
 }
 
+#[inline]
+fn finish_raw_follow_do(
+    ctx: &mut RawLookaheadCtx<'_>,
+    start_key: usize,
+    frame: &mut RawFollowFrame,
+    res: bool,
+) -> RawStepAction {
+    ctx.following_do.insert(start_key, res);
+    for p in frame.visited_clean.drain(..) {
+        ctx.follow_from_clean.insert(p, res);
+    }
+    commit_hard_false(
+        ctx.follow_hard_false,
+        &mut frame.owners,
+        &mut frame.visited_suffix,
+        res,
+        frame.saw_soft_stop,
+    );
+    RawStepAction::Return(RawLookVal::Bool(res))
+}
+
 fn finish_raw_follow_do_block(
     ctx: &mut RawLookaheadCtx<'_>,
     frame: &mut RawFollowFrame,
@@ -2555,22 +2790,22 @@ fn finish_raw_follow_do_block(
 ) -> Option<RawStepAction> {
     let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
     if action == FollowDoAction::ReturnTrue {
-        ctx.following_do.insert(start_key, true);
-        return Some(RawStepAction::Return(RawLookVal::Bool(true)));
+        return Some(finish_raw_follow_do(ctx, start_key, frame, true));
     }
     let grammar_tentative = action == FollowDoAction::SkipGrammarTentative;
     if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
-        let Some((end_p, has_else)) = cached else {
-            ctx.following_do.insert(start_key, false);
-            return Some(RawStepAction::Return(RawLookVal::Bool(false)));
+        let Some((end_p, _, eligible_grammar)) = cached else {
+            return Some(finish_raw_follow_do(ctx, start_key, frame, false));
         };
-        if grammar_tentative && has_else {
+        if grammar_tentative && !eligible_grammar {
             frame.owners.pop();
         }
         follow_owners_on_group_complete(&mut frame.owners);
         frame.prev_is_op = false;
         frame.last_surv_idx = end_p.checked_sub(1);
         frame.last_surv_was_after_dot = false;
+        frame.last_raw_idx = end_p.checked_sub(1);
+        frame.saw_non_discard_nl = false;
         frame.p = end_p;
         frame.phase = RawFollowPhase::ScanAfter;
         return None;
@@ -2581,6 +2816,8 @@ fn finish_raw_follow_do_block(
             frame.prev_is_op = false;
             frame.last_surv_idx = Some(close_idx);
             frame.last_surv_was_after_dot = false;
+            frame.last_raw_idx = Some(close_idx);
+            frame.saw_non_discard_nl = false;
             frame.p = close_idx + 1;
             frame.phase = RawFollowPhase::ScanAfter;
             return None;
@@ -2605,13 +2842,14 @@ fn step_raw_follow_do(
             } else {
                 return RawStepAction::Push(new_raw_do_block_frame(start_key));
             };
-            let Some((end_p, false)) = block_info else {
-                ctx.following_do.insert(start_key, false);
-                return RawStepAction::Return(RawLookVal::Bool(false));
+            let Some((end_p, false, _)) = block_info else {
+                return finish_raw_follow_do(ctx, start_key, frame, false);
             };
             frame.p = end_p;
             frame.last_surv_idx = end_p.checked_sub(1);
             frame.last_surv_was_after_dot = false;
+            frame.last_raw_idx = end_p.checked_sub(1);
+            frame.saw_non_discard_nl = false;
             frame.phase = RawFollowPhase::ScanAfter;
         }
         RawFollowPhase::WaitDiscard => {
@@ -2619,8 +2857,7 @@ fn step_raw_follow_do(
                 unreachable!();
             };
             if next_p <= frame.p {
-                ctx.following_do.insert(start_key, false);
-                return RawStepAction::Return(RawLookVal::Bool(false));
+                return finish_raw_follow_do(ctx, start_key, frame, false);
             }
             frame.p = next_p;
             frame.phase = RawFollowPhase::ScanAfter;
@@ -2639,17 +2876,18 @@ fn step_raw_follow_do(
             let Some(RawLookVal::DoEnd(info)) = resumed.take() else {
                 unreachable!();
             };
-            let Some((end_p, has_else)) = info else {
-                ctx.following_do.insert(start_key, false);
-                return RawStepAction::Return(RawLookVal::Bool(false));
+            let Some((end_p, _, eligible_grammar)) = info else {
+                return finish_raw_follow_do(ctx, start_key, frame, false);
             };
-            if grammar_tentative && has_else {
+            if grammar_tentative && !eligible_grammar {
                 frame.owners.pop();
             }
             follow_owners_on_group_complete(&mut frame.owners);
             frame.prev_is_op = false;
             frame.last_surv_idx = end_p.checked_sub(1);
             frame.last_surv_was_after_dot = false;
+            frame.last_raw_idx = end_p.checked_sub(1);
+            frame.saw_non_discard_nl = false;
             frame.p = end_p;
             frame.phase = RawFollowPhase::ScanAfter;
         }
@@ -2658,6 +2896,15 @@ fn step_raw_follow_do(
 
     while frame.p < ctx.tokens.len() {
         let p = frame.p;
+        if frame.last_raw_idx != Some(p) {
+            if p > 0
+                && ctx.tokens[p - 1].end <= ctx.tokens[p].start
+                && ctx.src[ctx.tokens[p - 1].end..ctx.tokens[p].start].contains('\n')
+            {
+                frame.saw_non_discard_nl = true;
+            }
+            frame.last_raw_idx = Some(p);
+        }
         if matches!(ctx.tokens[p].token, Token::Discard) {
             if let Some(&cached_end) = ctx.discard_end.get(&p) {
                 if cached_end <= p {
@@ -2670,12 +2917,11 @@ fn step_raw_follow_do(
             return RawStepAction::Push(new_raw_discard_frame(p));
         }
 
-        if let Some(prev_idx) = frame.last_surv_idx {
-            let prev = &ctx.tokens[prev_idx];
-            let curr = &ctx.tokens[p];
-            if prev.end <= curr.start
-                && ctx.src[prev.end..curr.start].contains('\n')
-                && !newline_continues_stmt(
+        if frame.saw_non_discard_nl {
+            if let Some(prev_idx) = frame.last_surv_idx {
+                let prev = &ctx.tokens[prev_idx];
+                let curr = &ctx.tokens[p];
+                if !newline_continues_stmt(
                     prev,
                     false,
                     frame.last_surv_was_after_dot,
@@ -2683,15 +2929,32 @@ fn step_raw_follow_do(
                     ctx.tokens.get(p + 1),
                     false,
                     false,
-                )
-            {
-                break;
+                ) {
+                    break;
+                }
             }
         }
 
         let prev_is_dot = frame
             .last_surv_idx
             .is_some_and(|pi| matches!(&ctx.tokens[pi].token, Token::Op(op, _) if op == "."));
+        if !prev_is_dot && !frame.prev_is_op {
+            if check_and_record_hard_false(
+                ctx.follow_hard_false,
+                &mut frame.owners,
+                &mut frame.visited_suffix,
+                p,
+            ) {
+                return finish_raw_follow_do(ctx, start_key, frame, false);
+            }
+            if frame.owners.is_clean_for_memo() {
+                if let Some(&cached) = ctx.follow_from_clean.get(&p) {
+                    frame.saw_soft_stop = true;
+                    return finish_raw_follow_do(ctx, start_key, frame, cached);
+                }
+                frame.visited_clean.push(p);
+            }
+        }
         let next_is_field_op = ctx
             .tokens
             .get(p + 1)
@@ -2715,6 +2978,8 @@ fn step_raw_follow_do(
                 frame.prev_is_op = false;
                 frame.last_surv_idx = end_p.checked_sub(1);
                 frame.last_surv_was_after_dot = false;
+                frame.last_raw_idx = end_p.checked_sub(1);
+                frame.saw_non_discard_nl = false;
                 frame.p = end_p;
                 continue;
             }
@@ -2732,23 +2997,27 @@ fn step_raw_follow_do(
             _ if is_end_close_with_curly(ctx.tokens, p, false) => break,
             Token::Op(op, _) => {
                 if !frame.owners.has_non_tentative() && op == "," {
+                    frame.saw_soft_stop = true;
                     break;
                 }
                 follow_owners_on_op(&mut frame.owners, op);
                 frame.prev_is_op = true;
                 frame.last_surv_was_after_dot = prev_is_dot;
                 frame.last_surv_idx = Some(p);
+                frame.saw_non_discard_nl = false;
                 frame.p += 1;
             }
             Token::Iden(w) => {
                 let (sets_op, stop) =
                     follow_owners_on_word(&mut frame.owners, w, prev_is_dot, next_is_field_op);
                 if stop {
+                    frame.saw_soft_stop = true;
                     break;
                 }
                 frame.prev_is_op = sets_op;
                 frame.last_surv_was_after_dot = prev_is_dot;
                 frame.last_surv_idx = Some(p);
+                frame.saw_non_discard_nl = false;
                 frame.p += 1;
             }
             Token::Label(_) => {
@@ -2756,6 +3025,7 @@ fn step_raw_follow_do(
                 frame.prev_is_op = false;
                 frame.last_surv_was_after_dot = prev_is_dot;
                 frame.last_surv_idx = Some(p);
+                frame.saw_non_discard_nl = false;
                 frame.p += 1;
             }
             _ => {
@@ -2763,13 +3033,13 @@ fn step_raw_follow_do(
                 frame.prev_is_op = false;
                 frame.last_surv_was_after_dot = prev_is_dot;
                 frame.last_surv_idx = Some(p);
+                frame.saw_non_discard_nl = false;
                 frame.p += 1;
             }
         }
     }
 
-    ctx.following_do.insert(start_key, false);
-    RawStepAction::Return(RawLookVal::Bool(false))
+    finish_raw_follow_do(ctx, start_key, frame, false)
 }
 
 fn run_raw_lookahead(ctx: &mut RawLookaheadCtx<'_>, initial: RawLookFrame) -> RawLookVal {
@@ -2822,6 +3092,8 @@ fn skip_raw_tokens_discard_in_ctx(ctx: &mut FmtScanCtx<'_>, discard_idx: usize) 
         next_is_bar: &mut ctx.caches.raw_next_is_bar,
         do_block_end: &mut ctx.caches.raw_do_block_end,
         following_do: &mut ctx.caches.raw_following_do,
+        follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+        follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
     };
     skip_raw_tokens_discard_cached(&mut lctx, discard_idx)
@@ -2839,6 +3111,19 @@ fn raw_tokens_next_is_bar_cached(ctx: &mut RawLookaheadCtx<'_>, do_idx: usize) -
         },
     ) {
         RawLookVal::Bool(res) => res,
+        _ => unreachable!(),
+    }
+}
+
+fn raw_do_block_eligible_grammar_cached(
+    ctx: &mut RawLookaheadCtx<'_>,
+    do_idx: usize,
+) -> bool {
+    if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
+        return cached.is_none_or(|(_, _, elig)| elig);
+    }
+    match run_raw_lookahead(ctx, new_raw_do_block_frame(do_idx)) {
+        RawLookVal::DoEnd(info) => info.is_none_or(|(_, _, elig)| elig),
         _ => unreachable!(),
     }
 }
@@ -2862,6 +3147,8 @@ fn raw_do_has_following_do_in_ctx(ctx: &mut FmtScanCtx<'_>, do_idx: usize) -> bo
         next_is_bar: &mut ctx.caches.raw_next_is_bar,
         do_block_end: &mut ctx.caches.raw_do_block_end,
         following_do: &mut ctx.caches.raw_following_do,
+        follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+        follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
     };
     raw_do_has_following_do_cached(&mut lctx, do_idx)
@@ -2877,6 +3164,11 @@ fn resolve_raw_do_chain(
     } else {
         false
     };
+    if tracker.needs_grammar_body_check(next_is_bar)
+        && !raw_do_block_eligible_grammar_cached(lctx, do_idx)
+    {
+        tracker.cancel_ineligible_grammar_header();
+    }
     let has_follow = if tracker.needs_following_do_lookahead(next_is_bar) {
         raw_do_has_following_do_cached(lctx, do_idx)
     } else {
@@ -2901,6 +3193,8 @@ fn resolve_raw_do_chain_in_ctx(
         next_is_bar: &mut ctx.caches.raw_next_is_bar,
         do_block_end: &mut ctx.caches.raw_do_block_end,
         following_do: &mut ctx.caches.raw_following_do,
+        follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+        follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
     };
     resolve_raw_do_chain(tracker, &mut lctx, do_idx)
@@ -2929,6 +3223,8 @@ fn raw_tokens_next_is_bar(
         next_is_bar: &mut caches.raw_next_is_bar,
         do_block_end: &mut caches.raw_do_block_end,
         following_do: &mut caches.raw_following_do,
+        follow_from_clean: &mut caches.raw_follow_from_clean,
+        follow_hard_false: &mut caches.raw_follow_hard_false,
         delim_end: &mut caches.raw_delim_end,
     };
     raw_tokens_next_is_bar_cached(&mut lctx, do_idx)
@@ -3303,99 +3599,6 @@ fn cond_pre_merge_top(owners: &mut Vec<CondPreOwner>, arena: &mut FmtPendingCond
     }
 }
 
-/// Returns `true` when the raw `do ... end` block `do_idx..close_idx` is
-/// eligible to serve as a `grammar [Name] do ... end` body (must not start
-/// with `|`, must not contain a top-level `else`, and must not be a barless
-/// match-arms block), in a single O(top-level-tokens) pass using `map`.
-fn raw_block_is_eligible_grammar_body(
-    lctx: &mut RawLookaheadCtx<'_>,
-    do_idx: usize,
-    close_idx: usize,
-    map: &HashMap<usize, usize>,
-) -> bool {
-    let (src, tokens) = (lctx.src, lctx.tokens);
-    let mut i = do_idx + 1;
-    let mut any_non_empty = false;
-    let mut all_have_arrow = true;
-    let mut on_line = false;
-    let mut line_has_arrow = false;
-    let mut prev_surv: Option<usize> = None;
-    while i < close_idx {
-        if matches!(tokens[i].token, Token::Discard) {
-            let next_i = skip_raw_tokens_discard_cached(lctx, i);
-            i = if next_i > i { next_i } else { i + 1 };
-            continue;
-        }
-        if on_line {
-            if let Some(ps) = prev_surv {
-                if tokens[ps].end <= tokens[i].start
-                    && src[tokens[ps].end..tokens[i].start].contains('\n')
-                {
-                    if !line_has_arrow {
-                        all_have_arrow = false;
-                    }
-                    on_line = false;
-                    line_has_arrow = false;
-                }
-            }
-        }
-        match &tokens[i].token {
-            Token::Semi => {
-                if on_line && !line_has_arrow {
-                    all_have_arrow = false;
-                }
-                on_line = false;
-                line_has_arrow = false;
-                prev_surv = Some(i);
-                i += 1;
-            }
-            Token::Op(op, _) if op == "|" && !on_line && all_have_arrow => return false,
-            Token::Iden(kw)
-                if kw == "else"
-                    && !prev_surv.is_some_and(|ps| {
-                        matches!(&tokens[ps].token, Token::Op(op, _) if op == ".")
-                    })
-                    && !tokens.get(i + 1).is_some_and(|n| {
-                        matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::")
-                    }) =>
-            {
-                return false;
-            }
-            Token::Open(_) => {
-                any_non_empty = true;
-                on_line = true;
-                let end_c = map.get(&i).copied().unwrap_or(i).min(close_idx);
-                prev_surv = Some(end_c);
-                i = (end_c + 1).min(close_idx);
-            }
-            _ if is_do_open_with_curly(tokens, i, false) => {
-                any_non_empty = true;
-                on_line = true;
-                let end_c = map.get(&i).copied().unwrap_or(i).min(close_idx);
-                prev_surv = Some(end_c);
-                i = (end_c + 1).min(close_idx);
-            }
-            Token::Op(op, _) if op == "->" => {
-                any_non_empty = true;
-                on_line = true;
-                line_has_arrow = true;
-                prev_surv = Some(i);
-                i += 1;
-            }
-            _ => {
-                any_non_empty = true;
-                on_line = true;
-                prev_surv = Some(i);
-                i += 1;
-            }
-        }
-    }
-    if on_line && !line_has_arrow {
-        all_have_arrow = false;
-    }
-    !(any_non_empty && all_have_arrow)
-}
-
 fn raw_block_can_be_match_arms(
     src: &str,
     tokens: &[RawToken<'_>],
@@ -3628,6 +3831,8 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
         next_is_bar: &mut ctx.caches.raw_next_is_bar,
         do_block_end: &mut ctx.caches.raw_do_block_end,
         following_do: &mut ctx.caches.raw_following_do,
+        follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+        follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
     };
 
@@ -3867,7 +4072,7 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                         let eligible_pair = raw_grammar_header_do_idx(tokens, i, in_curly)
                             .and_then(|g| {
                                 map.get(&g).copied().and_then(|c| {
-                                    raw_block_is_eligible_grammar_body(&mut lctx, g, c, map)
+                                    raw_do_block_eligible_grammar_cached(&mut lctx, g)
                                         .then_some((g, c))
                                 })
                             });
@@ -3992,6 +4197,8 @@ fn skip_raw_discards_with_caches(
         next_is_bar: &mut caches.raw_next_is_bar,
         do_block_end: &mut caches.raw_do_block_end,
         following_do: &mut caches.raw_following_do,
+        follow_from_clean: &mut caches.raw_follow_from_clean,
+        follow_hard_false: &mut caches.raw_follow_hard_false,
         delim_end: &mut caches.raw_delim_end,
     };
     skip_raw_discards_with_lctx(&mut lctx, pos, limit)
@@ -4115,6 +4322,8 @@ fn trailing_eol_semi_is_semantic_for(
             next_is_bar: &mut ctx.caches.raw_next_is_bar,
             do_block_end: &mut ctx.caches.raw_do_block_end,
             following_do: &mut ctx.caches.raw_following_do,
+            follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+            follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
             delim_end: &mut ctx.caches.raw_delim_end,
         };
         let mut has_top_eq = false;
@@ -4184,6 +4393,8 @@ fn trailing_eol_semi_is_semantic_for(
         next_is_bar: &mut ctx.caches.raw_next_is_bar,
         do_block_end: &mut ctx.caches.raw_do_block_end,
         following_do: &mut ctx.caches.raw_following_do,
+        follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+        follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
     };
     let mut j = after_head;
@@ -4322,6 +4533,8 @@ fn is_recited_multi_clause_start(ctx: &mut FmtScanCtx<'_>, idx: usize, name: &st
         next_is_bar: &mut ctx.caches.raw_next_is_bar,
         do_block_end: &mut ctx.caches.raw_do_block_end,
         following_do: &mut ctx.caches.raw_following_do,
+        follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+        follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
         delim_end: &mut ctx.caches.raw_delim_end,
     };
     recited_multi_clause_bar_with_lctx(&mut lctx, idx, name).is_some()
@@ -4348,6 +4561,8 @@ fn multi_block_allows_recite(
         next_is_bar: &mut caches.raw_next_is_bar,
         do_block_end: &mut caches.raw_do_block_end,
         following_do: &mut caches.raw_following_do,
+        follow_from_clean: &mut caches.raw_follow_from_clean,
+        follow_hard_false: &mut caches.raw_follow_hard_false,
         delim_end: &mut caches.raw_delim_end,
     };
     let mut i = first_clause_idx;
@@ -4572,6 +4787,8 @@ fn detect_multi_header<'a>(
             next_is_bar: &mut caches.raw_next_is_bar,
             do_block_end: &mut caches.raw_do_block_end,
             following_do: &mut caches.raw_following_do,
+            follow_from_clean: &mut caches.raw_follow_from_clean,
+            follow_hard_false: &mut caches.raw_follow_hard_false,
             delim_end: &mut caches.raw_delim_end,
         };
         recited_multi_clause_bar_with_lctx(&mut lctx, k, name).is_some()

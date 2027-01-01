@@ -959,7 +959,7 @@ pub(crate) fn has_top_level_semi_in_tokens(tokens: &[Spanned<Token>]) -> bool {
                     *after_comma = false;
                 }
                 if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
-                    tracker.on_atom();
+                    tracker.on_nested_group_complete();
                 }
                 prev = PrevTok::Other;
                 after_sep = false;
@@ -1612,9 +1612,9 @@ impl Lexer {
 
     fn on_lexed_atom_slow(&mut self) {
         let last_idx = self.tokens.len().checked_sub(1);
+        let is_label = last_idx.is_some_and(|idx| matches!(self.tokens[idx].item, Token::Label(_)));
         let consumed_by_discard = if let Some(idx) = last_idx {
             let is_lit = matches!(self.tokens[idx].item, Token::Lit(_));
-            let is_label = matches!(self.tokens[idx].item, Token::Label(_));
             let at_brace_entry_start = is_lit && self.is_at_brace_entry_start();
             let prev_is_dot = self.prev_surviving_is_dot();
             let in_list = matches!(self.current_delim(), Some(LexDelim::List));
@@ -1642,7 +1642,11 @@ impl Lexer {
         };
         if !consumed_by_discard {
             if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
-                tracker.on_atom();
+                if is_label {
+                    tracker.on_atom();
+                } else {
+                    tracker.on_nested_group_complete();
+                }
             }
         }
         if let Some((is_grammar, frame_idx)) = self.active_frame_ref() {
@@ -2082,7 +2086,7 @@ impl Lexer {
                 };
                 if !consumed {
                     if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
-                        tracker.on_atom();
+                        tracker.on_nested_group_complete();
                     }
                 }
             }

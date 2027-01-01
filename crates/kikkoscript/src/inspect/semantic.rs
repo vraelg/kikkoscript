@@ -980,7 +980,7 @@ pub(super) fn build_semantic_tokens(
             }
             Token::Placeholder(_) => {
                 if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_atom();
+                    tracker.on_nested_group_complete();
                 }
                 line_idx.push_byte_range_tokens(b_start, b_end, TOK_PARAMETER, 0, &mut raw);
             }
@@ -1018,7 +1018,7 @@ pub(super) fn build_semantic_tokens(
             }
             Token::Lit(lit) => {
                 if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_atom();
+                    tracker.on_nested_group_complete();
                 }
                 match lit {
                 Lit::Integer(_) if prev_is_dot => {

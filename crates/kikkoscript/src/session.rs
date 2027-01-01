@@ -392,7 +392,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                         prev_word = None;
                         mark_curly_entry_non_start(&mut delim_stack);
                         if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                            tracker.on_atom();
+                            tracker.on_nested_group_complete();
                         }
                     }
                     continue;
@@ -420,7 +420,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                         prev_word = None;
                         mark_curly_entry_non_start(&mut delim_stack);
                         if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                            tracker.on_atom();
+                            tracker.on_nested_group_complete();
                         }
                     }
                     continue;
@@ -449,7 +449,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                             prev_word = None;
                             mark_curly_entry_non_start(&mut delim_stack);
                             if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                                tracker.on_atom();
+                                tracker.on_nested_group_complete();
                             }
                         }
                         continue;
@@ -488,7 +488,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                 prev_word = None;
                 mark_curly_entry_non_start(&mut delim_stack);
                 if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_atom();
+                    tracker.on_nested_group_complete();
                 }
             }
             continue;
@@ -514,7 +514,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                 prev_word = None;
                 mark_curly_entry_non_start(&mut delim_stack);
                 if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_atom();
+                    tracker.on_nested_group_complete();
                 }
             }
             continue;
@@ -542,7 +542,7 @@ pub fn is_balanced_input(input: &str) -> bool {
                 prev_word = None;
                 mark_curly_entry_non_start(&mut delim_stack);
                 if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_atom();
+                    tracker.on_nested_group_complete();
                 }
             }
             continue;
