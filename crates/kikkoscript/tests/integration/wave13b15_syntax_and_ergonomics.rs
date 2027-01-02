@@ -7314,16 +7314,32 @@ fn wave13b15_audit_r15_correctness_regressions() {
     );
 
     // 2. R15-B-CRIT-1: Panel B Repro 1 (4-block, evaluates to 42) and Repro 2 (5-block).
+    //    Under R21-B-HIGH-1 (dropping `k == t + 1`), barless match arms (`do y -> y + 1 end`)
+    //    resolve an inner tentative `match` even after `+ x` (`[false, true]` / `[true, true]`),
+    //    whereas a parenthesized non-arms block (`do (y -> y + 1) end`, `can_be_arms == false`)
+    //    remains a value argument to `x` (`[false, false]` / `[true, false]`).
     assert_all_frontends_i64(
         &mut host,
-        "R15-B-CRIT-1_repro1_4block",
-        "a = v -> v + 10\nx = f -> f 10\ncond = 1\nmatch a match cond do | _ -> 10 end + match cond do | _ -> 11 end + x do y -> y + 1 end do | z -> z end\n",
+        "R15-B-CRIT-1_repro1_4block_non_arms",
+        "a = v -> v + 10\nx = f -> f 10\ncond = 1\nmatch a match cond do | _ -> 10 end + match cond do | _ -> 11 end + x do (y -> y + 1) end do | z -> z end\n",
         42,
     );
     assert_all_frontends_i64(
         &mut host,
-        "R15-B-CRIT-1_repro2_5block",
-        "a = v -> v\nx = f -> f 10\ncond = 1\nmatch a match cond do | true -> 10 | else -> 0 end + match cond do | _ -> 11 end + x do y -> y + 1 end do | z -> z + 9 end do | w -> w + 1 end\n",
+        "R15-B-CRIT-1_repro2_5block_non_arms",
+        "a = v -> v\nx = f -> f 10\ncond = 1\nmatch a match cond do | true -> 10 | else -> 0 end + match cond do | _ -> 11 end + x do (y -> y + 1) end do | z -> z + 9 end do | w -> w + 1 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-CRIT-1_repro1_4block_barless_arms",
+        "a = v -> v + 10\nx = 10\ncond = 1\nmatch a match cond do | _ -> 10 end + match cond do | true -> 11 | else -> 0 end + x do y -> y + 1 end do | z -> z end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R15-B-CRIT-1_repro2_5block_barless_arms",
+        "a = v -> v\nx = 10\ncond = 1\nmatch a match cond do | true -> 10 | else -> 0 end + match cond do | true -> 11 | else -> 0 end + x do y -> y + 1 end do | z -> z + 9 end do | w -> w + 1 end\n",
         42,
     );
 

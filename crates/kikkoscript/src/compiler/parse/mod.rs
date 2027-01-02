@@ -231,10 +231,17 @@ pub(crate) type OwnerBlockCacheKey = (u64, usize, usize, u8);
 /// commas when no tentative non-bar frame is active) in O(1).
 #[derive(Debug, Default)]
 pub(crate) struct OwnerJumpTable {
+    pub(crate) base: usize,
     pub(crate) len: usize,
     pub(crate) next_interesting: Vec<usize>,
     pub(crate) next_non_comma: Vec<usize>,
+    pub(crate) next_non_comma_or_eq: Vec<usize>,
+    pub(crate) next_normal_skip_eq: Vec<usize>,
+    pub(crate) next_normal_skip_comma_eq: Vec<usize>,
     pub(crate) next_stmt_split: Vec<usize>,
+    pub(crate) next_handle_or_restart: Vec<usize>,
+    pub(crate) next_semi: Vec<usize>,
+    pub(crate) next_bind_eq: Vec<usize>,
     pub(crate) last_with: Option<usize>,
     pub(crate) last_eq: Option<usize>,
     pub(crate) exposed_splits_built: bool,
@@ -243,6 +250,59 @@ pub(crate) struct OwnerJumpTable {
     pub(crate) match_with: Vec<usize>,
     pub(crate) handle_depth_at: Vec<usize>,
     pub(crate) handles_by_depth: Vec<Vec<(usize, usize)>>,
+    pub(crate) innermost_open_handle: Vec<usize>,
+}
+
+impl OwnerJumpTable {
+    #[inline]
+    pub(crate) fn covers(&self, start: usize, end: usize) -> bool {
+        self.base <= start && self.len >= end
+    }
+
+    #[inline]
+    pub(crate) fn next_interesting_at(&self, k: usize) -> usize {
+        self.next_interesting[k - self.base]
+    }
+
+    #[inline]
+    pub(crate) fn next_non_comma_at(&self, k: usize) -> usize {
+        self.next_non_comma[k - self.base]
+    }
+
+    #[inline]
+    pub(crate) fn next_non_comma_or_eq_at(&self, k: usize) -> usize {
+        self.next_non_comma_or_eq[k - self.base]
+    }
+
+    #[inline]
+    pub(crate) fn next_normal_skip_eq_at(&self, k: usize) -> usize {
+        self.next_normal_skip_eq[k - self.base]
+    }
+
+    #[inline]
+    pub(crate) fn next_normal_skip_comma_eq_at(&self, k: usize) -> usize {
+        self.next_normal_skip_comma_eq[k - self.base]
+    }
+
+    #[inline]
+    pub(crate) fn next_stmt_split_at(&self, k: usize) -> usize {
+        self.next_stmt_split[k - self.base]
+    }
+
+    #[inline]
+    pub(crate) fn next_handle_or_restart_at(&self, k: usize) -> usize {
+        self.next_handle_or_restart[k - self.base]
+    }
+
+    #[inline]
+    pub(crate) fn next_semi_at(&self, k: usize) -> usize {
+        self.next_semi[k - self.base]
+    }
+
+    #[inline]
+    pub(crate) fn next_bind_eq_at(&self, k: usize) -> usize {
+        self.next_bind_eq[k - self.base]
+    }
 }
 
 /// Per-pass memoization for `find_owner_block` / `find_owner_block_view`,
@@ -260,12 +320,13 @@ pub(crate) struct OwnerJumpTable {
 pub(crate) struct OwnerBlockCache {
     pub(crate) full: HashMap<OwnerBlockCacheKey, Option<usize>>,
     pub(crate) definite: HashMap<(u64, usize, u8), usize>,
+    pub(crate) tentative_req_range: HashMap<(u64, usize, u8), (usize, usize)>,
     pub(crate) handle_with_end: HashMap<(u64, usize), usize>,
-    pub(crate) handle_with_none_len: HashMap<(u64, usize), (usize, usize)>,
-    pub(crate) bind_eq_end: HashMap<(u64, usize), usize>,
+    pub(crate) handle_with_none_len: HashMap<(u64, usize), usize>,
+    pub(crate) bind_eq_end: HashMap<(u64, usize), (usize, Option<usize>)>,
     pub(crate) bind_eq_none_len: HashMap<(u64, usize), usize>,
     pub(crate) bind_unclosed_len: HashMap<(u64, usize), usize>,
-    pub(crate) handle_unclosed_len: HashMap<(u64, usize), (usize, usize)>,
+    pub(crate) handle_unclosed_len: HashMap<(u64, usize), usize>,
     pub(crate) where_guard_end: HashMap<(u64, usize), usize>,
     pub(crate) where_guard_none_len: HashMap<(u64, usize), usize>,
     pub(crate) jumps: HashMap<u64, OwnerJumpTable>,
@@ -763,7 +824,9 @@ impl Parser {
             }
             idx += 2;
         }
-        if matches!(trees.get(idx).map(|t| &t.item), Some(TokenTree::Block(_))) {
+        if matches!(trees.get(idx).map(|t| &t.item), Some(TokenTree::Block(_)))
+            && !control::block_starts_with_bar(&trees[idx].item)
+        {
             Some(idx)
         } else {
             None
@@ -4532,11 +4595,12 @@ impl Parser {
                 .iter()
                 .any(|t| matches!(&t.item, TokenTree::Op(op, _) if op == "="));
         self.in_type_expr = true;
-        let res = if prev || has_assign_ahead {
+        let res = if prev || has_assign_ahead || self.in_pattern {
             // Top-level binding annotation (`raw :: Port -> Int = ...`,
-            // `make :: Int -> Port can Condition = ...`) or record type
-            // field (`{ f :: Int -> Int, g :: Bool }`): allow `=>`, `->`,
-            // `can`, `|`, `&` directly without mandatory outer parens.
+            // `make :: Int -> Port can Condition = ...`), record type field
+            // (`{ f :: Int -> Int, g :: Bool }`), or typed pattern
+            // (`Some (f :: Int -> Int)` / `if-let f :: Int -> Int = ...`):
+            // allow `=>`, `->`, `can`, `|`, `&` directly without mandatory outer parens.
             cur.idx += 1;
             if cur.idx >= cur.trees.len() {
                 Err(Syntax::error(

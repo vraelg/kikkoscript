@@ -478,10 +478,10 @@ pub(crate) trait OwnerTokenView {
     }
 
     /// Recognizes `actions <Label|Iden> for <Label|Iden>(.<Label|Iden>)* <Block>`
-    /// strictly within `0..end.min(self.len())`, mirroring
-    /// `Parser::actions_header_block_idx` across every view implementation.
+    /// strictly within `0..end.min(self.len())` (rejecting `|`-led arm blocks),
+    /// mirroring `Parser::actions_header_block_idx` across every view implementation.
     #[inline]
-    fn is_actions_header(&self, idx: usize, end: usize) -> bool {
+    fn is_actions_header(&mut self, idx: usize, end: usize) -> bool {
         let bound = end.min(self.len());
         if idx + 4 >= bound
             || !self.is_label_or_iden(idx + 1)
@@ -497,7 +497,7 @@ pub(crate) trait OwnerTokenView {
             }
             cur += 2;
         }
-        cur < bound && self.is_block(cur)
+        cur < bound && self.is_block(cur) && !self.block_starts_with_bar(cur)
     }
 
     #[inline]
@@ -522,6 +522,11 @@ pub(crate) trait OwnerTokenView {
 
     #[inline]
     fn has_trait_impl_owners(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn is_absorbed_else_cond_bind(&self, _idx: usize) -> bool {
         false
     }
 }
@@ -709,7 +714,7 @@ fn control_bar_accepts(bar_kind: ControlBarKind, is_bar: bool) -> bool {
 /// Returns `true` when `tree` is a `TokenTree::Block` whose first token is `|`,
 /// unambiguously identifying a `do | ... end` arms block (since `|` is never a
 /// valid prefix expression operator).
-fn block_starts_with_bar(tree: &TokenTree) -> bool {
+pub(super) fn block_starts_with_bar(tree: &TokenTree) -> bool {
     matches!(
         tree,
         TokenTree::Block(lines)
@@ -931,12 +936,15 @@ struct OwnerBlockState {
     popped_optional_sealed: Vec<(usize, usize)>,
     definite_closed: Vec<(usize, ControlBarKind, bool, usize, bool)>,
     truncated_tentative: Vec<(usize, usize, ControlBarKind, usize)>,
+    truncated_req_ranges: Vec<(usize, usize, usize)>,
     mutate_peaks: Vec<(usize, usize)>,
+    bar_event_peaks: Vec<(usize, usize)>,
+    non_bar_lowest_h_peaks: Vec<(usize, usize)>,
     lowest_h0_events: Vec<usize>,
     last_unmatched_with_k: Option<usize>,
+    last_comma_seal_k: Option<usize>,
     ever_stack0_special: bool,
     saw_cond_bind_stop: bool,
-    max_reinterp_with_after: usize,
 }
 
 impl OwnerBlockState {
@@ -977,12 +985,15 @@ impl OwnerBlockState {
             popped_optional_sealed: Vec::new(),
             definite_closed: Vec::new(),
             truncated_tentative: Vec::new(),
+            truncated_req_ranges: Vec::new(),
             mutate_peaks: Vec::new(),
+            bar_event_peaks: Vec::new(),
+            non_bar_lowest_h_peaks: Vec::new(),
             lowest_h0_events: Vec::new(),
             last_unmatched_with_k: None,
+            last_comma_seal_k: None,
             ever_stack0_special: !needs_expr,
             saw_cond_bind_stop: false,
-            max_reinterp_with_after: 0,
         }
     }
 
@@ -1048,6 +1059,56 @@ impl OwnerBlockState {
     fn max_ancestor_mutate_k(&self, max_idx: usize) -> Option<usize> {
         let pos = self.mutate_peaks.partition_point(|&(idx, _)| idx <= max_idx);
         pos.checked_sub(1).map(|i| self.mutate_peaks[i].1)
+    }
+
+    #[inline]
+    fn record_bar_event_at(&mut self, idx: usize, k: usize) {
+        while self
+            .bar_event_peaks
+            .last()
+            .is_some_and(|&(pidx, pk)| pidx >= idx && pk <= k)
+        {
+            self.bar_event_peaks.pop();
+        }
+        if self
+            .bar_event_peaks
+            .last()
+            .is_none_or(|&(pidx, pk)| pidx < idx && pk < k)
+        {
+            self.bar_event_peaks.push((idx, k));
+        }
+    }
+
+    #[inline]
+    fn max_bar_event_below(&self, idx: usize) -> Option<usize> {
+        let pos = self.bar_event_peaks.partition_point(|&(bi, _)| bi < idx);
+        pos.checked_sub(1).map(|i| self.bar_event_peaks[i].1)
+    }
+
+    #[inline]
+    fn record_non_bar_lowest_h_at(&mut self, idx: usize, k: usize) {
+        while self
+            .non_bar_lowest_h_peaks
+            .last()
+            .is_some_and(|&(pidx, pk)| pidx >= idx && pk <= k)
+        {
+            self.non_bar_lowest_h_peaks.pop();
+        }
+        if self
+            .non_bar_lowest_h_peaks
+            .last()
+            .is_none_or(|&(pidx, pk)| pidx < idx && pk < k)
+        {
+            self.non_bar_lowest_h_peaks.push((idx, k));
+        }
+    }
+
+    #[inline]
+    fn max_non_bar_lowest_h_below(&self, idx: usize) -> Option<usize> {
+        let pos = self
+            .non_bar_lowest_h_peaks
+            .partition_point(|&(ni, _)| ni < idx);
+        pos.checked_sub(1).map(|i| self.non_bar_lowest_h_peaks[i].1)
     }
 
     #[inline]
@@ -1132,6 +1193,20 @@ impl OwnerBlockState {
         }
         if self.mutate_peaks.last().is_some_and(|&(pidx, _)| pidx == idx) {
             self.mutate_peaks.pop();
+        }
+        if self
+            .bar_event_peaks
+            .last()
+            .is_some_and(|&(pidx, _)| pidx == idx)
+        {
+            self.bar_event_peaks.pop();
+        }
+        if self
+            .non_bar_lowest_h_peaks
+            .last()
+            .is_some_and(|&(pidx, _)| pidx == idx)
+        {
+            self.non_bar_lowest_h_peaks.pop();
         }
         self.stack.pop()
     }
@@ -1287,12 +1362,13 @@ impl OwnerBlockState {
     }
 
     #[inline]
-    fn invalidate_popped(&mut self, is_bar: bool, push_k: usize) {
-        if is_bar {
+    fn invalidate_popped(&mut self, is_bar: bool, can_be_arms: bool, push_k: usize) {
+        if is_bar || can_be_arms {
             while self.popped_require.last().is_some_and(|&(s, _)| s > push_k) {
                 self.popped_require.pop();
             }
-        } else {
+        }
+        if !is_bar {
             while self.popped_disallow.last().is_some_and(|&(s, _)| s > push_k) {
                 self.popped_disallow.pop();
             }
@@ -1424,8 +1500,11 @@ impl OwnerBlockState {
         saw_unmatched_with: bool,
     ) {
         let IfInnerOwner::ExpectDo {
+            min_expr_start: top_min_expr_start,
             bar_kind,
             tentative: Some((top_t, top_cnt)),
+            push_k: top_push_k,
+            ever_special: top_ever_special,
             ..
         } = top_owner
         else {
@@ -1433,10 +1512,10 @@ impl OwnerBlockState {
         };
         let top_idx = self.stack.len() - 1;
         let top_accepts_unbarred =
-            !is_bar && bar_kind == ControlBarKind::Require && k == top_t + 1 && can_be_arms;
+            !is_bar && bar_kind == ControlBarKind::Require && can_be_arms;
         let top_accepts = control_bar_accepts(bar_kind, is_bar) || top_accepts_unbarred;
         if !top_accepts {
-            self.invalidate_popped(is_bar, 0);
+            self.invalidate_popped(is_bar, can_be_arms, 0);
             if can_be_arms {
                 if let Some(&(a, _)) = self.unsat_indices.last() {
                     let mut set_fb = false;
@@ -1458,6 +1537,7 @@ impl OwnerBlockState {
                     }
                     if set_fb {
                         self.record_mutate_at(a, k);
+                        self.record_bar_event_at(a, k);
                     }
                 }
             }
@@ -1477,7 +1557,7 @@ impl OwnerBlockState {
         });
         if let Some((a, a_push_k)) = unsat_candidate {
             self.record_truncated_child(a, a + 1, k);
-            self.invalidate_popped(is_bar, a_push_k);
+            self.invalidate_popped(is_bar, can_be_arms, a_push_k);
             let has_barrier = self.has_barrier_between(a, top_idx, is_bar)
                 || (top_accepts_unbarred && a + 1 < top_idx);
             if !has_barrier {
@@ -1503,6 +1583,9 @@ impl OwnerBlockState {
                 }
                 self.truncate_stack(a + 1);
                 self.mark_top_tentative(k, pending_sum.max(1));
+                if Self::is_bar_owner(&self.stack[a]) {
+                    self.record_bar_event_at(a, k);
+                }
             } else {
                 if top_cnt > 1 {
                     if let Some(IfInnerOwner::ExpectDo {
@@ -1515,19 +1598,63 @@ impl OwnerBlockState {
                     self.record_mutate_at(top_idx, k);
                 } else {
                     self.pop_frame();
+                    let bar_safe = bar_kind != ControlBarKind::Disallow
+                        || self
+                            .max_bar_event_below(top_idx)
+                            .is_none_or(|mk| mk < top_push_k);
+                    if bar_safe && self.handle_before_with_stack.is_empty() {
+                        self.record_definite_close(
+                            top_owner,
+                            top_idx,
+                            k,
+                            is_bar || top_accepts_unbarred,
+                            saw_unmatched_with,
+                            false,
+                        );
+                        if bar_kind == ControlBarKind::Require
+                            && !top_ever_special
+                            && self
+                                .inplace_tentative_indices
+                                .range(..top_idx)
+                                .next()
+                                .is_none()
+                        {
+                            if let Some(s) = top_min_expr_start {
+                                let isolated_req = (!saw_unmatched_with
+                                    || self.last_unmatched_with_k.is_none_or(|wk| wk < top_push_k))
+                                    && self
+                                        .non_bar_indices
+                                        .last()
+                                        .and_then(|&(_, fk)| fk)
+                                        .is_none_or(|fk| fk < top_push_k)
+                                    && self
+                                        .max_bar_event_below(top_idx)
+                                        .is_none_or(|mk| mk < top_push_k);
+                                if isolated_req {
+                                    self.truncated_req_ranges.push((s, top_t, k));
+                                }
+                            }
+                        }
+                    }
                 }
-                if is_bar && bar_kind == ControlBarKind::Require {
+                if (is_bar || top_accepts_unbarred) && bar_kind == ControlBarKind::Require {
                     self.maybe_clear_top_comma_sealed(k);
                 }
                 if a == 0 {
                     self.ever_stack0_special = true;
                 }
                 self.mark_tentative_at(a, k, 1, true);
+                if Self::is_bar_owner(&self.stack[a]) {
+                    self.record_bar_event_at(a, k);
+                }
+                if !is_bar {
+                    self.record_non_bar_lowest_h_at(a, k);
+                }
             }
             return;
         }
 
-        self.invalidate_popped(is_bar, 0);
+        self.invalidate_popped(is_bar, can_be_arms, 0);
         let unsat_top = self.unsat_indices.last().map(|&(u, _)| u);
         let lowest_h = self.lowest_accepting_tentative_above(unsat_top, top_idx, is_bar);
         let parent_idx = self.stack.len() - 2;
@@ -1560,6 +1687,33 @@ impl OwnerBlockState {
                     saw_unmatched_with,
                     false,
                 );
+            } else if self.handle_before_with_stack.is_empty() {
+                if let IfInnerOwner::ExpectDo {
+                    min_expr_start: Some(s),
+                    bar_kind: bk @ (ControlBarKind::Disallow | ControlBarKind::Optional),
+                    tentative: Some((top_t, _)),
+                    push_k,
+                    ever_special: false,
+                    ..
+                } = top_owner
+                {
+                    let bar_safe = bk == ControlBarKind::Optional
+                        || self
+                            .max_bar_event_below(top_idx)
+                            .is_none_or(|mk| mk < push_k);
+                    if bar_safe {
+                        self.definite_closed.push((s, bk, true, k, false));
+                        if bk == ControlBarKind::Disallow
+                            && self.last_comma_seal_k.is_none_or(|ck| ck < push_k)
+                        {
+                            let trunc_b = self
+                                .max_non_bar_lowest_h_below(top_idx)
+                                .filter(|&lk| lk > top_t)
+                                .unwrap_or(top_t);
+                            self.truncated_tentative.push((k, s, bk, trunc_b));
+                        }
+                    }
+                }
             }
         }
         if let Some(h) = lowest_h {
@@ -1571,6 +1725,12 @@ impl OwnerBlockState {
                 *hb = k;
             }
             self.record_mutate_at(h, k);
+            if Self::is_bar_owner(&self.stack[h]) {
+                self.record_bar_event_at(h, k);
+            }
+            if !is_bar && Self::is_non_bar_owner(&self.stack[h]) {
+                self.record_non_bar_lowest_h_at(h, k);
+            }
             self.inplace_tentative_indices.insert(h);
             if h == 0 {
                 self.lowest_h0_events.push(k);
@@ -1578,7 +1738,7 @@ impl OwnerBlockState {
                 self.mark_special_at(h);
             }
         }
-        if is_bar && bar_kind == ControlBarKind::Require {
+        if (is_bar || top_accepts_unbarred) && bar_kind == ControlBarKind::Require {
             self.maybe_clear_top_comma_sealed(k);
         }
     }
@@ -1610,9 +1770,9 @@ impl OwnerBlockState {
                         self.stack.last(),
                         Some(&IfInnerOwner::ExpectDo {
                             bar_kind: ControlBarKind::Require,
-                            tentative: Some((t, _)),
+                            tentative: Some(_),
                             ..
-                        }) if k == t + 1 && can_be_arms
+                        }) if can_be_arms
                     )
                 {
                     self.record_nb_finalize(k);
@@ -1626,9 +1786,9 @@ impl OwnerBlockState {
             let should_finalize_inner = match self.stack.last() {
                 Some(&IfInnerOwner::ExpectDo {
                     bar_kind: ControlBarKind::Require,
-                    tentative: Some((t, _)),
+                    tentative: Some(_),
                     ..
-                }) => !is_bar && !(k == t + 1 && can_be_arms) && self.has_exposed_non_bar(),
+                }) => !is_bar && !can_be_arms && self.has_exposed_non_bar(),
                 Some(&IfInnerOwner::ExpectDo {
                     bar_kind: ControlBarKind::Disallow,
                     tentative: Some((t, _)),
@@ -1694,8 +1854,10 @@ impl OwnerBlockState {
                 if let Some(IfInnerOwner::ExpectDo {
                     min_expr_start,
                     bar_kind,
-                    tentative: Some((t, _)),
+                    tentative: Some((t, cnt)),
                     comma_sealed,
+                    push_k,
+                    ever_special,
                     ..
                 }) = self.pop_frame()
                 {
@@ -1709,6 +1871,34 @@ impl OwnerBlockState {
                             sealed_cascade_k = Some(sealed_cascade_k.map_or(ck, |p| p.max(ck)));
                         }
                     }
+                    if bar_kind == ControlBarKind::Disallow && is_bar {
+                        if let Some(&bi) = self.bar_indices.last() {
+                            self.record_bar_event_at(bi, k);
+                        }
+                    }
+                    if bar_kind == ControlBarKind::Require
+                        && !is_bar
+                        && !can_be_arms
+                        && cnt == 1
+                        && !ever_special
+                        && self.handle_before_with_stack.is_empty()
+                    {
+                        if let Some(s) = min_expr_start {
+                            let isolated_req = (!saw_unmatched_with
+                                || self.last_unmatched_with_k.is_none_or(|wk| wk < push_k))
+                                && self
+                                    .non_bar_indices
+                                    .last()
+                                    .and_then(|&(_, fk)| fk)
+                                    .is_none_or(|fk| fk < push_k)
+                                && self
+                                    .max_bar_event_below(popped_idx)
+                                    .is_none_or(|mk| mk < push_k);
+                            if isolated_req {
+                                self.truncated_req_ranges.push((s, t, k));
+                            }
+                        }
+                    }
                     if bar_kind == ControlBarKind::Require && !is_bar {
                         self.record_nb_finalize(k);
                     }
@@ -1720,7 +1910,7 @@ impl OwnerBlockState {
                                 .next()
                                 .is_none()
                         {
-                            if bar_kind == ControlBarKind::Require && !(k == t + 1 && can_be_arms) {
+                            if bar_kind == ControlBarKind::Require && !can_be_arms {
                                 self.popped_require.push((s, t));
                             } else if bar_kind == ControlBarKind::Disallow {
                                 if was_sealed_pop {
@@ -1768,7 +1958,7 @@ impl OwnerBlockState {
                 ) => {
                     let top_idx = self.stack.len() - 1;
                     let push_k = self.unsat_indices.last().map_or(0, |&(_, pk)| pk);
-                    self.invalidate_popped(is_bar, push_k);
+                    self.invalidate_popped(is_bar, can_be_arms, push_k);
                     let rejected = (bar_kind == ControlBarKind::Disallow && is_bar)
                         || (bar_kind == ControlBarKind::Require
                             && min_expr_start.is_some()
@@ -1797,6 +1987,7 @@ impl OwnerBlockState {
                         }
                         if set_fna {
                             self.record_mutate_at(top_idx, k);
+                            self.record_bar_event_at(top_idx, k);
                         }
                     }
                 }
@@ -1816,14 +2007,14 @@ impl OwnerBlockState {
                 }
                 Some(IfInnerOwner::HandleBeforeWith(_) | IfInnerOwner::BindBeforeEq(_)) => {
                     let push_k = self.unsat_indices.last().map_or(0, |&(_, pk)| pk);
-                    self.invalidate_popped(is_bar, push_k);
+                    self.invalidate_popped(is_bar, can_be_arms, push_k);
                 }
                 None => {}
             }
             return None;
         }
 
-        self.invalidate_popped(is_bar, 0);
+        self.invalidate_popped(is_bar, can_be_arms, 0);
         let IfInnerOwner::ExpectDo {
             min_expr_start,
             bar_kind,
@@ -1834,8 +2025,8 @@ impl OwnerBlockState {
             unreachable!();
         };
         if bar_kind == ControlBarKind::Require {
-            if let Some((t, cnt)) = tentative {
-                let accepts = is_bar || (k == t + 1 && can_be_arms);
+            if let Some((_, cnt)) = tentative {
+                let accepts = is_bar || can_be_arms;
                 if !accepts {
                     return None;
                 }
@@ -1935,6 +2126,7 @@ impl OwnerBlockState {
                 ) {
                     self.record_truncated_child(a, a + 1, k + 1);
                     self.mark_tentative_at(a, k + 1, 1, true);
+                    self.record_bar_event_at(a, k + 1);
                     return k + 2;
                 }
             }
@@ -1996,6 +2188,9 @@ impl OwnerBlockState {
                 ) {
                     self.record_truncated_child(a, a + 1, gb);
                     self.mark_tentative_at(a, gb, 1, true);
+                    if Self::is_bar_owner(&self.stack[a]) {
+                        self.record_bar_event_at(a, gb);
+                    }
                 }
             }
         }
@@ -2003,68 +2198,81 @@ impl OwnerBlockState {
 }
 
 #[inline]
-fn is_owner_interesting_tok<V: OwnerTokenView>(view: &V, idx: usize) -> (bool, bool) {
+fn owner_tok_jump_bits<V: OwnerTokenView>(view: &V, idx: usize) -> u8 {
+    // bit 0: interesting, bit 1: non-comma, bit 2: non-comma-or-eq,
+    // bit 3: normal-skip-eq, bit 4: normal-skip-comma-eq, bit 5: bind-eq scan
+    const ALL: u8 = 0b011111;
+    const BIND_EQ: u8 = 0b100000;
     if view.is_block(idx) || view.is_stmt_break(idx) || view.is_semi(idx) {
-        return (true, true);
+        return ALL | BIND_EQ;
     }
     if let Some(op) = view.op_str(idx) {
         return match op {
-            "," => (true, false),
-            "=" | "->" => (true, true),
-            _ => (false, false),
+            "," => 0b01001 | BIND_EQ,
+            "=" => 0b00011 | BIND_EQ,
+            "->" => 0b00111 | BIND_EQ,
+            "::" | "|>" | "|?>" => BIND_EQ,
+            _ => 0,
         };
     }
     if let Some(s) = view.iden_str(idx) {
-        let interesting = matches!(
-            s,
-            "handle"
-                | "restart"
-                | "with"
-                | "if-let"
-                | "when-match"
-                | "if"
-                | "match"
-                | "when-pipe"
-                | "some-pipe"
-                | "cond"
-                | "grammar"
-                | "actions"
-                | "handler"
-                | "on-effect"
-                | "on-raise"
-                | "on-warn"
-                | "on-restart"
-                | "module"
-                | "else"
-                | "where"
-                | "trait"
-                | "impl"
-        );
-        return (interesting, interesting);
+        return match s {
+            "if-let" | "when-match" | "if" => ALL | BIND_EQ,
+            "handle" | "restart" | "with" | "match" | "when-pipe" | "some-pipe" | "handler"
+            | "on-effect" | "on-raise" | "on-warn" | "on-restart" | "module" => ALL,
+            "cond" if view.is_block(idx + 1) => ALL,
+            "grammar" if view.is_block(idx + 1) || view.is_block(idx + 2) => ALL,
+            "actions" if view.iden_str(idx + 2) == Some("for") => ALL,
+            "trait" | "impl" if view.has_trait_impl_owners() => ALL,
+            "else" | "where" => 0b00111 | BIND_EQ,
+            _ => 0,
+        };
     }
-    (false, false)
+    0
 }
 
-fn ensure_owner_jumps<'a, V: OwnerTokenView>(
+fn ensure_owner_jumps_range<'a, V: OwnerTokenView>(
     cache: &'a mut super::OwnerBlockCache,
     view: &V,
     slice_id: u64,
+    start: usize,
     end: usize,
 ) -> &'a super::OwnerJumpTable {
-    let needs_build = cache.jumps.get(&slice_id).is_none_or(|t| t.len < end);
+    let needs_build = cache
+        .jumps
+        .get(&slice_id)
+        .is_none_or(|t| !t.covers(start, end));
     if needs_build {
+        let base = match cache.jumps.get(&slice_id) {
+            Some(t) if start < t.base => 0,
+            Some(t) => t.base,
+            None => start,
+        };
         let build_len = view.len().max(end);
-        let mut next_interesting = vec![build_len; build_len + 1];
-        let mut next_non_comma = vec![build_len; build_len + 1];
-        let mut next_stmt_split = vec![build_len; build_len + 1];
+        let span_len = build_len.saturating_sub(base);
+        let mut next_interesting = vec![build_len; span_len + 1];
+        let mut next_non_comma = vec![build_len; span_len + 1];
+        let mut next_non_comma_or_eq = vec![build_len; span_len + 1];
+        let mut next_normal_skip_eq = vec![build_len; span_len + 1];
+        let mut next_normal_skip_comma_eq = vec![build_len; span_len + 1];
+        let mut next_stmt_split = vec![build_len; span_len + 1];
+        let mut next_handle_or_restart = vec![build_len; span_len + 1];
+        let mut next_semi = vec![build_len; span_len + 1];
+        let mut next_bind_eq = vec![build_len; span_len + 1];
         let mut cur_int = build_len;
         let mut cur_nc = build_len;
+        let mut cur_nce = build_len;
+        let mut cur_nse = build_len;
+        let mut cur_nsce = build_len;
         let mut cur_ss = build_len;
+        let mut cur_hr = build_len;
+        let mut cur_semi = build_len;
+        let mut cur_beq = build_len;
         let mut last_with: Option<usize> = None;
         let mut last_eq: Option<usize> = None;
-        for idx in (0..build_len).rev() {
-            let (is_int, is_nc) = is_owner_interesting_tok(view, idx);
-            if is_int {
+        for idx in (base..build_len).rev() {
+            let bits = owner_tok_jump_bits(view, idx);
+            if (bits & 1) != 0 {
                 cur_int = idx;
                 let iden = view.iden_str(idx);
                 if last_with.is_none() && iden == Some("with") {
@@ -2073,7 +2281,13 @@ fn ensure_owner_jumps<'a, V: OwnerTokenView>(
                 if last_eq.is_none() && view.op_str(idx) == Some("=") {
                     last_eq = Some(idx);
                 }
-                if view.is_semi(idx) || view.is_stmt_break(idx) {
+                if matches!(iden, Some("handle" | "restart")) {
+                    cur_hr = idx;
+                }
+                if view.is_semi(idx) {
+                    cur_semi = idx;
+                    cur_ss = idx;
+                } else if view.is_stmt_break(idx) {
                     cur_ss = idx;
                 } else if matches!(iden, Some("else" | "handle" | "restart")) {
                     let prev_is_dot = idx > 0 && view.op_str(idx - 1) == Some(".");
@@ -2084,20 +2298,46 @@ fn ensure_owner_jumps<'a, V: OwnerTokenView>(
                     }
                 }
             }
-            if is_nc {
+            if (bits & 2) != 0 {
                 cur_nc = idx;
             }
-            next_interesting[idx] = cur_int;
-            next_non_comma[idx] = cur_nc;
-            next_stmt_split[idx] = cur_ss;
+            if (bits & 4) != 0 {
+                cur_nce = idx;
+            }
+            if (bits & 8) != 0 {
+                cur_nse = idx;
+            }
+            if (bits & 16) != 0 {
+                cur_nsce = idx;
+            }
+            if (bits & 32) != 0 {
+                cur_beq = idx;
+            }
+            let rel = idx - base;
+            next_interesting[rel] = cur_int;
+            next_non_comma[rel] = cur_nc;
+            next_non_comma_or_eq[rel] = cur_nce;
+            next_normal_skip_eq[rel] = cur_nse;
+            next_normal_skip_comma_eq[rel] = cur_nsce;
+            next_stmt_split[rel] = cur_ss;
+            next_handle_or_restart[rel] = cur_hr;
+            next_semi[rel] = cur_semi;
+            next_bind_eq[rel] = cur_beq;
         }
         cache.jumps.insert(
             slice_id,
             super::OwnerJumpTable {
+                base,
                 len: build_len,
                 next_interesting,
                 next_non_comma,
+                next_non_comma_or_eq,
+                next_normal_skip_eq,
+                next_normal_skip_comma_eq,
                 next_stmt_split,
+                next_handle_or_restart,
+                next_semi,
+                next_bind_eq,
                 last_with,
                 last_eq,
                 exposed_splits_built: false,
@@ -2106,10 +2346,76 @@ fn ensure_owner_jumps<'a, V: OwnerTokenView>(
                 match_with: Vec::new(),
                 handle_depth_at: Vec::new(),
                 handles_by_depth: Vec::new(),
+                innermost_open_handle: Vec::new(),
             },
         );
     }
     cache.jumps.get(&slice_id).unwrap()
+}
+
+#[inline]
+fn ensure_owner_jumps<'a, V: OwnerTokenView>(
+    cache: &'a mut super::OwnerBlockCache,
+    view: &V,
+    slice_id: u64,
+    end: usize,
+) -> &'a super::OwnerJumpTable {
+    ensure_owner_jumps_range(cache, view, slice_id, 0, end)
+}
+
+#[inline]
+fn next_owner_jump_idx(
+    jumps: &super::OwnerJumpTable,
+    st: &OwnerBlockState,
+    stop_mode: OwnerStopMode,
+    k: usize,
+    end: usize,
+) -> usize {
+    let top_unsat = st
+        .unsat_indices
+        .last()
+        .is_some_and(|&(u, _)| u + 1 == st.stack.len());
+    let req_top_comma_noop = match st.stack.last() {
+        Some(&IfInnerOwner::ExpectDo {
+            bar_kind: ControlBarKind::Require,
+            tentative: Some((_, top_cnt)),
+            push_k: top_push_k,
+            ..
+        }) => {
+            let unsat_top = st.unsat_indices.last().map(|&(u, _)| u);
+            match st.tentative_non_bar_indices.iter().next_back().copied() {
+                None => true,
+                Some(idx) if unsat_top.is_some_and(|u| idx <= u) => true,
+                Some(idx) => matches!(
+                    st.stack[idx],
+                    IfInnerOwner::ExpectDo {
+                        comma_sealed: Some((sd, sc, pk)),
+                        last_mutate_k,
+                        ..
+                    } if (sd, sc) <= (st.stack.len() - 1, top_cnt)
+                        && top_push_k < pk
+                        && last_mutate_k.is_none_or(|mk| mk <= pk)
+                        && idx
+                            .checked_sub(1)
+                            .and_then(|p| st.max_ancestor_mutate_k(p))
+                            .is_none_or(|mk| mk < pk)
+                ),
+            }
+        }
+        _ => false,
+    };
+    let skip_comma =
+        st.tentative_non_bar_indices.is_empty() || top_unsat || req_top_comma_noop;
+    let skip_eq = !matches!(st.stack.last(), Some(IfInnerOwner::BindBeforeEq(_)));
+    let is_normal = stop_mode == OwnerStopMode::Normal;
+    let raw = match (is_normal, skip_comma, skip_eq) {
+        (true, true, true) => jumps.next_normal_skip_comma_eq_at(k),
+        (true, false, true) => jumps.next_normal_skip_eq_at(k),
+        (false, true, true) => jumps.next_non_comma_or_eq_at(k),
+        (_, true, false) => jumps.next_non_comma_at(k),
+        (_, false, _) => jumps.next_interesting_at(k),
+    };
+    raw.min(end)
 }
 
 #[inline]
@@ -2135,20 +2441,27 @@ fn ensure_exposed_stmt_splits<V: OwnerTokenView>(
     if owner_cache
         .jumps
         .get(&slice_id)
-        .is_some_and(|j| j.exposed_splits_built && j.len >= len)
+        .is_some_and(|j| j.exposed_splits_built && j.base == 0 && j.len >= len)
     {
         return;
     }
     let _ = ensure_owner_jumps(owner_cache, view, slice_id, len);
     let mut match_with = vec![usize::MAX; len + 1];
     let mut is_matched_with = vec![false; len + 1];
+    let mut innermost_open_handle = vec![usize::MAX; len + 1];
     let mut handle_stack: Vec<usize> = Vec::new();
     let mut k = 0usize;
+    let mut filled = 0usize;
     while k < len {
         let next_k = owner_cache
             .jumps
             .get(&slice_id)
-            .map_or(k, |j| j.next_non_comma[k].min(len));
+            .map_or(k, |j| j.next_non_comma_at(k).min(len));
+        let cur_top = handle_stack.last().copied().unwrap_or(usize::MAX);
+        while filled <= next_k {
+            innermost_open_handle[filled] = cur_top;
+            filled += 1;
+        }
         if next_k >= len {
             break;
         }
@@ -2183,6 +2496,11 @@ fn ensure_exposed_stmt_splits<V: OwnerTokenView>(
             }
         }
         k += 1;
+    }
+    let cur_top = handle_stack.last().copied().unwrap_or(usize::MAX);
+    while filled <= len {
+        innermost_open_handle[filled] = cur_top;
+        filled += 1;
     }
 
     let mut next_exposed_split = vec![len; len + 1];
@@ -2229,6 +2547,7 @@ fn ensure_exposed_stmt_splits<V: OwnerTokenView>(
     jt.match_with = match_with;
     jt.handle_depth_at = handle_depth_at;
     jt.handles_by_depth = handles_by_depth;
+    jt.innermost_open_handle = innermost_open_handle;
 }
 
 #[inline]
@@ -2338,6 +2657,7 @@ fn handle_with_end_reinterpreted<V: OwnerTokenView>(
     after_with >= 2
         && after_with < end
         && view.iden_str(after_with - 2) == Some("grammar")
+        && !(after_with >= 3 && view.op_str(after_with - 3) == Some("."))
         && view.is_block(after_with)
         && grammar_header_block_idx_view(view, after_with - 2, end, slice_id, grammar_cache)
             == Some(after_with)
@@ -2371,24 +2691,11 @@ fn commit_cond_bind_stop_stack(
     }
 }
 
-#[inline]
-fn record_none_valid_range(
-    map: &mut HashMap<(u64, usize), (usize, usize)>,
-    key: (u64, usize),
-    min_valid_end: usize,
-    end: usize,
-) {
-    map.entry(key)
-        .and_modify(|entry| {
-            if min_valid_end <= entry.0 && end >= entry.1 {
-                *entry = (min_valid_end, end);
-            } else if min_valid_end == entry.0 {
-                entry.1 = entry.1.max(end);
-            } else if end > entry.1 {
-                *entry = (min_valid_end, end);
-            }
-        })
-        .or_insert((min_valid_end, end));
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnerEofBreak {
+    None,
+    AtWith,
+    Unclosed,
 }
 
 fn commit_owner_block_hit(
@@ -2451,6 +2758,20 @@ fn commit_owner_block_hit(
             Some(blk),
         );
     }
+    let req_tag = OwnerBlockOpts::normal(ControlBarKind::Require, true)
+        .with_check_cond_bind_prev(cb_prev)
+        .cache_tag();
+    for &(s, t, end_k) in &st.truncated_req_ranges {
+        cache
+            .tentative_req_range
+            .entry((query.slice_id, s, req_tag))
+            .and_modify(|e| {
+                if e.0 == t && end_k > e.1 {
+                    e.1 = end_k;
+                }
+            })
+            .or_insert((t, end_k));
+    }
     let dis_tag = OwnerBlockOpts::normal(ControlBarKind::Disallow, true)
         .with_check_cond_bind_prev(cb_prev)
         .cache_tag();
@@ -2475,12 +2796,29 @@ fn commit_owner_block_eof(
     st: &OwnerBlockState,
     result: Option<usize>,
     saw_unmatched_with: bool,
-    broke_at_with: bool,
+    eof_break: OwnerEofBreak,
 ) {
     let tag = query.opts.cache_tag();
     cache
         .full
         .insert((query.slice_id, query.end, query.start, tag), result);
+    if eof_break == OwnerEofBreak::Unclosed {
+        let cb_prev = query.opts.check_cond_bind_prev;
+        for &(s, bk, needs_expr, blk, _) in &st.definite_closed {
+            cache.definite.insert(
+                (
+                    query.slice_id,
+                    s,
+                    OwnerBlockOpts::normal(bk, needs_expr)
+                        .with_check_cond_bind_prev(cb_prev)
+                        .definite_tag(),
+                ),
+                blk,
+            );
+        }
+        return;
+    }
+    let broke_at_with = eof_break == OwnerEofBreak::AtWith;
     if query.opts.stop_mode != OwnerStopMode::Normal {
         let def_tag = query.opts.definite_tag();
         for &(s, bk, needs_expr, blk, was_non_tentative) in &st.definite_closed {
@@ -2535,10 +2873,21 @@ fn commit_owner_block_eof(
             Some(blk),
         );
     }
-    let dis_tag = OwnerBlockOpts::normal(ControlBarKind::Disallow, true)
+    let req_tag = OwnerBlockOpts::normal(ControlBarKind::Require, true)
         .with_check_cond_bind_prev(cb_prev)
         .cache_tag();
-    let req_tag = OwnerBlockOpts::normal(ControlBarKind::Require, true)
+    for &(s, t, end_k) in &st.truncated_req_ranges {
+        cache
+            .tentative_req_range
+            .entry((query.slice_id, s, req_tag))
+            .and_modify(|e| {
+                if e.0 == t && end_k > e.1 {
+                    e.1 = end_k;
+                }
+            })
+            .or_insert((t, end_k));
+    }
+    let dis_tag = OwnerBlockOpts::normal(ControlBarKind::Disallow, true)
         .with_check_cond_bind_prev(cb_prev)
         .cache_tag();
     let opt_tag = OwnerBlockOpts::normal(ControlBarKind::Optional, true)
@@ -2708,17 +3057,11 @@ fn commit_owner_block_eof(
         for frame in &st.stack[1..] {
             match *frame {
                 IfInnerOwner::HandleBeforeWith(hk) => {
-                    let min_v = if st.max_reinterp_with_after > hk {
-                        st.max_reinterp_with_after
-                    } else {
-                        0
-                    };
-                    record_none_valid_range(
-                        &mut cache.handle_unclosed_len,
-                        (query.slice_id, hk),
-                        min_v,
-                        query.end,
-                    );
+                    let entry = cache
+                        .handle_unclosed_len
+                        .entry((query.slice_id, hk))
+                        .or_insert(0);
+                    *entry = (*entry).max(query.end);
                 }
                 IfInnerOwner::BindBeforeEq(bk) if no_open_handle => {
                     let entry = cache
@@ -2817,29 +3160,36 @@ pub(crate) fn find_owner_block_view<V: OwnerTokenView>(
         if let Some(&cached) = cache.full.get(&(slice_id, end, start, tag)) {
             return cached;
         }
+        if outer_kind == ControlBarKind::Require && opts.stop_mode == OwnerStopMode::Normal {
+            if let Some(&(t, max_end)) = cache.tentative_req_range.get(&(slice_id, start, tag)) {
+                if t < end && end <= max_end {
+                    return Some(t);
+                }
+            }
+        }
     }
-    if let Some(cache) = owner_cache.as_deref_mut() {
-        let _ = ensure_owner_jumps(cache, view, slice_id, end);
+    if end - start > 32 {
+        if let Some(cache) = owner_cache.as_deref_mut() {
+            let _ = ensure_owner_jumps_range(cache, view, slice_id, start, end);
+        }
     }
 
     let mut st = OwnerBlockState::new(start, outer_kind, opts.needs_expr);
     let mut saw_unmatched_with = false;
-    let mut broke_at_with = false;
+    let mut eof_break = OwnerEofBreak::None;
 
     let mut k = start;
     while k < end {
-        if let Some(cache) = owner_cache.as_deref() {
-            if let Some(jumps) = cache.jumps.get(&slice_id) {
-                let next_k = if st.tentative_non_bar_indices.is_empty() {
-                    jumps.next_non_comma[k].min(end)
-                } else {
-                    jumps.next_interesting[k].min(end)
-                };
-                if next_k >= end {
-                    break;
-                }
-                k = next_k;
+        if let Some(jumps) = owner_cache
+            .as_deref()
+            .and_then(|c| c.jumps.get(&slice_id))
+            .filter(|j| j.covers(k, end))
+        {
+            let next_k = next_owner_jump_idx(jumps, &st, opts.stop_mode, k, end);
+            if next_k >= end {
+                break;
             }
+            k = next_k;
         }
 
         if view.is_block(k) {
@@ -2952,6 +3302,7 @@ pub(crate) fn find_owner_block_view<V: OwnerTokenView>(
                                 if sealed_now {
                                     st.record_mutate_at(idx, k);
                                     st.comma_sealed_indices.insert(idx);
+                                    st.last_comma_seal_k = Some(k);
                                     st.tentative_unsealed_non_bar.remove(&idx);
                                     st.mark_special_at(idx);
                                 }
@@ -3006,9 +3357,6 @@ pub(crate) fn find_owner_block_view<V: OwnerTokenView>(
         let prev_is_dot = k > start && view.op_str(k - 1) == Some(".");
         let next_is_field_op =
             k + 1 < end && matches!(view.op_str(k + 1), Some("=" | "::"));
-        if !prev_is_dot && next_is_field_op && view.iden_str(k) == Some("with") {
-            st.max_reinterp_with_after = st.max_reinterp_with_after.max(k + 2);
-        }
         if !prev_is_dot && !next_is_field_op {
             if let Some(s) = view.iden_str(k) {
                 match s {
@@ -3061,21 +3409,34 @@ pub(crate) fn find_owner_block_view<V: OwnerTokenView>(
                             let unclosed = owner_cache.as_deref().is_some_and(|c| {
                                 c.jumps
                                     .get(&slice_id)
-                                    .and_then(|j| j.last_with)
-                                    .is_none_or(|lw| lw <= k)
+                                    .is_some_and(|j| {
+                                        j.covers(k, end) && j.last_with.is_none_or(|lw| lw <= k)
+                                    })
                                     || c.handle_unclosed_len
                                         .get(&(slice_id, k))
-                                        .is_some_and(|&(min_l, max_l)| min_l <= end && end <= max_l)
+                                        .is_some_and(|&max_l| end <= max_l)
                             });
                             if unclosed {
+                                eof_break = OwnerEofBreak::Unclosed;
                                 break;
                             }
                         }
                     }
                     "with" => {
                         if let Some((pos, hk)) = st.handle_before_with_stack.pop() {
-                            if let Some(cache) = owner_cache.as_deref_mut() {
-                                cache.handle_with_end.insert((slice_id, hk), k + 1);
+                            let boundary_reinterp = k + 1 == end
+                                && end < view.len()
+                                && handle_with_end_reinterpreted(
+                                    view,
+                                    k + 1,
+                                    view.len(),
+                                    slice_id,
+                                    grammar_cache.as_deref_mut(),
+                                );
+                            if !boundary_reinterp {
+                                if let Some(cache) = owner_cache.as_deref_mut() {
+                                    cache.handle_with_end.insert((slice_id, hk), k + 1);
+                                }
                             }
                             st.truncate_stack(pos + 1);
                             *st.stack.last_mut().unwrap() = IfInnerOwner::expect_no_expr(
@@ -3088,7 +3449,7 @@ pub(crate) fn find_owner_block_view<V: OwnerTokenView>(
                             saw_unmatched_with = true;
                             st.last_unmatched_with_k = Some(k);
                             if outer_kind == ControlBarKind::Require {
-                                broke_at_with = true;
+                                eof_break = OwnerEofBreak::AtWith;
                                 break;
                             }
                         }
@@ -3103,24 +3464,19 @@ pub(crate) fn find_owner_block_view<V: OwnerTokenView>(
                             if opts.stop_mode == OwnerStopMode::Normal
                                 && st.handle_before_with_stack.is_empty()
                             {
-                                let (unclosed, has_later_with) =
-                                    owner_cache.as_deref().map_or((false, false), |c| {
-                                        let j = c.jumps.get(&slice_id);
-                                        let u = j
-                                            .and_then(|jt| jt.last_eq)
-                                            .is_none_or(|le| le <= k)
-                                            || c.bind_unclosed_len
-                                                .get(&(slice_id, k))
-                                                .is_some_and(|&ul| ul >= end);
-                                        let lw = j
-                                            .and_then(|jt| jt.last_with)
-                                            .is_some_and(|w| w > k);
-                                        (u, lw)
-                                    });
+                                let unclosed = owner_cache.as_deref().is_some_and(|c| {
+                                    c.jumps
+                                        .get(&slice_id)
+                                        .is_some_and(|jt| {
+                                            jt.covers(k, end)
+                                                && jt.last_eq.is_none_or(|le| le <= k)
+                                        })
+                                        || c.bind_unclosed_len
+                                            .get(&(slice_id, k))
+                                            .is_some_and(|&ul| ul >= end)
+                                });
                                 if unclosed {
-                                    if has_later_with {
-                                        saw_unmatched_with = true;
-                                    }
+                                    eof_break = OwnerEofBreak::Unclosed;
                                     break;
                                 }
                             }
@@ -3160,10 +3516,6 @@ pub(crate) fn find_owner_block_view<V: OwnerTokenView>(
                             slice_id,
                             grammar_cache.as_deref_mut(),
                         ) {
-                            if gb == k + 2 && view.iden_str(k + 1) == Some("with") {
-                                st.max_reinterp_with_after =
-                                    st.max_reinterp_with_after.max(gb + 1);
-                            }
                             st.on_grammar_block(gb);
                             k = gb + 1;
                             continue;
@@ -3215,14 +3567,7 @@ pub(crate) fn find_owner_block_view<V: OwnerTokenView>(
         _ => None,
     };
     if let Some(cache) = owner_cache {
-        commit_owner_block_eof(
-            cache,
-            query,
-            &st,
-            result,
-            saw_unmatched_with,
-            broke_at_with,
-        );
+        commit_owner_block_eof(cache, query, &st, result, saw_unmatched_with, eof_break);
     }
     result
 }
@@ -3271,6 +3616,72 @@ pub(crate) struct ResolveCondOpts {
     pub(crate) check_cond_bind_prev: bool,
 }
 
+fn resolve_boundary_with_after_none<V: OwnerTokenView>(
+    view: &mut V,
+    handle_idx: usize,
+    end: usize,
+    slice_id: u64,
+    owner_cache: &mut super::OwnerBlockCache,
+    grammar_cache: &mut HashMap<(u64, usize), bool>,
+) -> Option<usize> {
+    if end <= handle_idx + 1
+        || view.iden_str(end - 1) != Some("with")
+        || (end - 1 > handle_idx + 1 && view.op_str(end - 2) == Some("."))
+    {
+        return None;
+    }
+    let next_semi = owner_cache
+        .jumps
+        .get(&slice_id)
+        .filter(|j| j.covers(handle_idx + 1, end))
+        .map_or(end, |j| j.next_semi_at(handle_idx + 1));
+    if next_semi < end - 1 {
+        return None;
+    }
+    let mut cur = handle_idx + 1;
+    while cur < end - 1 {
+        let h = owner_cache
+            .jumps
+            .get(&slice_id)
+            .filter(|j| j.covers(cur, end))
+            .map_or(end, |j| j.next_handle_or_restart_at(cur));
+        if h >= end - 1 {
+            break;
+        }
+        let prev_is_dot = h > handle_idx + 1 && view.op_str(h - 1) == Some(".");
+        let next_is_field_op = h + 1 < end && matches!(view.op_str(h + 1), Some("=" | "::"));
+        if prev_is_dot || next_is_field_op {
+            cur = h + 1;
+            continue;
+        }
+        if h > handle_idx + 1
+            && view.iden_str(h - 1) == Some("grammar")
+            && !(h >= handle_idx + 3 && view.op_str(h - 2) == Some("."))
+            && grammar_header_block_idx_view(view, h - 1, end, slice_id, Some(grammar_cache))
+                == Some(h + 1)
+        {
+            cur = h + 2;
+            continue;
+        }
+        if let Some(&after_with) = owner_cache.handle_with_end.get(&(slice_id, h)) {
+            if after_with < end
+                && !handle_with_end_reinterpreted(
+                    view,
+                    after_with,
+                    end,
+                    slice_id,
+                    Some(grammar_cache),
+                )
+            {
+                cur = after_with;
+                continue;
+            }
+        }
+        return None;
+    }
+    Some(end - 1)
+}
+
 fn find_matching_with_view<V: OwnerTokenView>(
     view: &mut V,
     handle_idx: usize,
@@ -3279,6 +3690,7 @@ fn find_matching_with_view<V: OwnerTokenView>(
     owner_cache: &mut super::OwnerBlockCache,
     grammar_cache: &mut HashMap<(u64, usize), bool>,
 ) -> Option<usize> {
+    let _ = ensure_owner_jumps_range(owner_cache, view, slice_id, handle_idx, end);
     if let Some(&after_with) = owner_cache.handle_with_end.get(&(slice_id, handle_idx)) {
         if after_with <= end
             && !handle_with_end_reinterpreted(view, after_with, end, slice_id, Some(grammar_cache))
@@ -3289,28 +3701,33 @@ fn find_matching_with_view<V: OwnerTokenView>(
     if owner_cache
         .handle_with_none_len
         .get(&(slice_id, handle_idx))
-        .is_some_and(|&(min_len, max_len)| min_len <= end && end <= max_len)
+        .is_some_and(|&max_len| end <= max_len)
     {
-        return None;
+        return resolve_boundary_with_after_none(
+            view,
+            handle_idx,
+            end,
+            slice_id,
+            owner_cache,
+            grammar_cache,
+        );
     }
     let last_with = owner_cache.jumps.get(&slice_id).and_then(|j| j.last_with);
     if last_with.is_none_or(|lw| lw <= handle_idx) {
-        record_none_valid_range(
-            &mut owner_cache.handle_with_none_len,
-            (slice_id, handle_idx),
-            0,
-            end,
-        );
+        let entry = owner_cache
+            .handle_with_none_len
+            .entry((slice_id, handle_idx))
+            .or_insert(0);
+        *entry = (*entry).max(end);
         return None;
     }
     let mut stack: Vec<usize> = vec![handle_idx];
-    let mut max_reinterp_after = 0usize;
     let mut k = handle_idx + 1;
     while k < end {
         let next_k = owner_cache
             .jumps
             .get(&slice_id)
-            .map_or(k, |j| j.next_non_comma[k].min(end));
+            .map_or(k, |j| j.next_non_comma_at(k).min(end));
         if next_k >= end {
             break;
         }
@@ -3321,18 +3738,12 @@ fn find_matching_with_view<V: OwnerTokenView>(
         let prev_is_dot = k > handle_idx + 1 && view.op_str(k - 1) == Some(".");
         let next_is_field_op =
             k + 1 < end && matches!(view.op_str(k + 1), Some("=" | "::"));
-        if !prev_is_dot && next_is_field_op && view.iden_str(k) == Some("with") {
-            max_reinterp_after = max_reinterp_after.max(k + 2);
-        }
         if !prev_is_dot && !next_is_field_op {
             match view.iden_str(k) {
                 Some("grammar") => {
                     if let Some(gb) =
                         grammar_header_block_idx_view(view, k, end, slice_id, Some(grammar_cache))
                     {
-                        if gb == k + 2 && view.iden_str(k + 1) == Some("with") {
-                            max_reinterp_after = max_reinterp_after.max(gb + 1);
-                        }
                         k = gb + 1;
                         continue;
                     }
@@ -3356,7 +3767,18 @@ fn find_matching_with_view<V: OwnerTokenView>(
                 }
                 Some("with") => {
                     if let Some(h) = stack.pop() {
-                        owner_cache.handle_with_end.insert((slice_id, h), k + 1);
+                        let boundary_reinterp = k + 1 == end
+                            && end < view.len()
+                            && handle_with_end_reinterpreted(
+                                view,
+                                k + 1,
+                                view.len(),
+                                slice_id,
+                                Some(grammar_cache),
+                            );
+                        if !boundary_reinterp {
+                            owner_cache.handle_with_end.insert((slice_id, h), k + 1);
+                        }
                         if stack.is_empty() {
                             return Some(k);
                         }
@@ -3368,19 +3790,21 @@ fn find_matching_with_view<V: OwnerTokenView>(
         k += 1;
     }
     for h in stack {
-        let min_v = if max_reinterp_after > h {
-            max_reinterp_after
-        } else {
-            0
-        };
-        record_none_valid_range(
-            &mut owner_cache.handle_with_none_len,
-            (slice_id, h),
-            min_v,
-            end,
-        );
+        let entry = owner_cache
+            .handle_with_none_len
+            .entry((slice_id, h))
+            .or_insert(0);
+        *entry = (*entry).max(end);
     }
     None
+}
+
+#[inline]
+fn cond_bind_next_disqualifies<V: OwnerTokenView>(view: &V, kw_idx: usize, end: usize) -> bool {
+    kw_idx + 1 < end
+        && (matches!(view.op_str(kw_idx + 1), Some("," | "->"))
+            || (matches!(view.iden_str(kw_idx + 1), Some("where" | "if"))
+                && !(kw_idx + 2 < end && matches!(view.op_str(kw_idx + 2), Some("=" | "::")))))
 }
 
 fn find_bind_eq_idx<V: OwnerTokenView>(
@@ -3390,9 +3814,9 @@ fn find_bind_eq_idx<V: OwnerTokenView>(
     slice_id: u64,
     check_cond_bind_prev: bool,
     owner_cache: &mut super::OwnerBlockCache,
-) -> Option<usize> {
-    if let Some(&eq_idx) = owner_cache.bind_eq_end.get(&(slice_id, kw_idx)) {
-        return (eq_idx < end).then_some(eq_idx);
+) -> Option<(usize, Option<usize>)> {
+    if let Some(&(eq_idx, guard_kw)) = owner_cache.bind_eq_end.get(&(slice_id, kw_idx)) {
+        return (eq_idx < end).then_some((eq_idx, guard_kw));
     }
     if owner_cache
         .bind_eq_none_len
@@ -3401,20 +3825,45 @@ fn find_bind_eq_idx<V: OwnerTokenView>(
     {
         return None;
     }
-    let last_eq = owner_cache.jumps.get(&slice_id).and_then(|j| j.last_eq);
-    if last_eq.is_none_or(|le| le <= kw_idx) {
-        owner_cache
+    if cond_bind_next_disqualifies(view, kw_idx, end) {
+        let e = owner_cache
             .bind_eq_none_len
-            .insert((slice_id, kw_idx), end);
+            .entry((slice_id, kw_idx))
+            .or_insert(0);
+        *e = (*e).max(end);
         return None;
     }
-    let mut stack: Vec<usize> = vec![kw_idx];
+    if owner_cache
+        .jumps
+        .get(&slice_id)
+        .is_some_and(|j| j.covers(kw_idx, end) && j.last_eq.is_none_or(|le| le <= kw_idx))
+    {
+        let e = owner_cache
+            .bind_eq_none_len
+            .entry((slice_id, kw_idx))
+            .or_insert(0);
+        *e = (*e).max(end);
+        return None;
+    }
+    struct BindEqFrame {
+        open_kw: usize,
+        guard_kw: Option<usize>,
+        in_type_ann: bool,
+        in_pipe_guard: bool,
+    }
+    let mut stack: Vec<BindEqFrame> = vec![BindEqFrame {
+        open_kw: kw_idx,
+        guard_kw: None,
+        in_type_ann: false,
+        in_pipe_guard: false,
+    }];
     let mut k = kw_idx + 1;
     while k < end {
         let next_k = owner_cache
             .jumps
             .get(&slice_id)
-            .map_or(k, |j| j.next_non_comma[k].min(end));
+            .filter(|j| j.covers(k, end))
+            .map_or(k, |j| j.next_bind_eq_at(k).min(end));
         if next_k >= end {
             break;
         }
@@ -3422,23 +3871,53 @@ fn find_bind_eq_idx<V: OwnerTokenView>(
         if view.is_semi(k) || view.is_stmt_break(k) {
             break;
         }
+        if view.is_block(k) {
+            if let Some(top) = stack.last_mut() {
+                top.in_type_ann = false;
+            }
+            k += 1;
+            continue;
+        }
         match view.op_str(k) {
             Some("=") => {
-                if let Some(open_kw) = stack.pop() {
-                    owner_cache.bind_eq_end.insert((slice_id, open_kw), k);
+                if let Some(frame) = stack.pop() {
+                    owner_cache
+                        .bind_eq_end
+                        .insert((slice_id, frame.open_kw), (k, frame.guard_kw));
                     if stack.is_empty() {
-                        return Some(k);
+                        return Some((k, frame.guard_kw));
+                    }
+                }
+            }
+            Some("::") => {
+                if let Some(top) = stack.last_mut() {
+                    top.in_type_ann = true;
+                }
+            }
+            Some(",") => {
+                if let Some(top) = stack.last_mut() {
+                    top.in_type_ann = false;
+                }
+            }
+            Some("|>" | "|?>") => {
+                if let Some(top) = stack.last_mut() {
+                    top.in_type_ann = false;
+                    if top.guard_kw.is_some() {
+                        top.in_pipe_guard = true;
                     }
                 }
             }
             Some("->") => {
-                let is_pipe_lambda = stack.last().is_some_and(|&open_kw| k >= open_kw + 3)
-                    && matches!(view.op_str(k - 2), Some("|>" | "|?>"));
-                if !is_pipe_lambda {
-                    if let Some(open_kw) = stack.pop() {
-                        owner_cache
+                let keep = stack
+                    .last()
+                    .is_some_and(|top| top.in_type_ann || top.in_pipe_guard);
+                if !keep {
+                    if let Some(frame) = stack.pop() {
+                        let e = owner_cache
                             .bind_eq_none_len
-                            .insert((slice_id, open_kw), end);
+                            .entry((slice_id, frame.open_kw))
+                            .or_insert(0);
+                        *e = (*e).max(end);
                         if stack.is_empty() {
                             return None;
                         }
@@ -3449,24 +3928,49 @@ fn find_bind_eq_idx<V: OwnerTokenView>(
                 let prev_is_dot = k > kw_idx + 1 && view.op_str(k - 1) == Some(".");
                 let next_is_field_op =
                     k + 1 < end && matches!(view.op_str(k + 1), Some("=" | "::"));
-                if !prev_is_dot
-                    && !next_is_field_op
-                    && matches!(view.iden_str(k), Some("if-let" | "when-match"))
-                {
-                    let next_disq = k + 1 < end
-                        && matches!(view.op_str(k + 1), Some("," | "->"));
-                    if !next_disq && (!check_cond_bind_prev || view.prev_allows_cond_bind(k)) {
-                        stack.push(k);
+                if !prev_is_dot && !next_is_field_op {
+                    match view.iden_str(k) {
+                        Some("if-let" | "when-match") => {
+                            if !cond_bind_next_disqualifies(view, k, end)
+                                && (!check_cond_bind_prev || view.prev_allows_cond_bind(k))
+                            {
+                                if let Some(top) = stack.last_mut() {
+                                    top.in_type_ann = false;
+                                }
+                                stack.push(BindEqFrame {
+                                    open_kw: k,
+                                    guard_kw: None,
+                                    in_type_ann: false,
+                                    in_pipe_guard: false,
+                                });
+                            }
+                        }
+                        Some("if" | "where") => {
+                            if let Some(top) = stack.last_mut() {
+                                top.in_type_ann = false;
+                                if top.guard_kw.is_none() && k > top.open_kw + 1 {
+                                    top.guard_kw = Some(k);
+                                }
+                            }
+                        }
+                        Some("else") => {
+                            if let Some(top) = stack.last_mut() {
+                                top.in_type_ann = false;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
         }
         k += 1;
     }
-    for open_kw in stack {
-        owner_cache
+    for frame in stack {
+        let e = owner_cache
             .bind_eq_none_len
-            .insert((slice_id, open_kw), end);
+            .entry((slice_id, frame.open_kw))
+            .or_insert(0);
+        *e = (*e).max(end);
     }
     None
 }
@@ -3482,25 +3986,35 @@ fn find_where_guard_end<V: OwnerTokenView>(
     let boundary_reinterp = end < view.len()
         && matches!(view.op_str(end), Some("=" | "::"))
         && end > guard_start
-        && matches!(
-            view.iden_str(end - 1),
-            Some("else" | "if-let" | "when-match")
-        );
+        && view.iden_str(end - 1) == Some("else");
+    let boundary_else_hit = || -> Option<usize> {
+        let prev_is_dot = end - 1 > guard_start && view.op_str(end - 2) == Some(".");
+        (!prev_is_dot).then_some(end - 1)
+    };
     if let Some(&found) = owner_cache.where_guard_end.get(&(slice_id, guard_start)) {
         if found < end {
             return Some(found);
         }
-        if !boundary_reinterp {
-            return None;
-        }
+        return if boundary_reinterp {
+            boundary_else_hit()
+        } else {
+            None
+        };
     }
-    if !boundary_reinterp
-        && owner_cache
-            .where_guard_none_len
-            .get(&(slice_id, guard_start))
-            .is_some_and(|&none_len| none_len >= end)
+    if let Some(&none_len) = owner_cache
+        .where_guard_none_len
+        .get(&(slice_id, guard_start))
     {
-        return None;
+        if none_len >= end {
+            return if boundary_reinterp {
+                boundary_else_hit()
+            } else {
+                None
+            };
+        }
+        if boundary_reinterp && none_len >= end - 1 {
+            return boundary_else_hit();
+        }
     }
 
     let mut bind_pat_depth = 0usize;
@@ -3511,7 +4025,8 @@ fn find_where_guard_end<V: OwnerTokenView>(
         let next_k = owner_cache
             .jumps
             .get(&slice_id)
-            .map_or(k, |j| j.next_non_comma[k].min(end));
+            .filter(|j| j.covers(k, end))
+            .map_or(k, |j| j.next_non_comma_at(k).min(end));
         if next_k >= end {
             break;
         }
@@ -3581,16 +4096,20 @@ fn find_where_guard_end<V: OwnerTokenView>(
                                         k = cached;
                                         continue;
                                     }
-                                    if !boundary_reinterp {
+                                    if boundary_reinterp {
+                                        found_end = boundary_else_hit();
+                                    }
+                                    break;
+                                } else if let Some(&nl) = owner_cache
+                                    .where_guard_none_len
+                                    .get(&(slice_id, inner_g))
+                                {
+                                    if nl >= end || (boundary_reinterp && nl >= end - 1) {
+                                        if boundary_reinterp {
+                                            found_end = boundary_else_hit();
+                                        }
                                         break;
                                     }
-                                } else if !boundary_reinterp
-                                    && owner_cache
-                                        .where_guard_none_len
-                                        .get(&(slice_id, inner_g))
-                                        .is_some_and(|&nl| nl >= end)
-                                {
-                                    break;
                                 }
                                 where_stack.push((inner_g, bind_pat_depth));
                             }
@@ -3611,14 +4130,28 @@ fn find_where_guard_end<V: OwnerTokenView>(
             for (g, _) in where_stack {
                 owner_cache.where_guard_end.insert((slice_id, g), found);
             }
+        } else {
+            let safe_none_end = end - 1;
+            for (g, _) in where_stack {
+                if g <= safe_none_end {
+                    let entry = owner_cache
+                        .where_guard_none_len
+                        .entry((slice_id, g))
+                        .or_insert(0);
+                    *entry = (*entry).max(safe_none_end);
+                }
+            }
         }
-    } else if !boundary_reinterp {
+    } else {
+        let safe_none_end = if boundary_reinterp { end - 1 } else { end };
         for (g, _) in where_stack {
-            let entry = owner_cache
-                .where_guard_none_len
-                .entry((slice_id, g))
-                .or_insert(0);
-            *entry = (*entry).max(end);
+            if g <= safe_none_end {
+                let entry = owner_cache
+                    .where_guard_none_len
+                    .entry((slice_id, g))
+                    .or_insert(0);
+                *entry = (*entry).max(safe_none_end);
+            }
         }
     }
     found_end
@@ -3710,37 +4243,48 @@ fn enqueue_cond_stmts<V: OwnerTokenView>(
                 && end >= start + 2
                 && view.iden_str(end - 2) == Some("grammar")
                 && view.iden_str(end - 1) == Some("with")));
-    if !boundary_reinterp {
-        if let Some(jumps) = ctx
-            .owner_cache
-            .jumps
-            .get(&slice_id)
-            .filter(|j| j.exposed_splits_built && j.len >= end)
+    if let Some(jumps) = ctx
+        .owner_cache
+        .jumps
+        .get(&slice_id)
+        .filter(|j| j.exposed_splits_built && j.base == 0 && j.len >= end)
+    {
+        let eff_end = if boundary_reinterp
+            && !(end - 1 > start && view.op_str(end - 2) == Some("."))
         {
-            let mut seg_start = start;
-            let mut k = start;
-            while k < end {
-                let split = next_exposed_split_in(jumps, k, end);
-                if split >= end {
-                    break;
-                }
-                if split > seg_start {
-                    ctx.worklist.push((seg_start, split));
-                }
-                seg_start = split + 1;
-                k = split + 1;
+            let h_match = jumps.innermost_open_handle[end - 1];
+            if h_match != usize::MAX && h_match >= start {
+                h_match
+            } else {
+                end
             }
-            if seg_start < end {
-                ctx.worklist.push((seg_start, end));
+        } else {
+            end
+        };
+        let mut seg_start = start;
+        let mut k = start;
+        while k < eff_end {
+            let split = next_exposed_split_in(jumps, k, eff_end);
+            if split >= eff_end {
+                break;
             }
-            return;
+            if split > seg_start {
+                ctx.worklist.push((seg_start, split));
+            }
+            seg_start = split + 1;
+            k = split + 1;
         }
+        if seg_start < end {
+            ctx.worklist.push((seg_start, end));
+        }
+        return;
     }
     let first_split = ctx
         .owner_cache
         .jumps
         .get(&slice_id)
-        .map_or(start, |j| j.next_stmt_split[start].min(end));
+        .filter(|j| j.covers(start, end))
+        .map_or(start, |j| j.next_stmt_split_at(start).min(end));
     if first_split >= end {
         ctx.worklist.push((start, end));
         return;
@@ -3752,7 +4296,8 @@ fn enqueue_cond_stmts<V: OwnerTokenView>(
             .owner_cache
             .jumps
             .get(&slice_id)
-            .map_or(k, |j| j.next_stmt_split[k].min(end));
+            .filter(|j| j.covers(k, end))
+            .map_or(k, |j| j.next_stmt_split_at(k).min(end));
         if next_k >= end {
             break;
         }
@@ -3811,14 +4356,14 @@ fn resolve_cond_and_grammar_inner<V: OwnerTokenView>(
     }
     let slice_id = ctx.opts.slice_id;
     let check_cond_bind_prev = ctx.opts.check_cond_bind_prev;
-    let mut where_none_after = usize::MAX;
     let mut i = start;
     while i < end {
         let next_i = ctx
             .owner_cache
             .jumps
             .get(&slice_id)
-            .map_or(i, |j| j.next_non_comma[i].min(end));
+            .filter(|j| j.covers(i, end))
+            .map_or(i, |j| j.next_non_comma_at(i).min(end));
         if next_i >= end {
             break;
         }
@@ -3836,20 +4381,17 @@ fn resolve_cond_and_grammar_inner<V: OwnerTokenView>(
         };
         match kw {
             "where" => {
-                if i < where_none_after {
-                    if let Some(g_end) = find_where_guard_end(
-                        view,
-                        i + 1,
-                        end,
-                        slice_id,
-                        check_cond_bind_prev,
-                        ctx.owner_cache,
-                    ) {
-                        enqueue_cond_stmts(view, i + 1, g_end, ctx);
-                        i = g_end + 1;
-                        continue;
-                    }
-                    where_none_after = i;
+                if let Some(g_end) = find_where_guard_end(
+                    view,
+                    i + 1,
+                    end,
+                    slice_id,
+                    check_cond_bind_prev,
+                    ctx.owner_cache,
+                ) {
+                    enqueue_cond_stmts(view, i + 1, g_end, ctx);
+                    i = g_end + 1;
+                    continue;
                 }
             }
             "cond" => {
@@ -3899,10 +4441,10 @@ fn resolve_cond_and_grammar_inner<V: OwnerTokenView>(
                 }
             }
             "if-let" | "when-match" => {
-                let next_disq = i + 1 < end
-                    && matches!(view.op_str(i + 1), Some("," | "->"));
-                if !next_disq && (!check_cond_bind_prev || view.prev_allows_cond_bind(i)) {
-                    if let Some(eq_idx) = find_bind_eq_idx(
+                if !cond_bind_next_disqualifies(view, i, end)
+                    && (!check_cond_bind_prev || view.prev_allows_cond_bind(i))
+                {
+                    if let Some((eq_idx, guard_kw_idx)) = find_bind_eq_idx(
                         view,
                         i,
                         end,
@@ -3910,7 +4452,16 @@ fn resolve_cond_and_grammar_inner<V: OwnerTokenView>(
                         check_cond_bind_prev,
                         ctx.owner_cache,
                     ) {
-                        enqueue_cond_stmts(view, i + 1, eq_idx, ctx);
+                        if let Some(g_idx) = guard_kw_idx {
+                            enqueue_cond_stmts(view, i + 1, g_idx, ctx);
+                            enqueue_cond_stmts(view, g_idx + 1, eq_idx, ctx);
+                        } else {
+                            enqueue_cond_stmts(view, i + 1, eq_idx, ctx);
+                        }
+                        if view.is_absorbed_else_cond_bind(i) {
+                            i = eq_idx + 1;
+                            continue;
+                        }
                         if let Some(b) = find_owner_block_view(
                             view,
                             OwnerBlockQuery {
@@ -4000,22 +4551,24 @@ fn resolve_cond_and_grammar_inner<V: OwnerTokenView>(
                     continue;
                 }
             }
-            "actions" if view.is_actions_header(i, end) => {
-                if let Some(b) = find_owner_block_view(
-                    view,
-                    OwnerBlockQuery {
-                        start: i + 1,
-                        end,
-                        slice_id,
-                        opts: OwnerBlockOpts::normal(ControlBarKind::Disallow, false)
-                            .with_check_cond_bind_prev(check_cond_bind_prev),
-                    },
-                    Some(ctx.owner_cache),
-                    Some(ctx.grammar_cache),
-                ) {
-                    enqueue_cond_stmts(view, i + 1, b, ctx);
-                    i = b + 1;
-                    continue;
+            "actions" => {
+                if view.is_actions_header(i, end) {
+                    if let Some(b) = find_owner_block_view(
+                        view,
+                        OwnerBlockQuery {
+                            start: i + 1,
+                            end,
+                            slice_id,
+                            opts: OwnerBlockOpts::normal(ControlBarKind::Disallow, false)
+                                .with_check_cond_bind_prev(check_cond_bind_prev),
+                        },
+                        Some(ctx.owner_cache),
+                        Some(ctx.grammar_cache),
+                    ) {
+                        enqueue_cond_stmts(view, i + 1, b, ctx);
+                        i = b + 1;
+                        continue;
+                    }
                 }
             }
             "trait" | "impl" if view.has_trait_impl_owners() => {
@@ -7345,6 +7898,963 @@ mod r9_owner_block_tests {
                 "{label} resolve_cond_and_grammar_exact took {:?}",
                 t0.elapsed()
             );
+        }
+    }
+
+    #[test]
+    fn r19_owner_block_cache_parity_and_perf_tests() {
+        let read_line = |src: &str| -> Vec<Spanned<TokenTree>> {
+            let lexed = crate::compiler::lex::Lexer::lex(crate::common::Source::named(
+                src,
+                "<r19_ctrl>",
+            ))
+            .expect("lex");
+            let tree = crate::compiler::read::Reader::read(lexed).expect("read");
+            match &tree.item {
+                TokenTree::Block(lines) => lines[0].item.clone(),
+                _ => panic!("expected root Block"),
+            }
+        };
+
+        // 1. R19-B-HIGH-3: exact 13-token `where_none_after` reproducer (constructed directly
+        //    so `B2` is immediately followed by `=`, plus source form with `B2 + 0 = 3`).
+        {
+            let b1 = read_line("do | _ -> 1 end").remove(0);
+            let b2 = read_line("do | _ -> 2 end").remove(0);
+            let b3 = read_line("do | _ -> 4 end").remove(0);
+            let sp = b1.span.clone();
+            let id = |s: &str| Spanned::new(TokenTree::Iden(s.into()), sp.clone());
+            let eq = Spanned::new(
+                TokenTree::Op("=".into(), crate::construct::token::OpSpacing::Spaced),
+                sp.clone(),
+            );
+            let lit3 = Spanned::new(TokenTree::Lit(Lit::Integer(3)), sp.clone());
+            let trees = vec![
+                id("where"),
+                id("handle"),
+                id("if-let"),
+                id("x"),
+                id("with"),
+                b1,
+                id("where"),
+                id("match"),
+                id("cond"),
+                b2,
+                eq,
+                lit3,
+                b3,
+            ];
+            assert_eq!(trees.len(), 13, "expected 13 top-level token trees");
+            let mut view = TokenTreeView(&trees);
+            let mut cache = super::super::OwnerBlockCache::default();
+            let mut gcache = Default::default();
+            let out = resolve_cond_and_grammar_exact(
+                &mut view,
+                ResolveCondOpts {
+                    slice_id: 19_001,
+                    hard_comma: false,
+                    check_cond_bind_prev: false,
+                },
+                &mut cache,
+                &mut gcache,
+            );
+            assert!(
+                out.cond_forms.is_empty(),
+                "R19-B-HIGH-3: `match` must claim B2 so cond_forms is empty, got {:?}",
+                out.cond_forms
+            );
+            assert!(
+                out.arm_blocks.contains(&9),
+                "R19-B-HIGH-3: B2 (idx 9) must be marked as match arm block, got {:?}",
+                out.arm_blocks
+            );
+
+            // Also verify valid lexed/read source form where `end` is not immediately before `=`.
+            let src2 = "where handle if-let x with do | _ -> 1 end where match cond do | _ -> 2 end + 0 = 3 do | _ -> 4 end";
+            let trees2 = read_line(src2);
+            let mut view2 = TokenTreeView(&trees2);
+            let mut cache2 = super::super::OwnerBlockCache::default();
+            let mut gcache2 = Default::default();
+            let out2 = resolve_cond_and_grammar_exact(
+                &mut view2,
+                ResolveCondOpts {
+                    slice_id: 19_004,
+                    hard_comma: false,
+                    check_cond_bind_prev: false,
+                },
+                &mut cache2,
+                &mut gcache2,
+            );
+            assert!(
+                out2.cond_forms.is_empty(),
+                "R19-B-HIGH-3 source form: cond_forms must be empty, got {:?}",
+                out2.cond_forms
+            );
+            assert!(
+                out2.arm_blocks.contains(&9),
+                "R19-B-HIGH-3 source form: B2 (idx 9) must be in arm_blocks, got {:?}",
+                out2.arm_blocks
+            );
+        }
+
+        // 2. R19-B-MED-1: `if if handle with = 1` across `end = 6 -> 6 -> 4`.
+        {
+            let trees = read_line("if if handle with = 1");
+            assert_eq!(trees.len(), 6);
+            let mut cache = super::super::OwnerBlockCache::default();
+            let mut gcache = Default::default();
+            for &(s, end) in &[(1usize, 6usize), (2, 6), (1, 4), (2, 4)] {
+                let mut v1 = TokenTreeView(&trees);
+                let cached = find_owner_block_view(
+                    &mut v1,
+                    OwnerBlockQuery {
+                        start: s,
+                        end,
+                        slice_id: 19_002,
+                        opts: OwnerBlockOpts::normal(ControlBarKind::Disallow, true),
+                    },
+                    Some(&mut cache),
+                    Some(&mut gcache),
+                );
+                let mut v2 = TokenTreeView(&trees);
+                let uncached = find_owner_block_view(
+                    &mut v2,
+                    OwnerBlockQuery {
+                        start: s,
+                        end,
+                        slice_id: 19_002,
+                        opts: OwnerBlockOpts::normal(ControlBarKind::Disallow, true),
+                    },
+                    None,
+                    None,
+                );
+                assert_eq!(cached, uncached, "R19-B-MED-1 owner mismatch s={s} end={end}");
+            }
+            let mut v1 = TokenTreeView(&trees);
+            let mut fcache = super::super::OwnerBlockCache::default();
+            let mut fgcache = Default::default();
+            assert_eq!(
+                find_matching_with_view(&mut v1, 2, 6, 19_003, &mut fcache, &mut fgcache),
+                None
+            );
+            assert_eq!(
+                find_matching_with_view(&mut v1, 2, 4, 19_003, &mut fcache, &mut fgcache),
+                Some(3),
+                "R19-B-MED-1: shrinking end to 4 must expose trailing `with` at idx 3"
+            );
+        }
+
+        // 3. R19-A-LOW-1: `actions A for G do | _ -> 1 end` rejected by `is_actions_header`
+        //    and `Parser::actions_header_block_idx`.
+        {
+            let trees = read_line("actions A for G do | _ -> 1 end");
+            let mut view = TokenTreeView(&trees);
+            assert!(
+                !view.is_actions_header(0, trees.len()),
+                "R19-A-LOW-1: `is_actions_header` must reject bar-led block"
+            );
+            assert!(
+                super::super::Parser::actions_header_block_idx(&trees, 0).is_none(),
+                "R19-A-LOW-1: `Parser::actions_header_block_idx` must reject bar-led block"
+            );
+        }
+
+        // 4. 5,000-trial `OwnerBlockCache` + `find_matching_with_view` shrinking-`end` parity fuzzer
+        //    biased toward `handle`/`restart`/`with`/`=`/`::`/`grammar`/`,`/`if-let`/`if`/`match`.
+        {
+            let vocab: Vec<Spanned<TokenTree>> = [
+                "handle",
+                "restart",
+                "with",
+                "if-let",
+                "if",
+                "match",
+                "when-pipe",
+                "cond",
+                "grammar",
+                "where",
+                "else",
+                "=",
+                "::",
+                ",",
+                "->",
+                ".",
+                "do 1 end",
+                "do | _ -> 1 end",
+                "do x -> x end",
+                "a",
+            ]
+            .iter()
+            .map(|s| read_line(s).remove(0))
+            .collect();
+            let mut rng: u64 = 0x1919_A1B2_C3D4_E5F6;
+            let next_u = |s: &mut u64| -> usize {
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                *s as usize
+            };
+            for trial in 0..5_000usize {
+                let len = 6 + (next_u(&mut rng) % 16);
+                let mut trees = Vec::with_capacity(len);
+                for _ in 0..len {
+                    trees.push(vocab[next_u(&mut rng) % vocab.len()].clone());
+                }
+                let mut cache = super::super::OwnerBlockCache::default();
+                let mut gcache = Default::default();
+                let sid = 19_100 + trial as u64;
+                let mut cur_end = len;
+                for _ in 0..6 {
+                    let s = next_u(&mut rng) % cur_end;
+                    let kind = match next_u(&mut rng) % 3 {
+                        0 => ControlBarKind::Disallow,
+                        1 => ControlBarKind::Require,
+                        _ => ControlBarKind::Optional,
+                    };
+                    let needs_expr = (next_u(&mut rng) & 1) == 0;
+                    let stop_mode = match next_u(&mut rng) % 4 {
+                        0 => OwnerStopMode::CondBind {
+                            stop_at_guard_arrow: true,
+                        },
+                        1 => OwnerStopMode::CondBind {
+                            stop_at_guard_arrow: false,
+                        },
+                        _ => OwnerStopMode::Normal,
+                    };
+                    let opts = if stop_mode == OwnerStopMode::Normal {
+                        OwnerBlockOpts::normal(kind, needs_expr)
+                    } else {
+                        OwnerBlockOpts {
+                            outer_kind: ControlBarKind::Disallow,
+                            needs_expr: true,
+                            stop_mode,
+                            check_cond_bind_prev: false,
+                        }
+                    };
+                    let mut v1 = TokenTreeView(&trees);
+                    let cached = find_owner_block_view(
+                        &mut v1,
+                        OwnerBlockQuery {
+                            start: s,
+                            end: cur_end,
+                            slice_id: sid,
+                            opts,
+                        },
+                        Some(&mut cache),
+                        Some(&mut gcache),
+                    );
+                    let mut v2 = TokenTreeView(&trees);
+                    let uncached = find_owner_block_view(
+                        &mut v2,
+                        OwnerBlockQuery {
+                            start: s,
+                            end: cur_end,
+                            slice_id: sid,
+                            opts,
+                        },
+                        None,
+                        None,
+                    );
+                    assert_eq!(
+                        cached, uncached,
+                        "R19 5000-trial OwnerBlockCache mismatch trial={trial} end={cur_end} s={s}"
+                    );
+                    if matches!(v1.iden_str(s), Some("handle" | "restart")) {
+                        let mut v3 = TokenTreeView(&trees);
+                        let cmw = find_matching_with_view(
+                            &mut v3,
+                            s,
+                            cur_end,
+                            sid,
+                            &mut cache,
+                            &mut gcache,
+                        );
+                        let mut fresh_c = super::super::OwnerBlockCache::default();
+                        let mut fresh_g = Default::default();
+                        let mut v4 = TokenTreeView(&trees);
+                        let umw = find_matching_with_view(
+                            &mut v4,
+                            s,
+                            cur_end,
+                            sid,
+                            &mut fresh_c,
+                            &mut fresh_g,
+                        );
+                        assert_eq!(
+                            cmw, umw,
+                            "R19 5000-trial find_matching_with_view mismatch trial={trial} end={cur_end} s={s}"
+                        );
+                    }
+                    if (next_u(&mut rng) % 2) == 0 && cur_end > 1 {
+                        // Prefer shrinking directly onto a `with` boundary when present.
+                        let next_e = (1..cur_end)
+                            .rev()
+                            .find(|&p| {
+                                matches!(&trees[p - 1].item, TokenTree::Iden(w) if w == "with")
+                            })
+                            .unwrap_or_else(|| 1 + (next_u(&mut rng) % (cur_end - 1)));
+                        cur_end = next_e;
+                    }
+                }
+            }
+
+            // Additional 5,000-trial high-density fuzzer targeting `tentative_req_range`,
+            // `bar_event_peaks`, `non_bar_lowest_h_peaks`, and `resolve_tentative_top`
+            // definite/truncated caching under shrinking `end`.
+            let dense_vocab: Vec<Spanned<TokenTree>> = [
+                "if",
+                "match",
+                "when-pipe",
+                "cond",
+                "grammar",
+                ",",
+                "do 1 end",
+                "do 1 end",
+                "do | _ -> 1 end",
+                "do x -> x end",
+            ]
+            .iter()
+            .map(|s| read_line(s).remove(0))
+            .collect();
+            let mut rng2: u64 = 0x1919_D3E5_5555_AAAA;
+            for trial in 0..5_000usize {
+                let len = 6 + (next_u(&mut rng2) % 14);
+                let mut trees = Vec::with_capacity(len);
+                for _ in 0..len {
+                    trees.push(dense_vocab[next_u(&mut rng2) % dense_vocab.len()].clone());
+                }
+                let mut cache = super::super::OwnerBlockCache::default();
+                let mut gcache = Default::default();
+                let sid = 29_100 + trial as u64;
+                let mut cur_end = len;
+                for _ in 0..6 {
+                    let s = next_u(&mut rng2) % cur_end;
+                    let kind = match next_u(&mut rng2) % 3 {
+                        0 => ControlBarKind::Disallow,
+                        1 => ControlBarKind::Require,
+                        _ => ControlBarKind::Optional,
+                    };
+                    let opts = OwnerBlockOpts::normal(kind, true);
+                    let mut v1 = TokenTreeView(&trees);
+                    let cached = find_owner_block_view(
+                        &mut v1,
+                        OwnerBlockQuery {
+                            start: s,
+                            end: cur_end,
+                            slice_id: sid,
+                            opts,
+                        },
+                        Some(&mut cache),
+                        Some(&mut gcache),
+                    );
+                    let mut v2 = TokenTreeView(&trees);
+                    let uncached = find_owner_block_view(
+                        &mut v2,
+                        OwnerBlockQuery {
+                            start: s,
+                            end: cur_end,
+                            slice_id: sid,
+                            opts,
+                        },
+                        None,
+                        None,
+                    );
+                    assert_eq!(
+                        cached, uncached,
+                        "R19 5000-trial dense OwnerBlockCache mismatch trial={trial} end={cur_end} s={s} kind={kind:?}"
+                    );
+                    if (next_u(&mut rng2) % 2) == 0 && cur_end > 1 {
+                        cur_end = 1 + (next_u(&mut rng2) % (cur_end - 1));
+                    }
+                }
+            }
+        }
+
+        // 5. R19-A-HIGH-1 & R19-A-HIGH-2: < 20 KB O(N) CPU + O(N) heap DoS regressions.
+        let r19_dos: &[(&str, String)] = &[
+            (
+                "R19-A-HIGH-1 if-let if handle with :: =",
+                format!(
+                    "{}{}{}cond do|_->1 end",
+                    "if-let if handle ".repeat(420),
+                    "if ".repeat(2800),
+                    "with :: = ".repeat(420)
+                ),
+            ),
+            (
+                "R19-A-HIGH-1 handle if-let with :: =",
+                format!(
+                    "{}{}cond do | _ -> 1 end",
+                    "handle if-let ".repeat(800),
+                    "with :: = ".repeat(800)
+                ),
+            ),
+            (
+                "R19-A-HIGH-1 if-let if handle with =",
+                format!(
+                    "{}{}{}cond do|_->1 end",
+                    "if-let if handle ".repeat(420),
+                    "if ".repeat(2800),
+                    "with = ".repeat(420)
+                ),
+            ),
+            (
+                "R19-A-HIGH-2 tentative if commas",
+                format!(
+                    "{}if {}{}",
+                    "if match cond do|end grammar do end ".repeat(220),
+                    ",".repeat(9500),
+                    "do end ".repeat(221)
+                ),
+            ),
+            (
+                "R19-A-HIGH-2 tentative if eqs",
+                format!(
+                    "{}if {}{}",
+                    "if match cond do|end grammar do end ".repeat(220),
+                    "= ".repeat(5000),
+                    "do end ".repeat(221)
+                ),
+            ),
+            (
+                "R19-A-HIGH-2 tentative if arrows",
+                format!(
+                    "{}if {}{}",
+                    "if match cond do|end grammar do end ".repeat(220),
+                    "-> ".repeat(3500),
+                    "do end ".repeat(221)
+                ),
+            ),
+            (
+                "R19-A-HIGH-2 pure 440 tentative if-match",
+                format!(
+                    "{}{}",
+                    "if match cond do|end grammar do end ".repeat(440),
+                    "do end ".repeat(440)
+                ),
+            ),
+        ];
+        for (idx, (label, payload)) in r19_dos.iter().enumerate() {
+            assert!(
+                payload.len() < 20_000,
+                "{label} payload < 20 KB ({} bytes)",
+                payload.len()
+            );
+            let trees = read_line(payload);
+            let mut view = TokenTreeView(&trees);
+            let mut cache = super::super::OwnerBlockCache::default();
+            let mut gcache = Default::default();
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let _ = resolve_cond_and_grammar_exact(
+                &mut view,
+                ResolveCondOpts {
+                    slice_id: 19_900 + idx as u64,
+                    hard_comma: false,
+                    check_cond_bind_prev: false,
+                },
+                &mut cache,
+                &mut gcache,
+            );
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(250),
+                "{label} resolve_cond_and_grammar_exact took {:?}",
+                t0.elapsed()
+            );
+            assert!(
+                cache.full.len() <= trees.len() * 6,
+                "{label} cache.full heap blowup: {} entries for {} tokens",
+                cache.full.len(),
+                trees.len()
+            );
+        }
+
+        // Range-scoped OwnerJumpTable parity across reverse-start and distinct-slice_id
+        // high-start sub-slices (`Cursor::at(&trees[..end], start)` pattern).
+        let rs_trees = read_line(&format!(
+            "{}if x do 1 end",
+            "if a do 1 end , ".repeat(400)
+        ));
+        let mut rs_view = TokenTreeView(&rs_trees);
+        let mut rs_cache = super::super::OwnerBlockCache::default();
+        let mut rs_gcache = Default::default();
+        // Same slice_id queried from high start down to 0 (triggers base->0 rebuild at most once).
+        for &(s, e) in &[
+            (rs_trees.len() - 40, rs_trees.len()),
+            (rs_trees.len() - 80, rs_trees.len()),
+            (0, rs_trees.len()),
+        ] {
+            let q = OwnerBlockQuery {
+                start: s,
+                end: e,
+                slice_id: 19_950,
+                opts: OwnerBlockOpts::normal(ControlBarKind::Disallow, true),
+            };
+            let c = find_owner_block_view(&mut rs_view, q, Some(&mut rs_cache), Some(&mut rs_gcache));
+            let u = find_owner_block_view(&mut rs_view, q, None, None);
+            assert_eq!(c, u, "range-scoped OwnerJumpTable mismatch at ({s}..{e})");
+        }
+        // Distinct slice_id per short tail sub-slice must remain O(N) without O(N^2) jump builds.
+        #[cfg(feature = "std")]
+        let t_sub = std::time::Instant::now();
+        let mut sub_cache = super::super::OwnerBlockCache::default();
+        let mut sub_gcache = Default::default();
+        for (idx, chunk_start) in (0..rs_trees.len()).step_by(4).enumerate() {
+            let chunk_end = (chunk_start + 4).min(rs_trees.len());
+            let q = OwnerBlockQuery {
+                start: chunk_start,
+                end: chunk_end,
+                slice_id: 20_000 + idx as u64,
+                opts: OwnerBlockOpts::normal(ControlBarKind::Disallow, true),
+            };
+            let _ = find_owner_block_view(
+                &mut rs_view,
+                q,
+                Some(&mut sub_cache),
+                Some(&mut sub_gcache),
+            );
+        }
+        #[cfg(feature = "std")]
+        assert!(
+            t_sub.elapsed() < std::time::Duration::from_millis(50),
+            "distinct-slice_id tail sub-slice queries took {:?}",
+            t_sub.elapsed()
+        );
+    }
+
+    #[test]
+    fn r20_control_remediation_tests() {
+        let read_line = |src: &str| -> Vec<Spanned<TokenTree>> {
+            let lexed = crate::compiler::lex::Lexer::lex(crate::common::Source::named(
+                src,
+                "<r20_ctrl>",
+            ))
+            .expect("lex");
+            let tree = crate::compiler::read::Reader::read(lexed).expect("read");
+            match &tree.item {
+                TokenTree::Block(lines) => lines[0].item.clone(),
+                _ => panic!("expected root Block"),
+            }
+        };
+
+        // 1. R20-B-HIGH-1: `.grammar with <Block>` must not trigger grammar reinterpretation
+        //    in `handle_with_end_reinterpreted`.
+        {
+            let trees = read_line("handle handle x . grammar with do end with = 1");
+            assert_eq!(trees.len(), 10, "expected 10 top-level tokens");
+            let mut cache = super::super::OwnerBlockCache::default();
+            let mut gcache = Default::default();
+            let mut v = TokenTreeView(&trees);
+            assert_eq!(
+                find_matching_with_view(&mut v, 0, 10, 20_001, &mut cache, &mut gcache),
+                None
+            );
+            let cached_8 = find_matching_with_view(&mut v, 0, 8, 20_001, &mut cache, &mut gcache);
+            let mut fresh_c = super::super::OwnerBlockCache::default();
+            let mut fresh_g = Default::default();
+            let uncached_8 =
+                find_matching_with_view(&mut v, 0, 8, 20_001, &mut fresh_c, &mut fresh_g);
+            assert_eq!(uncached_8, Some(7), "uncached must match trailing with at idx 7");
+            assert_eq!(cached_8, uncached_8, "R20-B-HIGH-1 cached vs uncached mismatch");
+
+            for &(s, end) in &[(0usize, 10usize), (1, 10), (0, 8), (1, 8)] {
+                let q = OwnerBlockQuery {
+                    start: s,
+                    end,
+                    slice_id: 20_002,
+                    opts: OwnerBlockOpts::normal(ControlBarKind::Disallow, true),
+                };
+                let mut v1 = TokenTreeView(&trees);
+                let c = find_owner_block_view(&mut v1, q, Some(&mut cache), Some(&mut gcache));
+                let mut v2 = TokenTreeView(&trees);
+                let u = find_owner_block_view(&mut v2, q, None, None);
+                assert_eq!(c, u, "R20-B-HIGH-1 owner mismatch s={s} end={end}");
+            }
+        }
+
+        // 2. R20-A-HIGH-1: < 20 KB O(N) `find_where_guard_end` DoS regressions (`if-let = 1`
+        //    and `else = 1`) + 2,000-trial boundary-reinterp parity fuzzer.
+        for (idx, (label, payload)) in [
+            (
+                "R20-A-HIGH-1 where if-let = 1",
+                format!(
+                    "if-let x where {}if-let = 1 cond do | _ -> 1 end",
+                    "where ".repeat(3195)
+                ),
+            ),
+            (
+                "R20-A-HIGH-1 where else = 1",
+                format!(
+                    "if-let x where {}else = 1 cond do | _ -> 1 end",
+                    "where ".repeat(3195)
+                ),
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                payload.len() < 20_000,
+                "{label} payload < 20 KB ({} bytes)",
+                payload.len()
+            );
+            let trees = read_line(payload);
+            let mut view = TokenTreeView(&trees);
+            let mut cache = super::super::OwnerBlockCache::default();
+            let mut gcache = Default::default();
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let _ = resolve_cond_and_grammar_exact(
+                &mut view,
+                ResolveCondOpts {
+                    slice_id: 20_100 + idx as u64,
+                    hard_comma: false,
+                    check_cond_bind_prev: false,
+                },
+                &mut cache,
+                &mut gcache,
+            );
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(100),
+                "{label} took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        {
+            let vocab: Vec<Spanned<TokenTree>> = [
+                "where",
+                "else",
+                "if-let",
+                "when-match",
+                "=",
+                "::",
+                ".",
+                "->",
+                "|>",
+                "|?>",
+                "a",
+            ]
+            .iter()
+            .map(|s| read_line(s).remove(0))
+            .collect();
+            let mut rng: u64 = 0x20A1_E15E_BEEF_1234;
+            let next_u = |s: &mut u64| -> usize {
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                *s as usize
+            };
+            for trial in 0..2_000usize {
+                let len = 6 + (next_u(&mut rng) % 14);
+                let mut trees = Vec::with_capacity(len + 2);
+                for _ in 0..len {
+                    trees.push(vocab[next_u(&mut rng) % vocab.len()].clone());
+                }
+                // Bias tail with `else =` or `if-let =` / `else ::` boundary patterns.
+                let tail_kw = match next_u(&mut rng) % 3 {
+                    0 => &vocab[1], // else
+                    1 => &vocab[2], // if-let
+                    _ => &vocab[3], // when-match
+                };
+                let tail_op = if (next_u(&mut rng) & 1) == 0 {
+                    &vocab[4] // =
+                } else {
+                    &vocab[5] // ::
+                };
+                trees.push(tail_kw.clone());
+                trees.push(tail_op.clone());
+
+                let view = TokenTreeView(&trees);
+                let mut cache = super::super::OwnerBlockCache::default();
+                let sid = 20_200 + trial as u64;
+                let _ = ensure_owner_jumps(&mut cache, &view, sid, trees.len());
+                // Exercise shrinking ends including directly before `=`/`::`.
+                let ends = [trees.len(), trees.len() - 1, trees.len() - 2];
+                for &cur_end in &ends {
+                    for _ in 0..4 {
+                        let s = next_u(&mut rng) % cur_end;
+                        let cached =
+                            find_where_guard_end(&view, s, cur_end, sid, false, &mut cache);
+                        let mut fresh = super::super::OwnerBlockCache::default();
+                        let _ = ensure_owner_jumps(&mut fresh, &view, sid, cur_end);
+                        let uncached =
+                            find_where_guard_end(&view, s, cur_end, sid, false, &mut fresh);
+                        assert_eq!(
+                            cached, uncached,
+                            "R20 2000-trial find_where_guard_end mismatch trial={trial} end={cur_end} s={s}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. R20-A-HIGH-2: 19.37 KB `inplace_tentative` `if` + `match` comma cascade O(N) perf
+        //    + subtle comma re-seal after bar mutation parity check.
+        {
+            let payload = format!(
+                "{}{} do end",
+                "if match cond do|end grammar do end ".repeat(260),
+                ",".repeat(10_000)
+            );
+            assert!(
+                payload.len() < 20_000,
+                "R20-A-HIGH-2 payload < 20 KB ({} bytes)",
+                payload.len()
+            );
+            let trees = read_line(&payload);
+            let mut view = TokenTreeView(&trees);
+            let mut cache = super::super::OwnerBlockCache::default();
+            let mut gcache = Default::default();
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let _ = resolve_cond_and_grammar_exact(
+                &mut view,
+                ResolveCondOpts {
+                    slice_id: 20_900,
+                    hard_comma: false,
+                    check_cond_bind_prev: false,
+                },
+                &mut cache,
+                &mut gcache,
+            );
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(100),
+                "R20-A-HIGH-2 comma cascade took {:?}",
+                t0.elapsed()
+            );
+
+            // Subtle comma re-seal after bar-block mutation of an ancestor `Optional` frame.
+            let subtle = read_line(
+                "when-pipe grammar do end if grammar do end match cond do | _ -> 1 end , match cond do | _ -> 2 end do | _ -> 3 end , do 4 end",
+            );
+            let mut scache = super::super::OwnerBlockCache::default();
+            let mut sgcache = Default::default();
+            for s in 0..subtle.len() {
+                for &kind in &[
+                    ControlBarKind::Disallow,
+                    ControlBarKind::Require,
+                    ControlBarKind::Optional,
+                ] {
+                    let q = OwnerBlockQuery {
+                        start: s,
+                        end: subtle.len(),
+                        slice_id: 20_901,
+                        opts: OwnerBlockOpts::normal(kind, true),
+                    };
+                    let mut v1 = TokenTreeView(&subtle);
+                    let c = find_owner_block_view(&mut v1, q, Some(&mut scache), Some(&mut sgcache));
+                    let mut v2 = TokenTreeView(&subtle);
+                    let u = find_owner_block_view(&mut v2, q, None, None);
+                    assert_eq!(
+                        c, u,
+                        "R20-A-HIGH-2 subtle comma re-seal mismatch s={s} kind={kind:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r21_control_remediation_tests() {
+        let read_line = |src: &str| -> crate::construct::token::TokenTrees {
+            let lexed =
+                crate::compiler::lex::Lexer::lex(crate::common::Source::named(src, "<r21_ctrl>"))
+                    .expect("lex");
+            let tree = crate::compiler::read::Reader::read(lexed).expect("read");
+            let TokenTree::Block(lines) = &tree.item else {
+                panic!("expected root Block");
+            };
+            lines[0].item.clone()
+        };
+
+        // 1. R21-B-HIGH-1: barless arms accepted after intervening tokens, comma-seal clearing,
+        //    and popped-require invalidation on barless arms.
+        {
+            let m1 = read_line(
+                "match cond do | true -> 1 | else -> 0 end + 1 do 2 -> 42; _ -> 0 end",
+            );
+            assert_eq!(
+                find_owner_block(&m1, 1, true, 0, None, None),
+                Some(m1.len() - 1),
+                "R21-B-HIGH-1: match cond + 1 must own trailing barless arms"
+            );
+
+            let m2 = read_line(
+                "if grammar do 1 end + match cond do | true -> 1 end , 2 do 1 -> true; _ -> false end do 42 end",
+            );
+            assert_eq!(
+                find_owner_block(&m2, 1, false, 0, None, None),
+                Some(m2.len() - 1),
+                "R21-B-HIGH-1: barless arms closing match must clear comma_sealed on outer if"
+            );
+
+            let pop_inv = read_line("if match cond do | true -> 1 end do 2 end do x -> x end");
+            let mut cache = super::super::OwnerBlockCache::default();
+            let mut gcache = Default::default();
+            for s in 0..pop_inv.len() {
+                for &kind in &[
+                    ControlBarKind::Disallow,
+                    ControlBarKind::Require,
+                    ControlBarKind::Optional,
+                ] {
+                    let q = OwnerBlockQuery {
+                        start: s,
+                        end: pop_inv.len(),
+                        slice_id: 21_001,
+                        opts: OwnerBlockOpts::normal(kind, true),
+                    };
+                    let mut v1 = TokenTreeView(&pop_inv);
+                    let c = find_owner_block_view(&mut v1, q, Some(&mut cache), Some(&mut gcache));
+                    let mut v2 = TokenTreeView(&pop_inv);
+                    let u = find_owner_block_view(&mut v2, q, None, None);
+                    assert_eq!(c, u, "R21 popped_require invalidation mismatch s={s} kind={kind:?}");
+                }
+            }
+        }
+
+        // 2. R21-B-HIGH-3: `find_bind_eq_idx` handles `:: T -> U`, multi-token/curried/thunk
+        //    pipe lambdas, and rejects shadowed `if-let where x |> f -> y = ...`.
+        {
+            for src in [
+                "if-let f :: Int -> Int = grammar do 1 end",
+                "if-let f :: Int -> Int -> Int = grammar do 1 end",
+                "if-let f :: Int -> Int if f 1 == 2 = grammar do 1 end",
+                "if-let x if x |> a b -> a + b == 1 = grammar do 1 end",
+                "if-let x if x |> a -> b -> a + b == 1 = grammar do 1 end",
+                "if-let x if x |> -> 1 = grammar do 1 end",
+                "if-let x where x |?> (a, b) -> a == b = grammar do 1 end",
+            ] {
+                let trees = read_line(src);
+                let mut cache = super::super::OwnerBlockCache::default();
+                let mut gcache = Default::default();
+                let mut view = TokenTreeView(&trees);
+                let out = resolve_cond_and_grammar_exact(
+                    &mut view,
+                    ResolveCondOpts {
+                        slice_id: 21_010,
+                        hard_comma: false,
+                        check_cond_bind_prev: false,
+                    },
+                    &mut cache,
+                    &mut gcache,
+                );
+                assert!(
+                    out.grammar_forms.is_empty(),
+                    "R21-B-HIGH-3: if-let must find `=` and own `do 1 end` on {src:?}, got {:?}",
+                    out.grammar_forms
+                );
+            }
+
+            // Shadowed `if-let where x |> f -> y = match z do a -> a end` must NOT match `=`.
+            let shadowed = read_line("| if-let where x |> f -> y = match z do a -> a end");
+            let view = TokenTreeView(&shadowed);
+            let mut cache = super::super::OwnerBlockCache::default();
+            let _ = ensure_owner_jumps(&mut cache, &view, 21_011, shadowed.len());
+            assert_eq!(
+                find_bind_eq_idx(&view, 1, shadowed.len(), 21_011, false, &mut cache),
+                None,
+                "R21-B-HIGH-3: shadowed `if-let where` must not bind `=` across `->`"
+            );
+
+            // Adversarial < 20 KB `if-let` without `=` stress test runs in linear time.
+            let payload = format!("{}cond do | _ -> 1 end", "if-let a ".repeat(2000));
+            assert!(payload.len() < 20_000, "payload < 20 KB ({})", payload.len());
+            let trees = read_line(&payload);
+            let mut view = TokenTreeView(&trees);
+            let mut cache = super::super::OwnerBlockCache::default();
+            let mut gcache = Default::default();
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let _ = resolve_cond_and_grammar_exact(
+                &mut view,
+                ResolveCondOpts {
+                    slice_id: 21_012,
+                    hard_comma: false,
+                    check_cond_bind_prev: false,
+                },
+                &mut cache,
+                &mut gcache,
+            );
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(100),
+                "R21-B-HIGH-3 control stress test took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 3. 4,000-trial `OwnerBlockCache` cached-vs-uncached fuzzer biased toward barless
+        //    arms, commas, `match`, `cond`, `if`, `grammar`, `when-pipe`, and shrinking `end`.
+        {
+            let vocab: Vec<Spanned<TokenTree>> = [
+                "if",
+                "match",
+                "cond",
+                "when-pipe",
+                "grammar",
+                "if-let",
+                "handle",
+                "with",
+                "=",
+                ",",
+                "+",
+                "a",
+                "do 0 end",
+                "do | _ -> 1 end",
+                "do x -> x end",
+                "do 1 else 2 end",
+                "do token t = \"t\" end",
+            ]
+            .iter()
+            .map(|s| read_line(s).remove(0))
+            .collect();
+            let mut rng: u64 = 0x21C0_FFEE_1234_5678;
+            let next_u = |s: &mut u64| -> usize {
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                *s as usize
+            };
+            for trial in 0..4_000usize {
+                let len = 8 + (next_u(&mut rng) % 14);
+                let mut trees = Vec::with_capacity(len);
+                for _ in 0..len {
+                    trees.push(vocab[next_u(&mut rng) % vocab.len()].clone());
+                }
+                let mut cache = super::super::OwnerBlockCache::default();
+                let mut gcache = Default::default();
+                let sid = 21_100 + trial as u64;
+                let mut cur_end = len;
+                for _ in 0..5 {
+                    let s = next_u(&mut rng) % cur_end;
+                    let kind = match next_u(&mut rng) % 3 {
+                        0 => ControlBarKind::Disallow,
+                        1 => ControlBarKind::Require,
+                        _ => ControlBarKind::Optional,
+                    };
+                    let q = OwnerBlockQuery {
+                        start: s,
+                        end: cur_end,
+                        slice_id: sid,
+                        opts: OwnerBlockOpts::normal(kind, true),
+                    };
+                    let mut v1 = TokenTreeView(&trees);
+                    let c = find_owner_block_view(&mut v1, q, Some(&mut cache), Some(&mut gcache));
+                    let mut v2 = TokenTreeView(&trees);
+                    let u = find_owner_block_view(&mut v2, q, None, None);
+                    assert_eq!(
+                        c, u,
+                        "R21 4k OwnerBlockCache mismatch trial={trial} end={cur_end} s={s} kind={kind:?}"
+                    );
+                    if (next_u(&mut rng) & 1) == 0 && cur_end > 2 {
+                        cur_end = 1 + (next_u(&mut rng) % (cur_end - 1));
+                    }
+                }
+            }
         }
     }
 }

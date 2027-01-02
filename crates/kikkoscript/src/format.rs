@@ -10,11 +10,13 @@ use crate::{
     compat::*,
     compiler::{lex::Lexer, read::Reader, syntax::Syntax},
     construct::token::{
-        check_and_record_hard_false, commit_hard_false, follow_owners_on_atom,
-        follow_owners_on_bind_skip, follow_owners_on_do, follow_owners_on_group_complete,
-        follow_owners_on_handle_skip, follow_owners_on_op, follow_owners_on_word,
-        is_valid_sig_binding_name, Delim, DoEndElseTracker, FollowDoAction, FollowOwnerState,
-        GrammarBodyTrack, SuffixCheckpoint, Token, WaitGrammarAction,
+        apply_grammar_action_with_clean, check_and_record_clean, check_and_record_hard_false,
+        commit_clean_follow, commit_hard_false, follow_owners_on_atom, follow_owners_on_bind_skip,
+        follow_owners_on_do, follow_owners_on_group_complete, follow_owners_on_handle_skip,
+        follow_owners_on_op, follow_owners_on_word, is_valid_sig_binding_name, CleanCheckpoint,
+        CleanFollowVerdict, CleanProbeAction, Delim, DoBlockInfo, DoEndElseTracker,
+        FollowDoAction, FollowOwnerState, GrammarBodyTrack, SuffixCheckpoint, Token,
+        WaitGrammarAction,
     },
 };
 
@@ -110,10 +112,11 @@ enum FmtDoOwner {
     },
     /// `handle` or `restart` waiting for its matching `with`.
     HandleBeforeWith,
-    /// `if-let` or `when-match` waiting for its top-level `=`.
+    /// `if-let` or `when-match` waiting for its pre-verified top-level `=`.
     BindBeforeEq {
-        kw_idx: usize,
-        in_guard: bool,
+        eq_idx: usize,
+        guard_kw_idx: Option<usize>,
+        absorbed: bool,
     },
     /// Construct expecting a `BlockKind::Normal` `do ... end` block (or
     /// optional `|` arms block when `is_optional_pipe` is `true`).
@@ -170,6 +173,8 @@ struct ContRunCache {
     line_to_run: HashMap<(usize, bool, u8, bool), (usize, usize)>,
 }
 
+type BindEqMatch = Option<(usize, Option<usize>)>;
+
 #[derive(Default)]
 struct ScanCaches {
     /// Per-delimiter-depth same-line `=` lookahead cache `(stop_idx, last_eq_idx)`,
@@ -198,12 +203,12 @@ struct ScanCaches {
     raw_discard_end: HashMap<usize, (usize, bool)>,
     /// Per-pass memoized `do |` bar-block lookahead verdicts in `tokens`.
     raw_next_is_bar: HashMap<usize, bool>,
-    /// Per-pass memoized `(after_end_idx, has_top_level_else, eligible_grammar)` for `do ... end` blocks.
-    raw_do_block_end: HashMap<usize, Option<(usize, bool, bool)>>,
+    /// Per-pass memoized `DoBlockInfo` for `do ... end` blocks.
+    raw_do_block_end: HashMap<usize, Option<DoBlockInfo>>,
     /// Per-pass memoized `else if` header following-`do` verdicts for `DoEndElseTracker`.
     raw_following_do: HashMap<usize, bool>,
     /// Per-pass memoized following-`do` verdicts from clean checkpoints in `RawFollowFrame`.
-    raw_follow_from_clean: HashMap<usize, bool>,
+    raw_follow_from_clean: HashMap<usize, CleanFollowVerdict>,
     /// Per-pass memoized hard-false suffix checkpoints in `RawFollowFrame`.
     raw_follow_hard_false: HashMap<usize, u8>,
     /// Per-pass memoized close-after indices for `Token::Open` groups.
@@ -213,6 +218,9 @@ struct ScanCaches {
     /// Per-pass memoized `if-let`/`when-match` to `(after_eq, had_unmatched_with)`
     /// entries for `RawFollowFrame`.
     raw_bind_eq_end: HashMap<usize, (usize, bool)>,
+    /// Per-pass memoized exact `(eq_idx, guard_kw_idx)` matches for `if-let`/`when-match`
+    /// keywords in `update_do_owners_for_token`.
+    raw_bind_eq_match: HashMap<usize, BindEqMatch>,
     /// Per-pass O(N)-memory chain summaries for omitted-head `multi` clauses.
     multi_chains: Vec<MultiChainInfo>,
     /// Maps `(omitted_clause_idx, enclosing_in_curly)` to `(chain_id, step_idx)`.
@@ -1752,6 +1760,252 @@ fn do_owners_on_nested_group_complete(stack: &mut FmtDoOwnerStack) {
     }
 }
 
+fn raw_cond_bind_next_disqualifies(lctx: &mut RawLookaheadCtx<'_>, kw_idx: usize) -> bool {
+    let p1 = skip_raw_discards(lctx, kw_idx + 1);
+    let Some(t1) = lctx.tokens.get(p1) else {
+        return true;
+    };
+    match &t1.token {
+        Token::Op(op, _) if op == "," || op == "->" => true,
+        Token::Iden(w) if w == "where" || w == "if" => {
+            let p2 = skip_raw_discards(lctx, p1 + 1);
+            !lctx
+                .tokens
+                .get(p2)
+                .is_some_and(|t2| matches!(&t2.token, Token::Op(op, _) if op == "=" || op == "::"))
+        }
+        _ => false,
+    }
+}
+
+/// Finds the exact matching top-level `=` (and optional `if`/`where` guard
+/// keyword index) for an `if-let`/`when-match` keyword at `kw_idx` within its
+/// enclosing delimiter scope, handling `:: T -> U` type annotations,
+/// multi-token/curried/thunk pipe lambdas inside guards, and O(N) memoization
+/// across nested `if-let`/`when-match` forms.
+fn raw_find_bind_eq_idx(
+    ctx: &mut FmtScanCtx<'_>,
+    kw_idx: usize,
+    enclosing_in_curly: bool,
+    in_hard_comma: bool,
+) -> Option<(usize, Option<usize>)> {
+    if let Some(&cached) = ctx.caches.raw_bind_eq_match.get(&kw_idx) {
+        return cached;
+    }
+    ctx.caches.ensure_open_to_close(ctx.src, ctx.tokens);
+    let map = ctx.caches.open_to_close.as_ref().unwrap();
+    let mut lctx = RawLookaheadCtx {
+        src: ctx.src,
+        tokens: ctx.tokens,
+        open_to_close: Some(map),
+        discard_end: &mut ctx.caches.raw_discard_end,
+        next_is_bar: &mut ctx.caches.raw_next_is_bar,
+        do_block_end: &mut ctx.caches.raw_do_block_end,
+        following_do: &mut ctx.caches.raw_following_do,
+        follow_from_clean: &mut ctx.caches.raw_follow_from_clean,
+        follow_hard_false: &mut ctx.caches.raw_follow_hard_false,
+        delim_end: &mut ctx.caches.raw_delim_end,
+        handle_with_end: &mut ctx.caches.raw_handle_with_end,
+        bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
+    };
+    if raw_cond_bind_next_disqualifies(&mut lctx, kw_idx) {
+        ctx.caches.raw_bind_eq_match.insert(kw_idx, None);
+        return None;
+    }
+    struct RawBindFrame {
+        open_kw: usize,
+        guard_kw: Option<usize>,
+        in_type_ann: bool,
+        in_pipe_guard: bool,
+    }
+    let mut stack = vec![RawBindFrame {
+        open_kw: kw_idx,
+        guard_kw: None,
+        in_type_ann: false,
+        in_pipe_guard: false,
+    }];
+    let tokens = lctx.tokens;
+    let src = lctx.src;
+    let mut p = kw_idx + 1;
+    let mut last_surv: Option<usize> = Some(kw_idx);
+    let mut last_surv_was_after_dot = false;
+    let mut saw_nl = false;
+    let mut finished_matches: Vec<(usize, BindEqMatch)> = Vec::new();
+    let mut result = None;
+
+    while p < tokens.len() {
+        if p > 0
+            && tokens[p - 1].end <= tokens[p].start
+            && src[tokens[p - 1].end..tokens[p].start].contains('\n')
+        {
+            saw_nl = true;
+        }
+        if matches!(tokens[p].token, Token::Discard) {
+            let (next_p, _) = skip_raw_tokens_discard_with_sep_cached(&mut lctx, p);
+            if next_p <= p {
+                break;
+            }
+            p = next_p;
+            continue;
+        }
+        if saw_nl {
+            saw_nl = false;
+            if let Some(prev_idx) = last_surv {
+                if !newline_continues_stmt(
+                    &tokens[prev_idx],
+                    false,
+                    last_surv_was_after_dot,
+                    &tokens[p],
+                    tokens.get(p + 1),
+                    enclosing_in_curly,
+                    false,
+                ) {
+                    break;
+                }
+            }
+        }
+        let prev_is_dot = last_surv
+            .is_some_and(|pi| matches!(&tokens[pi].token, Token::Op(op, _) if op == "."));
+        let next_is_field_op = tokens
+            .get(p + 1)
+            .is_some_and(|n| matches!(&n.token, Token::Op(op, _) if op == "=" || op == "::"));
+
+        match &tokens[p].token {
+            Token::Semi | Token::Close(_) => break,
+            Token::Open(_) => {
+                if let Some(top) = stack.last_mut() {
+                    if matches!(&tokens[p].token, Token::Open(Delim::DoEnd)) {
+                        top.in_type_ann = false;
+                    }
+                }
+                if let Some(&close_idx) = map.get(&p) {
+                    last_surv = Some(close_idx);
+                    last_surv_was_after_dot = false;
+                    p = close_idx + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            _ if !prev_is_dot && is_do_open_with_curly(tokens, p, enclosing_in_curly) => {
+                if let Some(top) = stack.last_mut() {
+                    top.in_type_ann = false;
+                }
+                if let Some(&close_idx) = map.get(&p) {
+                    last_surv = Some(close_idx);
+                    last_surv_was_after_dot = false;
+                    p = close_idx + 1;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            _ if !prev_is_dot && is_end_close_with_curly(tokens, p, enclosing_in_curly) => break,
+            Token::Op(op, _) => {
+                match op.as_str() {
+                    "=" => {
+                        if let Some(frame) = stack.pop() {
+                            finished_matches.push((frame.open_kw, Some((p, frame.guard_kw))));
+                            if stack.is_empty() {
+                                result = Some((p, frame.guard_kw));
+                                break;
+                            }
+                        }
+                    }
+                    "::" => {
+                        if let Some(top) = stack.last_mut() {
+                            top.in_type_ann = true;
+                        }
+                    }
+                    "," => {
+                        if in_hard_comma
+                            && stack.last().is_some_and(|top| top.guard_kw.is_some())
+                        {
+                            break;
+                        }
+                        if let Some(top) = stack.last_mut() {
+                            top.in_type_ann = false;
+                        }
+                    }
+                    "|>" | "|?>" => {
+                        if let Some(top) = stack.last_mut() {
+                            top.in_type_ann = false;
+                            if top.guard_kw.is_some() {
+                                top.in_pipe_guard = true;
+                            }
+                        }
+                    }
+                    "->" => {
+                        let keep = stack
+                            .last()
+                            .is_some_and(|top| top.in_type_ann || top.in_pipe_guard);
+                        if !keep {
+                            if let Some(frame) = stack.pop() {
+                                finished_matches.push((frame.open_kw, None));
+                                if stack.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                last_surv = Some(p);
+                last_surv_was_after_dot = prev_is_dot;
+                p += 1;
+            }
+            Token::Iden(w) => {
+                if !prev_is_dot && !next_is_field_op {
+                    match w.as_str() {
+                        "if-let" | "when-match" => {
+                            if !raw_cond_bind_next_disqualifies(&mut lctx, p) {
+                                if let Some(top) = stack.last_mut() {
+                                    top.in_type_ann = false;
+                                }
+                                stack.push(RawBindFrame {
+                                    open_kw: p,
+                                    guard_kw: None,
+                                    in_type_ann: false,
+                                    in_pipe_guard: false,
+                                });
+                            }
+                        }
+                        "if" | "where" => {
+                            if let Some(top) = stack.last_mut() {
+                                top.in_type_ann = false;
+                                if top.guard_kw.is_none() && p > top.open_kw + 1 {
+                                    top.guard_kw = Some(p);
+                                }
+                            }
+                        }
+                        "else" => {
+                            if let Some(top) = stack.last_mut() {
+                                top.in_type_ann = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                last_surv = Some(p);
+                last_surv_was_after_dot = prev_is_dot;
+                p += 1;
+            }
+            _ => {
+                last_surv = Some(p);
+                last_surv_was_after_dot = prev_is_dot;
+                p += 1;
+            }
+        }
+    }
+    for (k, v) in finished_matches {
+        ctx.caches.raw_bind_eq_match.insert(k, v);
+    }
+    for frame in stack {
+        ctx.caches.raw_bind_eq_match.insert(frame.open_kw, None);
+    }
+    result
+}
+
 fn fmt_prev_allows_cond_bind(tokens: &[RawToken<'_>], st: &FmtLineState<'_>) -> bool {
     let Some(p) = st.last_surviving_on_line else {
         return true;
@@ -1803,27 +2057,47 @@ fn update_do_owners_for_token(
                 && in_hard_comma
                 && !matches!(
                     stack.owners.last(),
-                    Some(FmtDoOwner::BindBeforeEq {
-                        in_guard: false,
-                        ..
-                    })
+                    Some(FmtDoOwner::BindBeforeEq { eq_idx, .. }) if idx < *eq_idx
                 )
             {
                 stack.owners.clear();
                 stack.handle_before_with_indices.clear();
-            } else if op == "="
-                && matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq { .. }))
-            {
-                *stack.owners.last_mut().unwrap() = FmtDoOwner::ExpectNormalDo {
-                    needs_expr: true,
-                    has_expr: false,
-                    prev_is_op: true,
-                    is_optional_pipe: false,
-                };
-            } else if op == "->"
-                && matches!(stack.owners.last(), Some(FmtDoOwner::BindBeforeEq { .. }))
-            {
-                stack.owners.pop();
+            } else if op == "=" {
+                if let Some(pos) = stack
+                    .owners
+                    .iter()
+                    .rposition(|o| matches!(o, FmtDoOwner::BindBeforeEq { eq_idx, .. } if *eq_idx == idx))
+                {
+                    let FmtDoOwner::BindBeforeEq { absorbed, .. } = stack.owners[pos] else {
+                        unreachable!();
+                    };
+                    stack.owners.truncate(pos);
+                    while stack
+                        .handle_before_with_indices
+                        .last()
+                        .is_some_and(|&h| h >= pos)
+                    {
+                        stack.handle_before_with_indices.pop();
+                    }
+                    if !absorbed {
+                        stack.owners.push(FmtDoOwner::ExpectNormalDo {
+                            needs_expr: true,
+                            has_expr: false,
+                            prev_is_op: true,
+                            is_optional_pipe: false,
+                        });
+                    }
+                } else if let Some(
+                    FmtDoOwner::Match {
+                        ref mut prev_is_op, ..
+                    }
+                    | FmtDoOwner::ExpectNormalDo {
+                        ref mut prev_is_op, ..
+                    },
+                ) = stack.owners.last_mut()
+                {
+                    *prev_is_op = true;
+                }
             } else if let Some(
                 FmtDoOwner::Match {
                     ref mut prev_is_op, ..
@@ -1887,30 +2161,30 @@ fn update_do_owners_for_token(
                     stack.handle_before_with_indices.push(pos);
                 }
                 "if-let" | "when-match" => {
-                    let next_disqualifies = tokens.get(idx + 1).is_some_and(|n| {
-                        matches!(&n.token, Token::Op(op, _) if op == "," || op == "->")
-                    });
-                    if !is_else_chain_head
-                        && !next_disqualifies
-                        && (!in_hard_comma || prev_allows_cond_bind)
-                    {
-                        stack.owners.push(FmtDoOwner::BindBeforeEq {
-                            kw_idx: idx,
-                            in_guard: false,
-                        });
+                    if !in_hard_comma || prev_allows_cond_bind {
+                        if let Some((eq_idx, guard_kw_idx)) =
+                            raw_find_bind_eq_idx(ctx, idx, enclosing_in_curly, in_hard_comma)
+                        {
+                            stack.owners.push(FmtDoOwner::BindBeforeEq {
+                                eq_idx,
+                                guard_kw_idx,
+                                absorbed: is_else_chain_head,
+                            });
+                        } else {
+                            do_owners_on_nested_group_complete(stack);
+                        }
                     }
                 }
                 "if" => {
                     if !is_else_chain_head {
-                        if let Some(FmtDoOwner::BindBeforeEq {
-                            kw_idx,
-                            ref mut in_guard,
-                        }) = stack.owners.last_mut()
-                        {
-                            if idx > *kw_idx + 1 {
-                                *in_guard = true;
-                            }
-                        } else {
+                        let is_bind_guard = matches!(
+                            stack.owners.last(),
+                            Some(FmtDoOwner::BindBeforeEq {
+                                guard_kw_idx: Some(g),
+                                ..
+                            }) if *g == idx
+                        );
+                        if !is_bind_guard {
                             stack.owners.push(FmtDoOwner::ExpectNormalDo {
                                 needs_expr: true,
                                 has_expr: false,
@@ -1993,30 +2267,8 @@ fn update_do_owners_for_token(
                         do_owners_on_nested_group_complete(stack);
                     }
                 }
-                "where" => {
-                    match stack.owners.last_mut() {
-                        Some(FmtDoOwner::BindBeforeEq {
-                            kw_idx,
-                            ref mut in_guard,
-                        }) => {
-                            if idx > *kw_idx + 1 {
-                                *in_guard = true;
-                            }
-                        }
-                        Some(
-                            FmtDoOwner::Match {
-                                ref mut prev_is_op, ..
-                            }
-                            | FmtDoOwner::ExpectNormalDo {
-                                ref mut prev_is_op, ..
-                            },
-                        ) => {
-                            *prev_is_op = true;
-                        }
-                        _ => {}
-                    }
-                }
-                "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer" | "raise" | "warn" => {
+                "where" | "and" | "or" | "mod" | "rem" | "quote" | "comment" | "defer"
+                | "raise" | "warn" => {
                     if let Some(
                         FmtDoOwner::Match {
                             ref mut prev_is_op, ..
@@ -2042,9 +2294,9 @@ struct RawLookaheadCtx<'a> {
     open_to_close: Option<&'a HashMap<usize, usize>>,
     discard_end: &'a mut HashMap<usize, (usize, bool)>,
     next_is_bar: &'a mut HashMap<usize, bool>,
-    do_block_end: &'a mut HashMap<usize, Option<(usize, bool, bool)>>,
+    do_block_end: &'a mut HashMap<usize, Option<DoBlockInfo>>,
     following_do: &'a mut HashMap<usize, bool>,
-    follow_from_clean: &'a mut HashMap<usize, bool>,
+    follow_from_clean: &'a mut HashMap<usize, CleanFollowVerdict>,
     follow_hard_false: &'a mut HashMap<usize, u8>,
     delim_end: &'a mut HashMap<usize, usize>,
     handle_with_end: &'a mut HashMap<usize, usize>,
@@ -2113,7 +2365,10 @@ enum RawFollowPhase {
     ScanAfter,
     WaitDiscard,
     WaitBar { do_idx: usize },
-    WaitSkipDo { grammar_action: WaitGrammarAction },
+    WaitSkipDo {
+        do_idx: usize,
+        grammar_action: WaitGrammarAction,
+    },
 }
 
 struct RawFollowFrame {
@@ -2126,7 +2381,7 @@ struct RawFollowFrame {
     last_surv_was_after_dot: bool,
     last_raw_idx: Option<usize>,
     saw_non_discard_nl: bool,
-    visited_clean: Vec<usize>,
+    visited_clean: Vec<CleanCheckpoint>,
     visited_suffix: Vec<SuffixCheckpoint>,
     saw_soft_stop: bool,
 }
@@ -2140,7 +2395,7 @@ enum RawLookFrame {
 enum RawLookVal {
     Discard(usize, bool),
     Bool(bool),
-    DoEnd(Option<(usize, bool, bool)>),
+    DoEnd(Option<DoBlockInfo>),
 }
 
 enum RawStepAction {
@@ -2319,7 +2574,7 @@ fn step_raw_discard_base(
             }
             if *d == Delim::DoEnd {
                 if let Some(&cached) = ctx.do_block_end.get(&cur_p) {
-                    frame.p = cached.map_or(ctx.tokens.len(), |(e, _, _)| e);
+                    frame.p = cached.map_or(ctx.tokens.len(), |info| info.end);
                     return complete_one_raw_discard(ctx, frame);
                 }
                 frame.group_stack.push(RawGroupEntry::DoEnd {
@@ -2346,7 +2601,7 @@ fn step_raw_discard_base(
                 return complete_one_raw_discard(ctx, frame);
             }
             if let Some(&cached) = ctx.do_block_end.get(&cur_p) {
-                frame.p = cached.map_or(ctx.tokens.len(), |(e, _, _)| e);
+                frame.p = cached.map_or(ctx.tokens.len(), |info| info.end);
                 return complete_one_raw_discard(ctx, frame);
             }
             frame.group_stack.push(RawGroupEntry::DoEnd {
@@ -2492,12 +2747,10 @@ fn finish_raw_group_pop(
             grammar_track,
             ..
         } => {
-            let has_else = grammar_track.has_top_level_else;
-            let eligible = grammar_track.is_eligible_grammar();
-            ctx.do_block_end
-                .insert(do_idx, Some((frame.p, has_else, eligible)));
+            let info = grammar_track.into_info(frame.p);
+            ctx.do_block_end.insert(do_idx, Some(info));
             if matches!(frame.mode, RawScanMode::DoBlock { .. }) && frame.group_stack.is_empty() {
-                return Some(RawLookVal::DoEnd(Some((frame.p, has_else, eligible))));
+                return Some(RawLookVal::DoEnd(Some(info)));
             }
         }
         RawGroupEntry::Other { open_idx, .. } => {
@@ -2553,15 +2806,15 @@ fn apply_raw_do_decision(
     if is_chain {
         if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
             match cached {
-                Some((end_p, sub_else, _)) => {
-                    frame.p = end_p;
+                Some(info) => {
+                    frame.p = info.end;
                     if let Some(mut popped) = frame.group_stack.pop() {
                         if let RawGroupEntry::DoEnd {
                             ref mut grammar_track,
                             ..
                         } = popped
                         {
-                            grammar_track.has_top_level_else |= sub_else;
+                            grammar_track.has_top_level_else |= info.has_else;
                         }
                         if let Some(done) = finish_raw_group_pop(ctx, frame, popped) {
                             return Some(done);
@@ -2617,7 +2870,7 @@ fn apply_raw_do_decision(
     }
     if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
         match cached {
-            Some((end_p, _, _)) => {
+            Some(info) => {
                 if let Some(RawGroupEntry::DoEnd {
                     tracker,
                     grammar_track,
@@ -2630,12 +2883,12 @@ fn apply_raw_do_decision(
                 {
                     tracker.on_nested_group_complete();
                     grammar_track.on_other_token();
-                    *last_surv_idx = end_p.checked_sub(1);
+                    *last_surv_idx = info.end.checked_sub(1);
                     *last_surv_was_after_dot = false;
-                    *last_raw_idx = end_p.checked_sub(1);
+                    *last_raw_idx = info.end.checked_sub(1);
                     *saw_non_discard_nl = false;
                 }
-                frame.p = end_p;
+                frame.p = info.end;
                 return None;
             }
             None => {
@@ -2691,10 +2944,11 @@ fn step_raw_do_after_bar(
         .is_some_and(|tr| tr.needs_block_info_check(next_is_bar));
     if needs_info {
         if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
-            if let Some((_, has_else, elig)) = cached {
-                if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-                    tr.apply_block_info_check(has_else, elig);
-                }
+            let (has_else, elig, can_be_arms) = cached.map_or((false, true, false), |info| {
+                (info.has_else, info.eligible_grammar, info.can_be_arms)
+            });
+            if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
+                tr.apply_block_info_check(has_else, elig, can_be_arms);
             }
         } else {
             frame.pending = Some(PendingRawSub::GrammarCheck {
@@ -2728,10 +2982,11 @@ fn step_raw_group_scan(
                 let RawLookVal::DoEnd(info) = val else {
                     unreachable!();
                 };
-                if let Some((_, has_else, elig)) = info {
-                    if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
-                        tr.apply_block_info_check(has_else, elig);
-                    }
+                let (has_else, elig, can_be_arms) = info.map_or((false, true, false), |bi| {
+                    (bi.has_else, bi.eligible_grammar, bi.can_be_arms)
+                });
+                if let Some(tr) = raw_group_top_tracker_mut(&mut frame.group_stack) {
+                    tr.apply_block_info_check(has_else, elig, can_be_arms);
                 }
                 step_raw_do_after_grammar(ctx, frame, do_idx, next_is_bar)
             }
@@ -3111,11 +3366,16 @@ fn finish_raw_follow_do(
     start_key: usize,
     frame: &mut RawFollowFrame,
     res: bool,
+    hit_do_pos: Option<usize>,
 ) -> RawStepAction {
     ctx.following_do.insert(start_key, res);
-    for p in frame.visited_clean.drain(..) {
-        ctx.follow_from_clean.insert(p, res);
-    }
+    commit_clean_follow(
+        ctx.follow_from_clean,
+        &mut frame.owners,
+        &mut frame.visited_clean,
+        res,
+        hit_do_pos,
+    );
     commit_hard_false(
         ctx.follow_hard_false,
         &mut frame.owners,
@@ -3135,23 +3395,42 @@ fn finish_raw_follow_do_block(
 ) -> Option<RawStepAction> {
     let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
     if action == FollowDoAction::ReturnTrue {
-        return Some(finish_raw_follow_do(ctx, start_key, frame, true));
+        return Some(finish_raw_follow_do(
+            ctx,
+            start_key,
+            frame,
+            true,
+            Some(do_idx),
+        ));
     }
     let grammar_action = WaitGrammarAction::from_follow_action(action);
     if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
-        let Some((end_p, has_else, eligible_grammar)) = cached else {
-            return Some(finish_raw_follow_do(ctx, start_key, frame, false));
+        let Some(info) = cached else {
+            return Some(finish_raw_follow_do(ctx, start_key, frame, false, None));
         };
-        if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
-            return Some(finish_raw_follow_do(ctx, start_key, frame, true));
+        if apply_grammar_action_with_clean(
+            ctx.follow_from_clean,
+            &mut frame.owners,
+            &mut frame.visited_clean,
+            grammar_action,
+            info,
+            do_idx,
+        ) {
+            return Some(finish_raw_follow_do(
+                ctx,
+                start_key,
+                frame,
+                true,
+                Some(do_idx),
+            ));
         }
         follow_owners_on_group_complete(&mut frame.owners);
         frame.prev_is_op = false;
-        frame.last_surv_idx = end_p.checked_sub(1);
+        frame.last_surv_idx = info.end.checked_sub(1);
         frame.last_surv_was_after_dot = false;
-        frame.last_raw_idx = end_p.checked_sub(1);
+        frame.last_raw_idx = info.end.checked_sub(1);
         frame.saw_non_discard_nl = false;
-        frame.p = end_p;
+        frame.p = info.end;
         frame.phase = RawFollowPhase::ScanAfter;
         return None;
     }
@@ -3168,7 +3447,10 @@ fn finish_raw_follow_do_block(
             return None;
         }
     }
-    frame.phase = RawFollowPhase::WaitSkipDo { grammar_action };
+    frame.phase = RawFollowPhase::WaitSkipDo {
+        do_idx,
+        grammar_action,
+    };
     Some(RawStepAction::Push(new_raw_do_block_frame(do_idx)))
 }
 
@@ -3187,13 +3469,13 @@ fn step_raw_follow_do(
             } else {
                 return RawStepAction::Push(new_raw_do_block_frame(start_key));
             };
-            let Some((end_p, _, _)) = block_info else {
-                return finish_raw_follow_do(ctx, start_key, frame, false);
+            let Some(info) = block_info else {
+                return finish_raw_follow_do(ctx, start_key, frame, false, None);
             };
-            frame.p = end_p;
-            frame.last_surv_idx = end_p.checked_sub(1);
+            frame.p = info.end;
+            frame.last_surv_idx = info.end.checked_sub(1);
             frame.last_surv_was_after_dot = false;
-            frame.last_raw_idx = end_p.checked_sub(1);
+            frame.last_raw_idx = info.end.checked_sub(1);
             frame.saw_non_discard_nl = false;
             frame.phase = RawFollowPhase::ScanAfter;
         }
@@ -3202,7 +3484,7 @@ fn step_raw_follow_do(
                 unreachable!();
             };
             if next_p <= frame.p {
-                return finish_raw_follow_do(ctx, start_key, frame, false);
+                return finish_raw_follow_do(ctx, start_key, frame, false, None);
             }
             frame.p = next_p;
             frame.phase = RawFollowPhase::ScanAfter;
@@ -3217,23 +3499,33 @@ fn step_raw_follow_do(
                 return act;
             }
         }
-        RawFollowPhase::WaitSkipDo { grammar_action } => {
+        RawFollowPhase::WaitSkipDo {
+            do_idx,
+            grammar_action,
+        } => {
             let Some(RawLookVal::DoEnd(info)) = resumed.take() else {
                 unreachable!();
             };
-            let Some((end_p, has_else, eligible_grammar)) = info else {
-                return finish_raw_follow_do(ctx, start_key, frame, false);
+            let Some(info) = info else {
+                return finish_raw_follow_do(ctx, start_key, frame, false, None);
             };
-            if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
-                return finish_raw_follow_do(ctx, start_key, frame, true);
+            if apply_grammar_action_with_clean(
+                ctx.follow_from_clean,
+                &mut frame.owners,
+                &mut frame.visited_clean,
+                grammar_action,
+                info,
+                do_idx,
+            ) {
+                return finish_raw_follow_do(ctx, start_key, frame, true, Some(do_idx));
             }
             follow_owners_on_group_complete(&mut frame.owners);
             frame.prev_is_op = false;
-            frame.last_surv_idx = end_p.checked_sub(1);
+            frame.last_surv_idx = info.end.checked_sub(1);
             frame.last_surv_was_after_dot = false;
-            frame.last_raw_idx = end_p.checked_sub(1);
+            frame.last_raw_idx = info.end.checked_sub(1);
             frame.saw_non_discard_nl = false;
-            frame.p = end_p;
+            frame.p = info.end;
             frame.phase = RawFollowPhase::ScanAfter;
         }
         RawFollowPhase::ScanAfter => {}
@@ -3290,14 +3582,28 @@ fn step_raw_follow_do(
                 &mut frame.visited_suffix,
                 p,
             ) {
-                return finish_raw_follow_do(ctx, start_key, frame, false);
+                return finish_raw_follow_do(ctx, start_key, frame, false, None);
             }
-            if frame.owners.is_clean_for_memo() {
-                if let Some(&cached) = ctx.follow_from_clean.get(&p) {
+            match check_and_record_clean(
+                ctx.follow_from_clean,
+                &mut frame.owners,
+                &mut frame.visited_clean,
+                p,
+            ) {
+                CleanProbeAction::Continue => {}
+                CleanProbeAction::Return(cached, hit_do) => {
                     frame.saw_soft_stop = true;
-                    return finish_raw_follow_do(ctx, start_key, frame, cached);
+                    return finish_raw_follow_do(ctx, start_key, frame, cached, hit_do);
                 }
-                frame.visited_clean.push(p);
+                CleanProbeAction::JumpToDo(do_idx) => {
+                    frame.p = do_idx;
+                    frame.prev_is_op = false;
+                    frame.last_surv_idx = None;
+                    frame.last_surv_was_after_dot = false;
+                    frame.last_raw_idx = Some(do_idx);
+                    frame.saw_non_discard_nl = false;
+                    continue;
+                }
             }
         }
         let next_is_field_op = ctx
@@ -3355,7 +3661,7 @@ fn step_raw_follow_do(
                         p,
                     )
                 {
-                    return finish_raw_follow_do(ctx, start_key, frame, false);
+                    return finish_raw_follow_do(ctx, start_key, frame, false, None);
                 }
                 if let Some((b_pos, had_unmatched_with)) =
                     follow_owners_on_op(&mut frame.owners, op, *spacing)
@@ -3379,7 +3685,7 @@ fn step_raw_follow_do(
                             p,
                         )
                     {
-                        return finish_raw_follow_do(ctx, start_key, frame, false);
+                        return finish_raw_follow_do(ctx, start_key, frame, false, None);
                     }
                     if matches!(w.as_str(), "handle" | "restart") {
                         if let Some(&after_with) = ctx.handle_with_end.get(&p) {
@@ -3449,7 +3755,7 @@ fn step_raw_follow_do(
         }
     }
 
-    finish_raw_follow_do(ctx, start_key, frame, false)
+    finish_raw_follow_do(ctx, start_key, frame, false, None)
 }
 
 fn run_raw_lookahead(ctx: &mut RawLookaheadCtx<'_>, initial: RawLookFrame) -> RawLookVal {
@@ -3574,14 +3880,16 @@ fn raw_tokens_next_is_bar_cached(ctx: &mut RawLookaheadCtx<'_>, do_idx: usize) -
     }
 }
 
-fn raw_do_block_info_cached(ctx: &mut RawLookaheadCtx<'_>, do_idx: usize) -> (bool, bool) {
+fn raw_do_block_info_cached(ctx: &mut RawLookaheadCtx<'_>, do_idx: usize) -> (bool, bool, bool) {
     if let Some(&cached) = ctx.do_block_end.get(&do_idx) {
-        return cached.map_or((false, true), |(_, has_else, elig)| (has_else, elig));
+        return cached.map_or((false, true, false), |info| {
+            (info.has_else, info.eligible_grammar, info.can_be_arms)
+        });
     }
     match run_raw_lookahead(ctx, new_raw_do_block_frame(do_idx)) {
-        RawLookVal::DoEnd(info) => {
-            info.map_or((false, true), |(_, has_else, elig)| (has_else, elig))
-        }
+        RawLookVal::DoEnd(info) => info.map_or((false, true, false), |bi| {
+            (bi.has_else, bi.eligible_grammar, bi.can_be_arms)
+        }),
         _ => unreachable!(),
     }
 }
@@ -3614,8 +3922,8 @@ fn resolve_raw_do_chain(
         false
     };
     if tracker.needs_block_info_check(next_is_bar) {
-        let (has_else, elig) = raw_do_block_info_cached(lctx, do_idx);
-        tracker.apply_block_info_check(has_else, elig);
+        let (has_else, elig, can_be_arms) = raw_do_block_info_cached(lctx, do_idx);
+        tracker.apply_block_info_check(has_else, elig, can_be_arms);
     }
     let has_follow = if tracker.needs_following_do_lookahead(next_is_bar) {
         raw_do_has_following_do_cached(lctx, do_idx)
@@ -3950,6 +4258,7 @@ fn raw_actions_header_has_for(
     cur < lctx.tokens.len()
         && (matches!(lctx.tokens[cur].token, Token::Open(Delim::DoEnd))
             || is_do_open_with_curly(lctx.tokens, cur, in_curly))
+        && !raw_tokens_next_is_bar_cached(lctx, cur)
 }
 
 fn raw_actions_header_has_for_in_ctx(
@@ -3976,108 +4285,16 @@ fn raw_actions_header_has_for_in_ctx(
     raw_actions_header_has_for(&mut lctx, idx, in_curly)
 }
 
-fn raw_block_can_be_match_arms(
-    lctx: &mut RawLookaheadCtx<'_>,
-    do_idx: usize,
-    close_idx: usize,
-    map: &HashMap<usize, usize>,
-) -> bool {
-    let (src, tokens) = (lctx.src, lctx.tokens);
-    let (mut i, mut any, mut on_line, mut has_arrow) = (do_idx + 1, false, false, false);
-    let mut prev_surv: Option<usize> = None;
-    let mut saw_nl_since_prev_surv = false;
-    while i < close_idx {
-        if prev_surv.is_some()
-            && tokens[i - 1].end <= tokens[i].start
-            && src[tokens[i - 1].end..tokens[i].start].contains('\n')
-        {
-            saw_nl_since_prev_surv = true;
-        }
-        if matches!(tokens[i].token, Token::Discard) {
-            let (next_i, saw_sep) = skip_raw_tokens_discard_with_sep_cached(lctx, i);
-            if next_i > i {
-                if saw_sep && prev_surv.is_some() {
-                    saw_nl_since_prev_surv = true;
-                }
-                i = next_i.min(close_idx);
-                continue;
-            }
-        }
-        if on_line && saw_nl_since_prev_surv {
-            if !has_arrow {
-                return false;
-            }
-            on_line = false;
-            has_arrow = false;
-        }
-        saw_nl_since_prev_surv = false;
-        let prev_is_dot = prev_surv
-            .is_some_and(|ps| matches!(&tokens[ps].token, Token::Op(op, _) if op == "."));
-        match &tokens[i].token {
-            Token::Semi => {
-                if on_line && !has_arrow {
-                    return false;
-                }
-                on_line = false;
-                has_arrow = false;
-                prev_surv = None;
-                i += 1;
-            }
-            Token::Open(_) => {
-                any = true;
-                on_line = true;
-                if let Some(&c) = map.get(&i) {
-                    prev_surv = Some(c);
-                    i = (c + 1).min(close_idx);
-                } else {
-                    prev_surv = Some(i);
-                    i += 1;
-                }
-            }
-            _ if !prev_is_dot && is_do_open_with_curly(tokens, i, false) => {
-                any = true;
-                on_line = true;
-                if let Some(&c) = map.get(&i) {
-                    prev_surv = Some(c);
-                    i = (c + 1).min(close_idx);
-                } else {
-                    prev_surv = Some(i);
-                    i += 1;
-                }
-            }
-            Token::Op(op, _) if op == "|" && !on_line => return true,
-            Token::Op(op, _) if op == "->" => {
-                any = true;
-                on_line = true;
-                has_arrow = true;
-                prev_surv = Some(i);
-                i += 1;
-            }
-            Token::Iden(kw) if kw == "else" && !prev_is_dot => {
-                return false;
-            }
-            _ => {
-                any = true;
-                on_line = true;
-                prev_surv = Some(i);
-                i += 1;
-            }
-        }
-    }
-    any && (!on_line || has_arrow)
-}
-
-
 #[derive(Clone, Copy)]
 enum FmtItem {
     Block {
         do_idx: usize,
-        close_idx: usize,
         preceded_by_sep: bool,
     },
     Iden {
         tok_idx: usize,
-        is_else_head: bool,
+        is_else_if_head: bool,
+        is_else_cond_bind_head: bool,
         allows_cond_bind: bool,
     },
     Label,
@@ -4162,7 +4379,6 @@ impl FmtScope {
 struct FmtScopeView<'a, 'b> {
     items: &'a [FmtItem],
     lctx: &'a mut RawLookaheadCtx<'b>,
-    can_be_arms_cache: &'a mut HashMap<usize, bool>,
 }
 
 impl crate::compiler::parse::OwnerTokenView for FmtScopeView<'_, '_> {
@@ -4198,19 +4414,10 @@ impl crate::compiler::parse::OwnerTokenView for FmtScopeView<'_, '_> {
 
     #[inline]
     fn block_can_be_match_arms(&mut self, idx: usize) -> bool {
-        let Some(&FmtItem::Block {
-            do_idx, close_idx, ..
-        }) = self.items.get(idx)
-        else {
-            return false;
-        };
-        if let Some(&cached) = self.can_be_arms_cache.get(&do_idx) {
-            return cached;
+        match self.items.get(idx) {
+            Some(&FmtItem::Block { do_idx, .. }) => raw_do_block_info_cached(self.lctx, do_idx).2,
+            _ => false,
         }
-        let map = self.lctx.open_to_close.unwrap();
-        let res = raw_block_can_be_match_arms(self.lctx, do_idx, close_idx, map);
-        self.can_be_arms_cache.insert(do_idx, res);
-        res
     }
 
     #[inline]
@@ -4228,7 +4435,7 @@ impl crate::compiler::parse::OwnerTokenView for FmtScopeView<'_, '_> {
         match self.items.get(idx) {
             Some(&FmtItem::Iden {
                 tok_idx,
-                is_else_head: false,
+                is_else_if_head: false,
                 ..
             }) => match &self.lctx.tokens[tok_idx].token {
                 Token::Iden(s) => Some(s.as_str()),
@@ -4323,6 +4530,17 @@ impl crate::compiler::parse::OwnerTokenView for FmtScopeView<'_, '_> {
     fn has_trait_impl_owners(&self) -> bool {
         true
     }
+
+    #[inline]
+    fn is_absorbed_else_cond_bind(&self, idx: usize) -> bool {
+        matches!(
+            self.items.get(idx),
+            Some(FmtItem::Iden {
+                is_else_cond_bind_head: true,
+                ..
+            })
+        )
+    }
 }
 
 /// Builds flat per-scope token lists in one O(N) pass over `lctx.tokens`,
@@ -4395,15 +4613,12 @@ fn build_fmt_cond_scopes(
             }
             Token::Discard => {}
             Token::Open(d) => {
-                if matches!(d, Delim::DoEnd) {
-                    if let Some(&close_idx) = map.get(&i) {
-                        scope.items.push(FmtItem::Block {
-                            do_idx: i,
-                            close_idx,
-                            preceded_by_sep,
-                        });
-                        scope.record_surv(tokens, i, true, false);
-                    }
+                if matches!(d, Delim::DoEnd) && map.contains_key(&i) {
+                    scope.items.push(FmtItem::Block {
+                        do_idx: i,
+                        preceded_by_sep,
+                    });
+                    scope.record_surv(tokens, i, true, false);
                 }
                 active.push(FmtScope::new(
                     matches!(d, Delim::Curly),
@@ -4424,10 +4639,9 @@ fn build_fmt_cond_scopes(
                 p.record_surv(tokens, i, false, false);
             }
             _ if !prev_is_dot && is_do_open_with_curly(tokens, i, in_curly) => {
-                if let Some(&close_idx) = map.get(&i) {
+                if map.contains_key(&i) {
                     scope.items.push(FmtItem::Block {
                         do_idx: i,
-                        close_idx,
                         preceded_by_sep,
                     });
                     scope.record_surv(tokens, i, true, false);
@@ -4456,14 +4670,18 @@ fn build_fmt_cond_scopes(
                 scope.record_surv(tokens, i, false, prev_is_dot);
             }
             Token::Iden(w) => {
-                let is_else_head = absorbed_else_heads.contains(&i);
+                let is_absorbed = absorbed_else_heads.contains(&i);
+                let is_else_if_head = is_absorbed && w == "if";
+                let is_else_cond_bind_head =
+                    is_absorbed && matches!(w.as_str(), "if-let" | "when-match");
                 let allows_cond_bind = scope.prev_allows_cond_bind(tokens);
                 if !prev_is_dot && !next_is_field_op && (w == "cond" || w == "grammar") {
                     scope.has_cg = true;
                 }
                 scope.items.push(FmtItem::Iden {
                     tok_idx: i,
-                    is_else_head,
+                    is_else_if_head,
+                    is_else_cond_bind_head,
                     allows_cond_bind,
                 });
                 scope.record_surv(tokens, i, false, prev_is_dot);
@@ -4518,12 +4736,10 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
     let scopes = build_fmt_cond_scopes(&mut lctx, map, absorbed_else_heads);
     let mut owner_cache = crate::compiler::parse::OwnerBlockCache::default();
     let mut grammar_cache: HashMap<(u64, usize), bool> = HashMap::new();
-    let mut can_be_arms_cache: HashMap<usize, bool> = HashMap::new();
     for (scope_idx, scope) in scopes.iter().enumerate() {
         let mut view = FmtScopeView {
             items: &scope.items,
             lctx: &mut lctx,
-            can_be_arms_cache: &mut can_be_arms_cache,
         };
         let out = crate::compiler::parse::resolve_cond_and_grammar_exact(
             &mut view,
@@ -4565,7 +4781,7 @@ fn consume_do_owner(
                 } else {
                     ctx.caches.ensure_open_to_close(ctx.src, ctx.tokens);
                     let map = ctx.caches.open_to_close.as_ref().unwrap();
-                    if let Some(&c) = map.get(&do_idx) {
+                    if map.contains_key(&do_idx) {
                         let mut lctx = RawLookaheadCtx {
                             src: ctx.src,
                             tokens: ctx.tokens,
@@ -4580,7 +4796,7 @@ fn consume_do_owner(
                             handle_with_end: &mut ctx.caches.raw_handle_with_end,
                             bind_eq_end: &mut ctx.caches.raw_bind_eq_end,
                         };
-                        raw_block_can_be_match_arms(&mut lctx, do_idx, c, map)
+                        raw_do_block_info_cached(&mut lctx, do_idx).2
                     } else {
                         true
                     }
@@ -8504,6 +8720,570 @@ end
                 "R18-A-HIGH-6 format_source took {:?}",
                 t0.elapsed()
             );
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r19_format_remediation_tests() {
+        // 1. R19-B-HIGH-4: preserve `BindBeforeEq` scope for absorbed `else if-let` / `else when-match`.
+        {
+            let repro1 =
+                "if false do 0 else if-let x if grammar do token a = \"x\" end == g = v do 1 end";
+            let (_, flags1) = test_precompute_cond_and_grammar_flags(repro1);
+            assert_eq!(
+                flags1,
+                vec![true],
+                "R19-B-HIGH-4 Repro 1: `grammar_do_is_form` must be true"
+            );
+            let f1 = format_source(repro1).expect("format repro1");
+            let f1_2 = format_source(&f1).expect("reformat repro1");
+            assert_eq!(f1, f1_2, "R19-B-HIGH-4 Repro 1 format must be idempotent");
+
+            let repro2 = "if false do 0 else if-let x if x == 1 = match cond do | true -> 1 end do a -> 2 end do 3 end";
+            let (_, flags2) = test_precompute_cond_and_grammar_flags(repro2);
+            assert_eq!(
+                flags2,
+                vec![true],
+                "R19-B-HIGH-4 Repro 2: `cond_do_is_form` must be true"
+            );
+            let f2 = format_source(repro2).expect("format repro2");
+            let f2_2 = format_source(&f2).expect("reformat repro2");
+            assert_eq!(f2, f2_2, "R19-B-HIGH-4 Repro 2 format must be idempotent");
+            assert!(
+                f2.contains("| true -> 1") && f2.contains("a -> 2"),
+                "R19-B-HIGH-4 Repro 2 must keep match arm formatting:\n{f2}"
+            );
+
+            // End-to-end VM eval of valid `else when-match` with `if` guard + `grammar`/`match cond`.
+            let eval_src = "v = 1\nif false do 0 else when-match x if x == 1 = match cond do | true -> 1 end do a -> a end do 42 end";
+            let closure = crate::compile_with_prelude(Source::source(eval_src))
+                .unwrap_or_else(|e| panic!("R19-B-HIGH-4 eval compile failed: {e}"));
+            let val = crate::run(closure)
+                .unwrap_or_else(|e| panic!("R19-B-HIGH-4 eval failed: {e:?}"));
+            assert_eq!(val, crate::Data::Integer(42), "R19-B-HIGH-4 eval mismatch");
+            let fe1 = format_source(eval_src).expect("format eval_src");
+            let fe2 = format_source(&fe1).expect("reformat eval_src");
+            assert_eq!(fe1, fe2, "R19-B-HIGH-4 eval_src format idempotent");
+        }
+
+        // 2. R19-B-HIGH-3: exact reproducer in format.rs.
+        {
+            let repro = "where handle if-let x with do | _ -> 1 end where match cond do | _ -> 2 end + 0 = 3 do | _ -> 4 end";
+            let (_, flags) = test_precompute_cond_and_grammar_flags(repro);
+            assert_eq!(
+                flags,
+                vec![false],
+                "R19-B-HIGH-3: `cond` in `match cond do | _ -> 2 end` must not be standalone form"
+            );
+        }
+
+        // 3. R19-A-LOW-1 & R19-B-LOW-1: bar-led `actions` & `0x0B` in `actions A for B\x0b.C`.
+        for src in [
+            "if false do 0 else if actions A for G do | _ -> 1 end do 2 end",
+            "if false do 0 else if actions A for B\x0b.C do 1 end do 2 end",
+        ] {
+            let f1 = format_source(src)
+                .unwrap_or_else(|e| panic!("R19 low format failed on {src:?}: {e}"));
+            let f2 = format_source(&f1)
+                .unwrap_or_else(|e| panic!("R19 low reformat failed on {src:?}: {e}"));
+            assert_eq!(f1, f2, "R19 low format must be idempotent on {src:?}");
+        }
+
+        // 4. R19-A-HIGH-1 & R19-A-HIGH-2: < 20 KB O(N) perf in format.rs.
+        let r19_perf = [
+            (
+                "R19-A-HIGH-1 if-let if handle with :: =",
+                format!(
+                    "{}{}{}cond do|_->1 end",
+                    "if-let if handle ".repeat(420),
+                    "if ".repeat(2800),
+                    "with :: = ".repeat(420)
+                ),
+            ),
+            (
+                "R19-A-HIGH-1 handle if-let with :: =",
+                format!(
+                    "{}{}cond do | _ -> 1 end",
+                    "handle if-let ".repeat(800),
+                    "with :: = ".repeat(800)
+                ),
+            ),
+            (
+                "R19-A-HIGH-1 if-let if handle with =",
+                format!(
+                    "{}{}{}cond do|_->1 end",
+                    "if-let if handle ".repeat(420),
+                    "if ".repeat(2800),
+                    "with = ".repeat(420)
+                ),
+            ),
+            (
+                "R19-A-HIGH-2 tentative if commas",
+                format!(
+                    "{}if {}{}",
+                    "if match cond do|end grammar do end ".repeat(220),
+                    ",".repeat(9500),
+                    "do end ".repeat(221)
+                ),
+            ),
+            (
+                "R19-A-HIGH-2 tentative if eqs",
+                format!(
+                    "{}if {}{}",
+                    "if match cond do|end grammar do end ".repeat(220),
+                    "= ".repeat(5000),
+                    "do end ".repeat(221)
+                ),
+            ),
+        ];
+        for (label, payload) in &r19_perf {
+            assert!(
+                payload.len() < 20_000,
+                "{label} payload < 20 KB ({} bytes)",
+                payload.len()
+            );
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let _ = test_precompute_cond_and_grammar_flags(payload);
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(250),
+                "{label} format precompute took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r20_format_remediation_tests() {
+        // 1. R20-A-HIGH-5 & R20-B-HIGH-2: format parity & idempotence for all 4 `tent_bar_adj`
+        //    reproducers (5A, 5B, A, B) plus `Repro B` no-cond4 valid variant.
+        let r20_tent_cases: &[(&str, &str, usize)] = &[
+            (
+                "R20 Repro 5A",
+                "cond = 1\nif false do 0 else if match cond do | 1 -> true end do (_ -> 42) end do 0 end",
+                4,
+            ),
+            (
+                "R20 Repro 5B",
+                "cond = 1\nif false do 0 else if if match cond do | 1 -> true end do true end do 42 end + do 0 end",
+                5,
+            ),
+            (
+                "R20 Repro A",
+                "grammar = true\nif false do 0 else if grammar do 1 end + match cond do | true -> 1 end do\n  1 -> 10\n  _ -> 20\nend",
+                8,
+            ),
+            (
+                "R20 Repro B",
+                "if false do 0 else if match match cond do | true -> 1 end + match cond do | true -> 2 end do | _ -> 3 end + cond do | true -> 4 end do a -> a end do b -> b == 3 end do 42 end",
+                3,
+            ),
+            (
+                "R20 Repro B no-cond4",
+                "if false do 0 else if match match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | else -> 0 end do | _ -> 3 end do a -> a end do b -> b == 4 end do 42 else 0 end",
+                3,
+            ),
+        ];
+        for &(label, src, expected_last_line_len) in r20_tent_cases {
+            let f1 = format_source(src)
+                .unwrap_or_else(|e| panic!("{label} format failed: {e}"));
+            let f2 = format_source(&f1)
+                .unwrap_or_else(|e| panic!("{label} reformat failed: {e}"));
+            assert_eq!(f1, f2, "{label} format must be idempotent:\n{f1}");
+            let tree = Reader::read(Lexer::lex(Source::named(&f1, "<r20_fmt>")).expect("lex"))
+                .expect("read");
+            let crate::construct::token::TokenTree::Block(ref lines) = tree.item else {
+                panic!("expected root Block");
+            };
+            let last = lines.last().expect("non-empty lines");
+            assert_eq!(
+                last.item.len(),
+                expected_last_line_len,
+                "{label} formatted token tree shape mismatch:\n{f1}"
+            );
+        }
+
+        // 2. R20-A-MED-1 / R20-B-MED-1: `FmtDoOwner::BindBeforeEq` must NOT pop on pipe-lambda
+        //    `->` (`|> a ->` / `|?> (a, b) ->` / `|> #_ note a ->`), preserving exact
+        //    `BlockKind::Normal` for the `if-let` body and `BlockKind::Match` for outer `match`.
+        let r20_med1_cases = [
+            (
+                "R20-MED-1 Repro 1",
+                "match if-let x if x |> a -> a == 1 = 1 do\n    f :: Int -> Int\n    f = n -> n\n    f 2\nelse\n    3\nend do\n    y :: Int -> y\nend",
+                "f :: Int -> Int",
+                "y :: Int -> y",
+            ),
+            (
+                "R20-MED-1 Repro 2",
+                "match if-let x if x |> y -> y == 1 = v do\n    a -> a\nend do\n    f :: Int -> f 42\nend",
+                "a -> a",
+                "f :: Int -> f 42",
+            ),
+            (
+                "R20-MED-1 tuple param & |?>",
+                "match if-let x if x |?> (a, b) -> a == b = 1 do\n    f :: Int -> Int\n    f = n -> n\n    f 2\nelse\n    3\nend do\n    | y -> y\nend",
+                "f :: Int -> Int",
+                "| y -> y",
+            ),
+            (
+                "R20-MED-1 inline repro 1",
+                "match if-let x if x |> a -> a == 1 = 1 do f :: Int -> Int; f = n -> n; f 2 else 3 end do y :: Int -> y end",
+                "f :: Int -> Int",
+                "y :: Int -> y",
+            ),
+            (
+                "R20-MED-1 inline repro 2",
+                "match if-let x if x |> y -> y == 1 = v do a -> a end do f :: Int -> f 42 end",
+                "a -> a",
+                "f :: Int -> f 42",
+            ),
+        ];
+        for (label, src, expect_normal, expect_match) in r20_med1_cases {
+            let f1 = format_source(src)
+                .unwrap_or_else(|e| panic!("{label} format failed: {e}"));
+            let f2 = format_source(&f1)
+                .unwrap_or_else(|e| panic!("{label} reformat failed: {e}"));
+            assert_eq!(f1, f2, "{label} format must be idempotent:\n{f1}");
+            assert!(
+                f1.contains(expect_normal) && f1.contains(expect_match),
+                "{label} must preserve both Normal and Match body contents:\n{f1}"
+            );
+            // Verify `if-let` body did not get polluted with `| ` match-arm prefix on `f :: Int -> Int`.
+            assert!(
+                !f1.contains("| f :: Int -> Int"),
+                "{label} misclassified if-let body as Match block:\n{f1}"
+            );
+        }
+
+        // 3. R20-A-HIGH-2: 19.37 KB comma cascade O(N) perf in format.rs.
+        {
+            let payload = format!(
+                "{}{} do end",
+                "if match cond do|end grammar do end ".repeat(260),
+                ",".repeat(10_000)
+            );
+            assert!(
+                payload.len() < 20_000,
+                "R20-A-HIGH-2 payload < 20 KB ({} bytes)",
+                payload.len()
+            );
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let _ = test_precompute_cond_and_grammar_flags(&payload);
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(100),
+                "R20-A-HIGH-2 format precompute took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r21_format_remediation_tests() {
+        // 1. R21-B-HIGH-1 & R21-B-HIGH-2: format parity & idempotence for barless arms after
+        //    intervening tokens / `#_\n` discards and `match if ... do _ -> true end`.
+        let r21_cases = [
+            (
+                "R21-B-HIGH-1 else-if + 1",
+                "if false do 0 else if match cond do | true -> 1 | else -> 0 end + 1 do 2 -> true; _ -> false end do 42 else 0 end",
+            ),
+            (
+                "R21-B-HIGH-1 else-if grammar + 1",
+                "if false do 0 else if grammar do 1 end + match cond do | true -> 1 | else -> 0 end + 1 do 2 -> true; _ -> false end",
+            ),
+            (
+                "R21-B-HIGH-1 else-if #_\\n note",
+                "if false do 0 else if match cond do | true -> 1 | else -> 0 end #_\n note do 1 -> true; _ -> false end do 42 else 0 end",
+            ),
+            (
+                "R21-B-HIGH-1 else-if grammar #_\\n note",
+                "if false do 0 else if grammar do 1 end + match cond do | true -> 1 | else -> 0 end #_\n note do 1 -> true; _ -> false end",
+            ),
+            (
+                "R21-B-HIGH-2 match if match",
+                "cond = true\nif false do 0 else if match if match cond do | true -> true end do a -> a end do _ -> true end do 42 else 0 end",
+            ),
+            (
+                "R21-B-HIGH-2 match if grammar",
+                "grammar = true\nif false do 0 else if match if grammar do 1 end do _ -> true end do 42 else 0 end",
+            ),
+        ];
+        for (label, src) in r21_cases {
+            let f1 = format_source(src)
+                .unwrap_or_else(|e| panic!("{label} format failed: {e}"));
+            let f2 = format_source(&f1)
+                .unwrap_or_else(|e| panic!("{label} reformat failed: {e}"));
+            assert_eq!(f1, f2, "{label} format must be idempotent:\n{f1}");
+        }
+
+        // 2. R21-B-HIGH-3: `if-let f :: Int -> Int = ...`, multi-token/curried/thunk pipe
+        //    lambdas, and shadowed `if-let where x |> f -> y = match z do a -> a end`.
+        {
+            let ty_ann = "match if-let f :: Int -> Int = Some (n -> n + 1) do\n    a -> f a\nend do\n    _ -> 42\nend";
+            let closure = crate::compile_with_prelude(Source::source(ty_ann))
+                .unwrap_or_else(|e| panic!("R21-B-HIGH-3 ty_ann compile failed: {e}"));
+            let val = crate::run(closure)
+                .unwrap_or_else(|e| panic!("R21-B-HIGH-3 ty_ann eval failed: {e:?}"));
+            assert_eq!(val, crate::Data::Integer(42), "R21-B-HIGH-3 ty_ann eval mismatch");
+            let f1 = format_source(ty_ann).expect("format ty_ann");
+            let f2 = format_source(&f1).expect("reformat ty_ann");
+            assert_eq!(f1, f2, "R21-B-HIGH-3 ty_ann format idempotent:\n{f1}");
+            assert!(
+                f1.contains("    a -> f a\n") && !f1.contains("| a -> f a"),
+                "R21-B-HIGH-3 must preserve lambda body in if-let:\n{f1}"
+            );
+
+            for (label, src) in [
+                (
+                    "R21-B-HIGH-3 multi-token pipe lambda",
+                    "match if-let x if x |> a b -> a + b == 1 = 1 do\n    f :: Int -> Int\n    f = n -> n\n    f 2\nelse\n    3\nend do\n    y -> y\nend",
+                ),
+                (
+                    "R21-B-HIGH-3 curried pipe lambda",
+                    "match if-let x if x |> a -> b -> a + b == 1 = 1 do\n    f :: Int -> Int\n    f = n -> n\n    f 2\nelse\n    3\nend do\n    y -> y\nend",
+                ),
+                (
+                    "R21-B-HIGH-3 thunk pipe lambda",
+                    "match if-let x if x |> -> 1 = 1 do\n    f :: Int -> Int\n    f = n -> n\n    f 2\nelse\n    3\nend do\n    y -> y\nend",
+                ),
+            ] {
+                let p1 = format_source(src)
+                    .unwrap_or_else(|e| panic!("{label} format failed: {e}"));
+                let p2 = format_source(&p1)
+                    .unwrap_or_else(|e| panic!("{label} reformat failed: {e}"));
+                assert_eq!(p1, p2, "{label} format must be idempotent:\n{p1}");
+                assert!(
+                    !p1.contains("| f :: Int -> Int"),
+                    "{label} misclassified if-let body as Match:\n{p1}"
+                );
+            }
+
+            let shadowed =
+                "match v do\n    | if-let where x |> f -> y = match z do\n        a -> a\n    end\nend";
+            let s1 = format_source(shadowed).expect("format shadowed if-let");
+            let s2 = format_source(&s1).expect("reformat shadowed if-let");
+            assert_eq!(s1, s2, "R21-B-HIGH-3 shadowed if-let format idempotent:\n{s1}");
+            assert!(
+                s1.contains("match z do") && s1.contains("a -> a"),
+                "R21-B-HIGH-3 shadowed if-let must preserve inner match:\n{s1}"
+            );
+
+            // Adversarial < 20 KB `if-let` without `=` runs in linear time.
+            let no_eq_dos = format!("{}x", "if-let a ".repeat(2000));
+            assert!(no_eq_dos.len() < 20_000, "no_eq_dos < 20 KB ({})", no_eq_dos.len());
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let _ = format_source(&no_eq_dos).expect("format no_eq_dos");
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(200),
+                "R21-B-HIGH-3 no_eq_dos format_source took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        fn lex_raw_tokens(s: &str) -> Result<Vec<RawToken<'_>>, Syntax> {
+            let lexed = Lexer::lex(Source::named(s, "<r21_raw>"))?;
+            Ok(lexed
+                .item
+                .into_iter()
+                .filter(|t| !matches!(t.item, Token::Sep))
+                .map(|t| {
+                    let end = t.span.end();
+                    let start = end.saturating_sub(t.span.len());
+                    RawToken {
+                        token: t.item,
+                        text: &s[start..end],
+                        start,
+                        end,
+                    }
+                })
+                .collect())
+        }
+
+        // 3. R21-B-MED-1: `raw_do_block_info_cached(lctx, do_idx).2` handles multi-line OR-patterns
+        //    and continuation-line patterns in parity with `Reader` and `control.rs`.
+        {
+            for (label, src) in [
+                (
+                    "R21-B-MED-1 multiline OR pattern",
+                    "match x do\n    1\n    | 2 -> 20\n    _ -> 0\nend",
+                ),
+                (
+                    "R21-B-MED-1 continuation line pattern",
+                    "match x do\n    a +\n    b -> 1\n    _ -> 0\nend",
+                ),
+            ] {
+                let f1 = format_source(src)
+                    .unwrap_or_else(|e| panic!("{label} format failed: {e}"));
+                let f2 = format_source(&f1)
+                    .unwrap_or_else(|e| panic!("{label} reformat failed: {e}"));
+                assert_eq!(f1, f2, "{label} format must be idempotent:\n{f1}");
+                let raw = lex_raw_tokens(src).expect("lex_raw_tokens");
+                let mut caches = ScanCaches::default();
+                caches.ensure_open_to_close(src, &raw);
+                let map = caches.open_to_close.as_ref().unwrap();
+                let do_idx = raw
+                    .iter()
+                    .position(|t| matches!(&t.token, Token::Iden(w) if w == "do"))
+                    .unwrap();
+                let mut lctx = RawLookaheadCtx {
+                    src,
+                    tokens: &raw,
+                    open_to_close: Some(map),
+                    discard_end: &mut caches.raw_discard_end,
+                    next_is_bar: &mut caches.raw_next_is_bar,
+                    do_block_end: &mut caches.raw_do_block_end,
+                    following_do: &mut caches.raw_following_do,
+                    follow_from_clean: &mut caches.raw_follow_from_clean,
+                    follow_hard_false: &mut caches.raw_follow_hard_false,
+                    delim_end: &mut caches.raw_delim_end,
+                    handle_with_end: &mut caches.raw_handle_with_end,
+                    bind_eq_end: &mut caches.raw_bind_eq_end,
+                };
+                assert!(
+                    raw_do_block_info_cached(&mut lctx, do_idx).2,
+                    "{label}: raw_do_block_info_cached.2 must report can_be_arms=true"
+                );
+            }
+        }
+
+        // 4. R21-A-HIGH-1 & R21-A-HIGH-2 in `format.rs`: exact poisoning reproducer, O(N) DoS
+        //    timing, and 10,000-trial `RawLookaheadCtx` cached-vs-uncached parity fuzzer.
+        {
+            let check_raw_parity = |src: &str, label: &str| {
+                let Ok(raw) = lex_raw_tokens(src) else {
+                    return;
+                };
+                let do_indices: Vec<usize> = (0..raw.len())
+                    .filter(|&i| {
+                        let prev_is_dot = i > 0
+                            && matches!(&raw[i - 1].token, Token::Op(op, _) if op == ".");
+                        matches!(raw[i].token, Token::Open(Delim::DoEnd))
+                            || (!prev_is_dot && is_do_open_with_curly(&raw, i, false))
+                    })
+                    .collect();
+                if do_indices.is_empty() {
+                    return;
+                }
+                let mut caches = ScanCaches::default();
+                for &d in do_indices.iter().rev().chain(do_indices.iter()) {
+                    let cached = {
+                        let mut lctx = RawLookaheadCtx {
+                            src,
+                            tokens: &raw,
+                            open_to_close: None,
+                            discard_end: &mut caches.raw_discard_end,
+                            next_is_bar: &mut caches.raw_next_is_bar,
+                            do_block_end: &mut caches.raw_do_block_end,
+                            following_do: &mut caches.raw_following_do,
+                            follow_from_clean: &mut caches.raw_follow_from_clean,
+                            follow_hard_false: &mut caches.raw_follow_hard_false,
+                            delim_end: &mut caches.raw_delim_end,
+                            handle_with_end: &mut caches.raw_handle_with_end,
+                            bind_eq_end: &mut caches.raw_bind_eq_end,
+                        };
+                        raw_do_has_following_do_cached(&mut lctx, d)
+                    };
+                    let mut fresh = ScanCaches::default();
+                    let uncached = {
+                        let mut lctx = RawLookaheadCtx {
+                            src,
+                            tokens: &raw,
+                            open_to_close: None,
+                            discard_end: &mut fresh.raw_discard_end,
+                            next_is_bar: &mut fresh.raw_next_is_bar,
+                            do_block_end: &mut fresh.raw_do_block_end,
+                            following_do: &mut fresh.raw_following_do,
+                            follow_from_clean: &mut fresh.raw_follow_from_clean,
+                            follow_hard_false: &mut fresh.raw_follow_hard_false,
+                            delim_end: &mut fresh.raw_delim_end,
+                            handle_with_end: &mut fresh.raw_handle_with_end,
+                            bind_eq_end: &mut fresh.raw_bind_eq_end,
+                        };
+                        raw_do_has_following_do_cached(&mut lctx, d)
+                    };
+                    assert_eq!(
+                        cached, uncached,
+                        "{label}: RawLookaheadCtx cache mismatch at do_idx={d} src={src:?}"
+                    );
+                }
+            };
+
+            let poison_src = "if true do 1 else if if true do 1 else if grammar do token t = \"t\" end match a match a cond do | 1 end match a cond do | 1 end do | 1 end grammar do token t = \"t\" end do | 1 end do x -> 1 end";
+            check_raw_parity(poison_src, "R21-A-HIGH-1 format");
+
+            let unit = "match a match a cond do | 1 end match a cond do | 1 end do | 1 end do a -> 1 end ";
+            for (label, payload, expect_ok) in [
+                (
+                    "R21-A-HIGH-2 format do 0 end (valid)",
+                    format!("if true do 1 else if {}do 0 end", unit.repeat(240)),
+                    true,
+                ),
+                (
+                    "R21-A-HIGH-2 format do a -> 1 end (valid)",
+                    format!("if true do 1 else if {}do a -> 1 end", unit.repeat(240)),
+                    true,
+                ),
+                (
+                    "R21-A-HIGH-2 format extra end (prompt repro)",
+                    format!("if true do 1 else if {}do 0 end end", unit.repeat(240)),
+                    false,
+                ),
+            ] {
+                assert!(payload.len() < 20_000, "{label} < 20 KB ({})", payload.len());
+                #[cfg(feature = "std")]
+                let t0 = std::time::Instant::now();
+                let res = format_source(&payload);
+                if expect_ok {
+                    let _ = res.unwrap_or_else(|e| panic!("{label}: {e}"));
+                }
+                #[cfg(feature = "std")]
+                assert!(
+                    t0.elapsed() < std::time::Duration::from_millis(200),
+                    "{label} took {:?}",
+                    t0.elapsed()
+                );
+            }
+
+            let vocab = [
+                "if",
+                "else if",
+                "match",
+                "cond",
+                "grammar",
+                "handle",
+                "with",
+                "if-let",
+                "=",
+                "+",
+                ",",
+                "#_\n note",
+                "do | 1 end",
+                "do x -> 1 end",
+                "do 0 end",
+                "do 1 else 2 end",
+                "do token t = \"t\" end",
+            ];
+            let mut rng: u64 = 0x21F0_0D12_3456_789A;
+            let next_u = |s: &mut u64| -> usize {
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                *s as usize
+            };
+            for trial in 0..10_000usize {
+                let n = 4 + (next_u(&mut rng) % 10);
+                let mut src = String::from("if true do 1 else if ");
+                for _ in 0..n {
+                    src.push_str(vocab[next_u(&mut rng) % vocab.len()]);
+                    src.push(' ');
+                }
+                src.push_str("end");
+                check_raw_parity(&src, &format!("R21 10k RawLookaheadCtx trial={trial}"));
+            }
         }
     }
 }
