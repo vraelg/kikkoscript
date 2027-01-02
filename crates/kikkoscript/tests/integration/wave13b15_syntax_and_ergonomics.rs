@@ -4436,18 +4436,27 @@ fn wave13b15_audit_r8_correctness_regressions() {
         42,
     );
 
-    // 5. R8-A-HIGH-6: `MacroBlockTermState::on_block` preserves `prev_t` when `cnt > 1`
-    //    while keeping `chained2_three_trailing` (`T = 3 = P + 2`) intact.
+    // 5. R17-B-HIGH-2 (supersedes R8-A-HIGH-6): under unified outermost-greedy
+    //    `find_owner_block` / `find_block_terminated_end` semantics, advancing
+    //    `outer_tentative` to `prev_second` on `cnt > 1` gives `B3` to the outer
+    //    unparenthesized `when-match`/`when-pipe` (matching Parser and Formatter),
+    //    while parenthesizing `(some-pipe ...)` bounds `some-pipe` to `B1`.
     assert_all_frontends_i64(
         &mut host,
         "R8-A-HIGH-6_some_pipe_grammar_and_inner_if_grammar_with_body",
-        "grammar = Some 1\ninc = x -> Some (x + 1)\nok = _ -> _ -> true\nif some-pipe grammar do inc end == Some 2 and if ok grammar do 1 end do () end == () do 42 else 0 end\n",
+        "grammar = Some 1\ninc = x -> Some (x + 1)\nok = _ -> _ -> true\nif (some-pipe grammar do inc end) == Some 2 and if ok grammar do 1 end do () end == () do 42 else 0 end\n",
         42,
     );
     assert_all_frontends_i64(
         &mut host,
         "R8-A-HIGH-6_wrap_grammar_and_inner_if_grammar_with_body",
-        "grammar = true\nwrap = b -> if b do Some 1 else None end\ninc = x -> Some (x + 1)\nok = _ -> _ -> true\nif some-pipe wrap grammar do inc end == Some 2 and if ok grammar do 1 end do () end == () do 42 else 0 end\n",
+        "grammar = true\nwrap = b -> if b do Some 1 else None end\ninc = x -> Some (x + 1)\nok = _ -> _ -> true\nif (some-pipe wrap grammar do inc end) == Some 2 and if ok grammar do 1 end do () end == () do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R17-B-HIGH-2_unparenthesized_if_let_grammar_and_inner_if_grammar_cnt_gt_one",
+        "grammar Base do rule top { 'a' } end\ngrammar = true\nif if-let x = grammar do ..Base end |> _ -> if grammar do () end |> Some do () end == () do 42 else 0 end\n",
         42,
     );
 
@@ -7522,4 +7531,129 @@ fn wave13b15_audit_r15_linear_perf_regressions() {
         "R15-A-H2 took {:?}",
         t2.elapsed()
     );
+}
+
+#[test]
+fn wave13b15_audit_r18_end_to_end_and_perf_regressions() {
+    use kikkoscript::session::is_balanced_input;
+
+    let mut host = Host::new();
+
+    // 1. R18-B-HIGH-1 / R18-A-MED-1: `FollowingDoQuery` `has_top_level_else` across
+    //    Lexer, Reader, SrcLookahead, format_source, session::is_balanced_input, and VM eval.
+    for (label, raw_repro) in [
+        (
+            "R18-B-HIGH-1_repro1",
+            "if false do 0 else if grammar do 1 end + match when-pipe cond do | _ -> 1 end do 42 else 7 end do 99 end",
+        ),
+        (
+            "R18-B-HIGH-1_repro2",
+            "if false do 0 else if grammar do 1 end + match if when-pipe cond do | _ -> 2 end do 3 else 4 end do x -> 5 end do 99 end",
+        ),
+        (
+            "R18-B-HIGH-1_repro3",
+            "if false do 0 else if grammar do 1 end + match if when-pipe cond do | _ -> 2 end + grammar do 3 else 4 end do x -> 5 end do 99 end",
+        ),
+    ] {
+        assert!(
+            is_balanced_input(raw_repro),
+            "{label}: session::is_balanced_input must accept balanced else-if"
+        );
+        let f1 = format_source(raw_repro)
+            .unwrap_or_else(|e| panic!("{label} format_source failed: {e}"));
+        let f2 = format_source(&f1)
+            .unwrap_or_else(|e| panic!("{label} re-format failed: {e}"));
+        assert_eq!(f1, f2, "{label} format idempotence");
+    }
+
+    // Runnable end-to-end VM eval variants of R18-B-HIGH-1 Repros 1, 2, 3.
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-1_eval_repro1",
+        "cond = true\nf = x -> x\nif false do 0 else if (grammar do rule top { 'a' } end |> _ -> true) and (match (if when-pipe cond do | true -> (x -> x) end do 42 else 7 end) do | 42 -> true | _ -> false end) do 99 else 0 end\n",
+        99,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-1_eval_repro2",
+        "cond = true\nif false do 0 else if (grammar do rule top { 'a' } end |> _ -> 1) + match if when-pipe cond do | true -> (x -> x) end do 3 else 4 end do x -> 5 end == 6 do 99 else 0 end\n",
+        99,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-1_eval_repro3",
+        "cond = true\ngrammar = true\nif false do 0 else if (grammar do rule top { 'a' } end |> _ -> 1) + match if when-pipe cond do | true -> (x -> x) end and grammar do 3 else 4 end do x -> 5 end == 6 do 99 else 0 end\n",
+        99,
+    );
+
+    // 2. R18-B-HIGH-3: `when-pipe` under `if` with bar block after `confirmed_second` (eval).
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-3_eval_repro2",
+        "grammar = _ -> true\nif when-pipe if grammar do 1 end and if grammar do 2 end do true else false end do true else false end do | true -> (x -> x) end do 42 else 0 end\n",
+        42,
+    );
+
+    // 3. R18-B-HIGH-4: `expand_cond_expr_slice` Default & DiscardAll macros + `.and` guard (eval).
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-4_eval_default_block",
+        "macro run-blk = [b] -> quote do $b end\ncond do | run-blk do true end -> 42 | else -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-4_eval_default_if",
+        "macro my-not = [..e] -> quote do if ..$e do false else true end end\ncond do | my-not if true do false else true end -> 42 | else -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-4_eval_discard_all",
+        "macro comment = [..xs] -> quote do true end\ncond do | comment a == b -> 42 | else -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-4_eval_dot_and",
+        "macro my-not = [..e] -> quote do if ..$e do false else true end end\nrecord Rec = { and :: Bool }\nrec = Rec { and = false }\nif my-not rec.and do cond do | my-not rec.and -> 42 | else -> 0 end else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R18-B-HIGH-4_eval_inc_eq",
+        "macro inc = [x] -> quote do $x + 1 end\ncond do | inc 0 == 1 -> 42 | else -> 0 end\n",
+        42,
+    );
+
+    // 4. R18-A-LOW-1 & R18-B-LOW-1: spaced `.` in `actions` header & `#_` discards in `actions`.
+    {
+        let spaced = "if false do 0 else if actions A for B . C do 1 end do 2 end";
+        assert!(is_balanced_input(spaced), "R18-A-LOW-1 balanced spaced");
+        let tight = "if false do 0 else if actions A for B.C do 1 end do 2 end";
+        assert!(is_balanced_input(tight), "R18-A-LOW-1 balanced tight");
+
+        let disc1 = "grammar G do\n    rule top { 'a' }\nend\nactions #_ note A for G do\n    top = _ -> 42\nend\nmatch A.parse.top \"a\" do | Ok v -> v | Err _ -> 0 end\n";
+        assert_all_frontends_i64(&mut host, "R18-B-LOW-1_discard_before_name", disc1, 42);
+        let disc2 = "grammar G do\n    rule top { 'a' }\nend\nactions A #_ note for G do\n    top = _ -> 42\nend\nmatch A.parse.top \"a\" do | Ok v -> v | Err _ -> 0 end\n";
+        assert_all_frontends_i64(&mut host, "R18-B-LOW-1_discard_before_for", disc2, 42);
+    }
+
+    // 5. R18-A-HIGH-6: `session::is_balanced_input` + `format_source` O(N) perf on 19.7 KB repro.
+    {
+        let h6 = format!(
+            "if false do 0 else if handle {}{}with|_->0 end",
+            "match cond do|end ".repeat(550),
+            "do end ".repeat(1400)
+        );
+        assert!(h6.len() < 20_000, "R18-A-HIGH-6 payload < 20 KB");
+        let t0 = std::time::Instant::now();
+        let _ = is_balanced_input(&h6);
+        let _ = format_source(&h6);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "R18-A-HIGH-6 session+format took {:?}",
+            t0.elapsed()
+        );
+    }
 }

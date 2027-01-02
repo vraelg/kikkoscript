@@ -1889,7 +1889,7 @@ fn step_scan_stack(
                 }
             }
         }
-        Token::Op(op, _) => {
+        Token::Op(op, spacing) => {
             if let Some(TokenScanFrame::Curly {
                 ref mut at_entry_start,
                 ref mut after_comma,
@@ -1905,7 +1905,7 @@ fn step_scan_stack(
                 }
             }
             if let Some(TokenScanFrame::DoEnd(tracker)) = stack.last_mut() {
-                tracker.on_op(op);
+                tracker.on_op_with_spacing(op, *spacing);
             }
         }
         other => {

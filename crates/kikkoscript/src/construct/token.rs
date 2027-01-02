@@ -1127,7 +1127,7 @@ fn tok_do_on_op(group_stack: &mut [SkipGroup], op: &str, spacing: OpSpacing) {
             *pending_nl = false;
         }
         *prev_continues_nl = true;
-        tracker.on_op(op);
+        tracker.on_op_with_spacing(op, spacing);
         grammar_track.on_op(op);
     }
 }
@@ -1845,41 +1845,74 @@ fn step_tok_bar_query(
 pub(crate) enum FollowDoAction {
     ReturnTrue,
     SkipBlock,
-    SkipGrammarBlock,
+    SkipGrammarReplay,
     SkipGrammarTentative(usize),
     ReturnTrueIfIneligibleGrammar,
+    WaitElseCheck,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WaitGrammarAction {
     None,
-    RollbackTentative(usize),
+    ReplayIfIneligible,
+    UndoTentativeAndReplay(usize),
     ReturnTrueIfIneligible,
+    ReplayWithElse,
 }
 
 impl WaitGrammarAction {
     #[inline]
     pub(crate) fn from_follow_action(action: FollowDoAction) -> Self {
         match action {
-            FollowDoAction::SkipGrammarTentative(a) => Self::RollbackTentative(a),
+            FollowDoAction::SkipGrammarTentative(a) => Self::UndoTentativeAndReplay(a),
+            FollowDoAction::SkipGrammarReplay => Self::ReplayIfIneligible,
             FollowDoAction::ReturnTrueIfIneligibleGrammar => Self::ReturnTrueIfIneligible,
+            FollowDoAction::WaitElseCheck => Self::ReplayWithElse,
             _ => Self::None,
         }
     }
 
-    /// Applies the deferred grammar-eligibility decision once `eligible_grammar`
-    /// is known. Returns `true` when the enclosing `FollowingDoQuery` must
-    /// immediately return `true`.
+    /// Applies the deferred grammar-eligibility and top-level-`else` decision
+    /// once `(has_top_level_else, eligible_grammar)` are known. Returns `true`
+    /// when the enclosing `FollowingDoQuery` must immediately return `true`.
     #[inline]
-    pub(crate) fn apply(self, owners: &mut FollowOwnerState, eligible_grammar: bool) -> bool {
-        if !eligible_grammar {
-            match self {
-                Self::ReturnTrueIfIneligible => return true,
-                Self::RollbackTentative(a) => owners.rollback_grammar_tentative(a),
-                Self::None => {}
+    pub(crate) fn apply(
+        self,
+        owners: &mut FollowOwnerState,
+        has_top_level_else: bool,
+        eligible_grammar: bool,
+    ) -> bool {
+        match self {
+            Self::None => false,
+            Self::ReturnTrueIfIneligible => !eligible_grammar,
+            Self::UndoTentativeAndReplay(a) => {
+                if !eligible_grammar {
+                    owners.undo_grammar_tentative(a);
+                    return follow_owners_on_do_with_else(
+                        owners,
+                        false,
+                        false,
+                        has_top_level_else,
+                    ) == FollowDoAction::ReturnTrue;
+                }
+                false
+            }
+            Self::ReplayIfIneligible => {
+                if !eligible_grammar {
+                    return follow_owners_on_do_with_else(
+                        owners,
+                        false,
+                        false,
+                        has_top_level_else,
+                    ) == FollowDoAction::ReturnTrue;
+                }
+                false
+            }
+            Self::ReplayWithElse => {
+                follow_owners_on_do_with_else(owners, false, false, has_top_level_else)
+                    == FollowDoAction::ReturnTrue
             }
         }
-        false
     }
 }
 
@@ -1900,12 +1933,30 @@ pub(crate) struct SuffixCheckpoint {
     saw_with: bool,
 }
 
+#[inline]
+fn is_non_tent_req_owner(owner: &InnerDoOwner) -> bool {
+    match *owner {
+        InnerDoOwner::ActionsHeader(
+            ActionsHdrPhase::ExpectName
+                | ActionsHdrPhase::ExpectFor
+                | ActionsHdrPhase::ExpectTarget,
+        ) => false,
+        InnerDoOwner::ExpectDo {
+            needs_expr: true,
+            bar_mode: BarBodyMode::Require { tentative_bar, .. },
+            ..
+        } if tentative_bar > 0 => false,
+        _ => true,
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct FollowAuxIndices {
     handle_before_with: Vec<(usize, Option<usize>)>,
     bind_before_eq: Vec<(usize, Option<usize>, usize)>,
     tentative_disallow: BTreeSet<usize>,
     tentative_require: BTreeSet<usize>,
+    non_tent_req_indices: BTreeSet<usize>,
     bar_indices: Vec<usize>,
     non_bar_indices: Vec<usize>,
 }
@@ -1952,6 +2003,60 @@ impl FollowOwnerState {
     #[inline]
     pub(crate) fn has_non_tentative(&self) -> bool {
         !self.unsat_indices.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn last_non_tent_req_idx(&self) -> Option<usize> {
+        self.aux
+            .as_deref()
+            .and_then(|aux| aux.non_tent_req_indices.iter().next_back().copied())
+    }
+
+    #[inline]
+    pub(crate) fn top_exposed_forbids_top_level_else(&self) -> bool {
+        if let Some(InnerDoOwner::ExpectDo {
+            needs_expr: true,
+            has_expr,
+            prev_is_op,
+            bar_mode: BarBodyMode::Require { tentative_bar, .. },
+        }) = self.inner.last()
+        {
+            if *tentative_bar > 0 && !(*has_expr && !*prev_is_op) {
+                return false;
+            }
+        }
+        let Some(idx) = self.last_non_tent_req_idx() else {
+            return false;
+        };
+        let skipped = idx + 1 < self.inner.len();
+        matches!(
+            self.inner[idx],
+            InnerDoOwner::ExpectDo {
+                needs_expr: true,
+                has_expr,
+                prev_is_op,
+                bar_mode: BarBodyMode::Optional { tentative_bar, .. },
+            } if tentative_bar > 0 && ((has_expr && !prev_is_op) || skipped)
+        )
+    }
+
+    #[inline]
+    pub(crate) fn finalize_trailing_forbid_else(&mut self) -> bool {
+        if !self.top_exposed_forbids_top_level_else() {
+            return false;
+        }
+        while matches!(
+            self.inner.last(),
+            Some(InnerDoOwner::ExpectDo {
+                bar_mode: BarBodyMode::Require { tentative_bar, .. }
+                    | BarBodyMode::Optional { tentative_bar, .. },
+                ..
+            }) if *tentative_bar > 0
+        ) {
+            self.pop();
+            mark_expect_do_expr_complete(&mut self.inner);
+        }
+        true
     }
 
     #[inline]
@@ -2074,6 +2179,9 @@ impl FollowOwnerState {
         if owner.is_non_tentative() {
             self.unsat_indices.push(idx);
         }
+        if is_non_tent_req_owner(&owner) {
+            self.aux_mut().non_tent_req_indices.insert(idx);
+        }
         if let InnerDoOwner::ExpectDo { bar_mode, .. } = owner {
             if bar_mode.accepts_bar(true) {
                 self.aux_mut().bar_indices.push(idx);
@@ -2096,7 +2204,9 @@ impl FollowOwnerState {
     fn push_handle(&mut self, start_pos: Option<usize>) {
         let idx = self.inner.len();
         self.unsat_indices.push(idx);
-        self.aux_mut().handle_before_with.push((idx, start_pos));
+        let aux = self.aux_mut();
+        aux.non_tent_req_indices.insert(idx);
+        aux.handle_before_with.push((idx, start_pos));
         self.inner.push(InnerDoOwner::HandleBeforeWith);
     }
 
@@ -2105,7 +2215,9 @@ impl FollowOwnerState {
         let idx = self.inner.len();
         self.unsat_indices.push(idx);
         let wc = self.unmatched_with_count;
-        self.aux_mut().bind_before_eq.push((idx, start_pos, wc));
+        let aux = self.aux_mut();
+        aux.non_tent_req_indices.insert(idx);
+        aux.bind_before_eq.push((idx, start_pos, wc));
         self.inner.push(InnerDoOwner::BindBeforeEq);
     }
 
@@ -2119,6 +2231,7 @@ impl FollowOwnerState {
         if let Some(aux) = self.aux.as_deref_mut() {
             aux.tentative_disallow.remove(&idx);
             aux.tentative_require.remove(&idx);
+            aux.non_tent_req_indices.remove(&idx);
             if aux
                 .handle_before_with
                 .last()
@@ -2154,6 +2267,7 @@ impl FollowOwnerState {
             aux.bind_before_eq.clear();
             aux.tentative_disallow.clear();
             aux.tentative_require.clear();
+            aux.non_tent_req_indices.clear();
             aux.bar_indices.clear();
             aux.non_bar_indices.clear();
         }
@@ -2166,13 +2280,36 @@ impl FollowOwnerState {
         }
     }
 
-    /// Rolls back a speculative `grammar` block that marked `self.inner[a]`
-    /// tentative (possibly in place beneath intervening tentative barriers)
-    /// when the block is not an eligible grammar body: closes `self.inner[a]`
-    /// and discards any tentative barrier frames above `a`.
+    /// Rewinds only the speculative tentative mark placed on `self.inner[a]` by
+    /// `mark_top_unsat_tentative_for_grammar` when the `do ... end` block turns
+    /// out not to be an eligible grammar body, preserving `self.inner[a + 1..]`
+    /// so `follow_owners_on_do` can be replayed cleanly.
     #[inline]
-    pub(crate) fn rollback_grammar_tentative(&mut self, a: usize) {
-        self.truncate_to(a);
+    pub(crate) fn undo_grammar_tentative(&mut self, a: usize) {
+        if a >= self.inner.len() {
+            return;
+        }
+        self.touch(a);
+        if let InnerDoOwner::ExpectDo {
+            ref mut bar_mode, ..
+        } = self.inner[a]
+        {
+            match bar_mode {
+                BarBodyMode::Disallow { tentative } => *tentative = 0,
+                BarBodyMode::Optional { tentative_bar, .. } => *tentative_bar = 0,
+                BarBodyMode::Require { .. } => {}
+            }
+        }
+        if self.unsat_indices.last().copied() != Some(a) {
+            self.unsat_indices.push(a);
+        }
+        if let Some(aux) = self.aux.as_deref_mut() {
+            aux.tentative_disallow.remove(&a);
+            aux.tentative_require.remove(&a);
+        }
+        if is_non_tent_req_owner(&self.inner[a]) {
+            self.aux_mut().non_tent_req_indices.insert(a);
+        }
     }
 
     #[inline]
@@ -2205,6 +2342,9 @@ impl FollowOwnerState {
                 aux.tentative_disallow.remove(&top);
                 aux.tentative_require.remove(&top);
             }
+            if is_non_tent_req_owner(&self.inner[top]) {
+                self.aux_mut().non_tent_req_indices.insert(top);
+            }
         }
     }
 
@@ -2228,6 +2368,11 @@ impl FollowOwnerState {
                 self.aux_mut().tentative_require.insert(idx);
             }
             _ => {}
+        }
+        if !is_non_tent_req_owner(&self.inner[idx]) {
+            if let Some(aux) = self.aux.as_deref_mut() {
+                aux.non_tent_req_indices.remove(&idx);
+            }
         }
     }
 
@@ -2282,6 +2427,9 @@ impl FollowOwnerState {
             }
             if !aux.tentative_require.is_empty() {
                 aux.tentative_require.split_off(&(pos + 1));
+            }
+            if !aux.non_tent_req_indices.is_empty() {
+                aux.non_tent_req_indices.split_off(&(pos + 1));
             }
             while aux
                 .bind_before_eq
@@ -2761,12 +2909,55 @@ pub(crate) fn follow_owners_on_atom(owners: &mut FollowOwnerState) {
     mark_expect_do_expr_complete(&mut owners.inner);
 }
 
+/// Computes `OpSpacing` for an operator covering `op_start..op_end` inside
+/// `src[range_start..end]`, matching `Lexer::op_spacing_for`.
+#[inline]
+pub(crate) fn src_op_spacing(
+    src: &str,
+    range_start: usize,
+    op_start: usize,
+    op_end: usize,
+    end: usize,
+) -> OpSpacing {
+    let bytes = src.as_bytes();
+    let space_before = if op_start <= range_start {
+        true
+    } else {
+        let prev_b = bytes[op_start - 1];
+        if prev_b < 0x80 {
+            prev_b.is_ascii_whitespace()
+                || matches!(prev_b, b'(' | b'[' | b'{' | b',' | b';')
+        } else {
+            src[range_start..op_start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| c.is_whitespace())
+        }
+    };
+    let space_after = if op_end >= end {
+        true
+    } else {
+        let next_b = bytes[op_end];
+        if next_b < 0x80 {
+            next_b.is_ascii_whitespace()
+                || matches!(next_b, b')' | b']' | b'}' | b',' | b';')
+        } else {
+            src[op_end..end]
+                .chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace())
+        }
+    };
+    OpSpacing::from_adj(space_before, space_after)
+}
+
 pub(crate) fn follow_owners_on_op(
     owners: &mut FollowOwnerState,
     op: &str,
+    spacing: OpSpacing,
 ) -> Option<(usize, bool)> {
     owners.prev_was_cond = false;
-    if op == "." {
+    if op == "." && (spacing.is_tight() || spacing.is_synthetic()) {
         if let Some(InnerDoOwner::ActionsHeader(phase @ ActionsHdrPhase::ReadyOrDot)) =
             owners.inner.last_mut()
         {
@@ -3001,6 +3192,24 @@ pub(crate) fn follow_owners_on_do(
     prev_is_op: bool,
     next_is_bar: bool,
 ) -> FollowDoAction {
+    follow_owners_on_do_inner(owners, prev_is_op, next_is_bar, None)
+}
+
+pub(crate) fn follow_owners_on_do_with_else(
+    owners: &mut FollowOwnerState,
+    prev_is_op: bool,
+    next_is_bar: bool,
+    has_top_level_else: bool,
+) -> FollowDoAction {
+    follow_owners_on_do_inner(owners, prev_is_op, next_is_bar, Some(has_top_level_else))
+}
+
+fn follow_owners_on_do_inner(
+    owners: &mut FollowOwnerState,
+    prev_is_op: bool,
+    next_is_bar: bool,
+    known_has_else: Option<bool>,
+) -> FollowDoAction {
     let was_cond = core::mem::take(&mut owners.prev_was_cond);
     if matches!(
         owners.inner.last(),
@@ -3032,7 +3241,7 @@ pub(crate) fn follow_owners_on_do(
             return if let Some(a) = mark_top_unsat_tentative_for_grammar(owners) {
                 FollowDoAction::SkipGrammarTentative(a)
             } else {
-                FollowDoAction::SkipGrammarBlock
+                FollowDoAction::SkipGrammarReplay
             };
         }
         mark_expect_do_expr_complete(&mut owners.inner);
@@ -3060,6 +3269,20 @@ pub(crate) fn follow_owners_on_do(
     if !next_is_bar {
         if !owners.has_non_tentative() {
             return FollowDoAction::ReturnTrue;
+        }
+        match known_has_else {
+            None => {
+                if owners.top_exposed_forbids_top_level_else() {
+                    return FollowDoAction::WaitElseCheck;
+                }
+            }
+            Some(true) => {
+                owners.finalize_trailing_forbid_else();
+                if !owners.has_non_tentative() {
+                    return FollowDoAction::ReturnTrue;
+                }
+            }
+            Some(false) => {}
         }
         owners.touch(owners.unsat_indices.last().copied().unwrap_or(0));
     }
@@ -3266,10 +3489,10 @@ fn step_tok_follow_do(
             }
             let grammar_action = WaitGrammarAction::from_follow_action(action);
             if let Some(&cached) = cache.do_block_end.get(&(index_base + after_do)) {
-                let Some((abs_end, _, eligible_grammar)) = cached else {
+                let Some((abs_end, has_else, eligible_grammar)) = cached else {
                     return finish_tok_follow_do(cache, start_key, frame, false);
                 };
-                if grammar_action.apply(&mut frame.owners, eligible_grammar) {
+                if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
                     return finish_tok_follow_do(cache, start_key, frame, true);
                 }
                 follow_owners_on_group_complete(&mut frame.owners);
@@ -3289,10 +3512,10 @@ fn step_tok_follow_do(
             let Some(TokLookVal::DoEnd(info)) = resumed.take() else {
                 unreachable!();
             };
-            let Some((end_pos, _, eligible_grammar)) = info else {
+            let Some((end_pos, has_else, eligible_grammar)) = info else {
                 return finish_tok_follow_do(cache, start_key, frame, false);
             };
-            if grammar_action.apply(&mut frame.owners, eligible_grammar) {
+            if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
                 return finish_tok_follow_do(cache, start_key, frame, true);
             }
             follow_owners_on_group_complete(&mut frame.owners);
@@ -3392,10 +3615,10 @@ fn step_tok_follow_do(
                 }
                 let grammar_action = WaitGrammarAction::from_follow_action(action);
                 if let Some(&cached) = cache.do_block_end.get(&(index_base + after_do)) {
-                    let Some((abs_end, _, eligible_grammar)) = cached else {
+                    let Some((abs_end, has_else, eligible_grammar)) = cached else {
                         break;
                     };
-                    if grammar_action.apply(&mut frame.owners, eligible_grammar) {
+                    if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
                         return finish_tok_follow_do(cache, start_key, frame, true);
                     }
                     follow_owners_on_group_complete(&mut frame.owners);
@@ -3452,10 +3675,10 @@ fn step_tok_follow_do(
                     }
                     let grammar_action = WaitGrammarAction::from_follow_action(action);
                     if let Some(&cached) = cache.do_block_end.get(&(index_base + after_do)) {
-                        let Some((abs_end, _, eligible_grammar)) = cached else {
+                        let Some((abs_end, has_else, eligible_grammar)) = cached else {
                             break;
                         };
-                        if grammar_action.apply(&mut frame.owners, eligible_grammar) {
+                        if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
                             return finish_tok_follow_do(cache, start_key, frame, true);
                         }
                         follow_owners_on_group_complete(&mut frame.owners);
@@ -3479,7 +3702,7 @@ fn step_tok_follow_do(
                 frame.after_kw_cont = false;
                 frame.pos += 1;
             }
-            Token::Op(op, _) => {
+            Token::Op(op, spacing) => {
                 if !frame.owners.has_non_tentative() && op == "," {
                     frame.saw_soft_stop = true;
                     break;
@@ -3501,7 +3724,7 @@ fn step_tok_follow_do(
                     return finish_tok_follow_do(cache, start_key, frame, false);
                 }
                 if let Some((b_abs, had_unmatched_with)) =
-                    follow_owners_on_op(&mut frame.owners, op)
+                    follow_owners_on_op(&mut frame.owners, op, *spacing)
                 {
                     cache
                         .bind_eq_end
@@ -4934,7 +5157,8 @@ fn step_src_group_scan(
                 }
                 top.grammar_track.on_op(op);
                 top.prev_continues_nl = true;
-                top.tracker.on_op(op);
+                top.tracker
+                    .on_op_with_spacing(op, src_op_spacing(src, 0, op_start, frame.pos, end));
             }
             frame.prev_is_dot = op == ".";
             frame.prev_is_rule_kw = false;
@@ -5092,10 +5316,10 @@ fn step_src_follow_do(
             }
             let grammar_action = WaitGrammarAction::from_follow_action(action);
             if let Some(&cached) = cache.do_block_end.get(&after_do_pos) {
-                let Some((end_pos, _, eligible_grammar)) = cached else {
+                let Some((end_pos, has_else, eligible_grammar)) = cached else {
                     return finish_src_follow_do(cache, start_key, frame, false);
                 };
-                if grammar_action.apply(&mut frame.owners, eligible_grammar) {
+                if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
                     return finish_src_follow_do(cache, start_key, frame, true);
                 }
                 follow_owners_on_group_complete(&mut frame.owners);
@@ -5116,10 +5340,10 @@ fn step_src_follow_do(
             let Some(SrcLookVal::DoEnd(info)) = resumed.take() else {
                 unreachable!();
             };
-            let Some((end_pos, _, eligible_grammar)) = info else {
+            let Some((end_pos, has_else, eligible_grammar)) = info else {
                 return finish_src_follow_do(cache, start_key, frame, false);
             };
-            if grammar_action.apply(&mut frame.owners, eligible_grammar) {
+            if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
                 return finish_src_follow_do(cache, start_key, frame, true);
             }
             follow_owners_on_group_complete(&mut frame.owners);
@@ -5307,10 +5531,10 @@ fn step_src_follow_do(
                 }
                 let grammar_action = WaitGrammarAction::from_follow_action(action);
                 if let Some(&cached) = cache.do_block_end.get(&after_do_pos) {
-                    let Some((end_pos, _, eligible_grammar)) = cached else {
+                    let Some((end_pos, has_else, eligible_grammar)) = cached else {
                         break;
                     };
-                    if grammar_action.apply(&mut frame.owners, eligible_grammar) {
+                    if grammar_action.apply(&mut frame.owners, has_else, eligible_grammar) {
                         return finish_src_follow_do(cache, start_key, frame, true);
                     }
                     follow_owners_on_group_complete(&mut frame.owners);
@@ -5480,7 +5704,10 @@ fn step_src_follow_do(
                 return finish_src_follow_do(cache, start_key, frame, false);
             }
             frame.pos = op_end;
-            if let Some((b_pos, had_unmatched_with)) = follow_owners_on_op(&mut frame.owners, op) {
+            let op_sp = src_op_spacing(src, 0, op_start, op_end, end);
+            if let Some((b_pos, had_unmatched_with)) =
+                follow_owners_on_op(&mut frame.owners, op, op_sp)
+            {
                 cache.bind_eq_end.insert(b_pos, (op_end, had_unmatched_with));
             }
             frame.prev_is_dot = op == ".";
@@ -5938,7 +6165,6 @@ impl DoEndElseTracker {
     #[inline]
     pub(crate) fn top_exposed_forbids_top_level_else(&self, next_is_bar: bool) -> bool {
         if next_is_bar
-            || self.owners.has_non_tentative()
             || !matches!(
                 self.state,
                 ElseChainState::ReadingCond {
@@ -5949,37 +6175,7 @@ impl DoEndElseTracker {
         {
             return false;
         }
-        let mut skipped_spec_hdr = false;
-        for owner in self.owners.inner.iter().rev() {
-            match *owner {
-                InnerDoOwner::ActionsHeader(
-                    ActionsHdrPhase::ExpectName
-                    | ActionsHdrPhase::ExpectFor
-                    | ActionsHdrPhase::ExpectTarget,
-                ) => {
-                    skipped_spec_hdr = true;
-                    continue;
-                }
-                InnerDoOwner::ExpectDo {
-                    needs_expr: true,
-                    has_expr,
-                    prev_is_op,
-                    bar_mode: BarBodyMode::Require { tentative_bar, .. },
-                } if tentative_bar > 0 && ((has_expr && !prev_is_op) || skipped_spec_hdr) => {
-                    continue;
-                }
-                InnerDoOwner::ExpectDo {
-                    needs_expr: true,
-                    has_expr,
-                    prev_is_op,
-                    bar_mode: BarBodyMode::Optional { tentative_bar, .. },
-                } if tentative_bar > 0 && ((has_expr && !prev_is_op) || skipped_spec_hdr) => {
-                    return true;
-                }
-                _ => return false,
-            }
-        }
-        false
+        self.owners.top_exposed_forbids_top_level_else()
     }
 
     /// Returns `true` when the incoming non-`|` `do` requires cached block metadata
@@ -6582,6 +6778,10 @@ impl DoEndElseTracker {
     }
 
     pub fn on_op(&mut self, op: &str) {
+        self.on_op_with_spacing(op, OpSpacing::Synthetic);
+    }
+
+    pub fn on_op_with_spacing(&mut self, op: &str, spacing: OpSpacing) {
         self.owners.prev_was_cond = false;
         if self.state == ElseChainState::AfterElse {
             self.state = ElseChainState::None;
@@ -6590,7 +6790,7 @@ impl DoEndElseTracker {
         if self.state == ElseChainState::None {
             return;
         }
-        if op == "." {
+        if op == "." && (spacing.is_tight() || spacing.is_synthetic()) {
             if let Some(InnerDoOwner::ActionsHeader(phase @ ActionsHdrPhase::ReadyOrDot)) =
                 self.owners.inner.last_mut()
             {
@@ -6693,7 +6893,7 @@ impl DoEndElseTracker {
             Token::Sep => self.on_sep(),
             Token::Semi => self.on_semi(),
             Token::Iden(s) => self.on_word(s, prev_is_dot, next_is_field_op),
-            Token::Op(op, _) => self.on_op(op),
+            Token::Op(op, spacing) => self.on_op_with_spacing(op, *spacing),
             Token::Label(_) => self.on_atom(),
             Token::Lit(_) | Token::Placeholder(_) => self.on_nested_group_complete(),
             Token::Open(_) | Token::Close(_) | Token::Discard => {}
@@ -6824,6 +7024,267 @@ mod r8_grammar_parity_tests {
             assert!(
                 src_next_non_discard_is_bar_cached(&s, 0, s.len(), &mut sc),
                 "R14-A-LOW-1: src discard must skip `@{ws:?}pub {{ do }}` and see `|`"
+            );
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r16_tracker_remediation_tests() {
+        use crate::compiler::lex::Lexer;
+        use crate::compiler::read::Reader;
+
+        let check_src_and_tok_follow = |src: &str, expected: bool, label: &str| {
+            let g_do = src.find("grammar do 1 end").unwrap() + "grammar do".len();
+            let mut sc = SrcLookaheadCache::default();
+            assert_eq!(
+                src_do_has_following_do_cached(src, g_do, src.len(), &mut sc),
+                expected,
+                "{label}: SrcLookahead mismatch on {src:?}"
+            );
+            let toks = Lexer::lex(Source::named(src, "<r16_tok>")).expect("lex");
+            let first_g_do_after = (1..toks.item.len())
+                .find(|&i| {
+                    matches!(&toks.item[i - 1].item, Token::Iden(w) if w == "grammar")
+                        && matches!(
+                            &toks.item[i].item,
+                            Token::Open(Delim::DoEnd) | Token::Iden(_)
+                        )
+                })
+                .map(|i| i + 1)
+                .unwrap();
+            let mut tc = TokenLookaheadCache::default();
+            assert_eq!(
+                tokens_do_has_following_do_cached(&toks.item, first_g_do_after, 0, &mut tc),
+                expected,
+                "{label}: TokenLookahead mismatch on {src:?}"
+            );
+        };
+
+        // 1. R16-B-HIGH-2 Repro 1 & 2: ineligible `grammar` under `module` and `match`
+        //    must replay `follow_owners_on_do` so `module`/`match` pop and trailing `do 3 else 4 end`
+        //    is recognized as a following `do`.
+        check_src_and_tok_follow(
+            "if false do 0 else if grammar do 1 end + module grammar do x -> 2 end do 3 else 4 end",
+            true,
+            "R16-B-HIGH-2 Repro 1 (module grammar)",
+        );
+        check_src_and_tok_follow(
+            "if false do 0 else if grammar do 1 end + match grammar do y -> 2 end do 3 else 4 end",
+            true,
+            "R16-B-HIGH-2 Repro 2 (match grammar)",
+        );
+
+        // 2. R16-A-HIGH-4 Repro 1 & 2: ineligible `grammar` under `[if@0 (unsat), if@1 (tent 1)]`
+        //    and `[if@0 (unsat), when-pipe@1 (tent 1)]` must undo only `if@0`'s speculative tentative
+        //    mark and replay `follow_owners_on_do` (preserving `if@1`/`when-pipe@1` to transfer to `if@0`).
+        check_src_and_tok_follow(
+            "if false do 0 else if grammar do 1 end + if if grammar do 2 end + grammar do 3 else 4 end",
+            false,
+            "R16-A-HIGH-4 Repro 1 (no outer do)",
+        );
+        check_src_and_tok_follow(
+            "if false do 0 else if grammar do 1 end + if if grammar do 2 end + grammar do 3 else 4 end do 5 end",
+            true,
+            "R16-A-HIGH-4 Repro 1 (with outer do 5 end)",
+        );
+        check_src_and_tok_follow(
+            "if false do 0 else if grammar do 1 end + if when-pipe cond do | _ -> 2 end + grammar do 3 else 4 end",
+            false,
+            "R16-A-HIGH-4 Repro 2 (no outer do)",
+        );
+        check_src_and_tok_follow(
+            "if false do 0 else if grammar do 1 end + if when-pipe cond do | _ -> 2 end + grammar do 3 else 4 end do 5 end",
+            true,
+            "R16-A-HIGH-4 Repro 2 (with outer do 5 end)",
+        );
+
+        // 3. R16-A-HIGH-5: `top_exposed_forbids_top_level_else` across `+ match cond do ... end`
+        //    and after cancelled speculative `ActionsHeader` / ineligible `GrammarHeader`.
+        let r16_h5_cases = [
+            "if false do 0 else if when-pipe cond do | _ -> 1 end + match cond do | _ -> 2 end do 42 else if true do 99 else 7 end",
+            "if false do 0 else if when-pipe cond do | _ -> 1 end + match cond do | _ -> 2 end + actions do 42 else if true do 99 else 7 end",
+            "if false do 0 else if when-pipe cond do | _ -> 1 end + match cond do | _ -> 2 end + grammar do 42 else if true do 99 else 7 end",
+        ];
+        for src in r16_h5_cases {
+            assert!(src.len() < 135, "concise reproducer: {src:?}");
+            let lexed = Lexer::lex(Source::named(src, "<r16_h5>"))
+                .unwrap_or_else(|e| panic!("R16-A-HIGH-5 lex failed on {src:?}: {e}"));
+            let tree = Reader::read(lexed)
+                .unwrap_or_else(|e| panic!("R16-A-HIGH-5 read failed on {src:?}: {e}"));
+            let TokenTree::Block(lines) = &tree.item else {
+                panic!("expected root Block");
+            };
+            assert_eq!(
+                lines[0].item.len(),
+                3,
+                "R16-A-HIGH-5 must keep the entire if/else-if chain in one top-level 3-token `if cond Block` form: {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r17_tracker_remediation_tests() {
+        use crate::compiler::{lex::Lexer, read::Reader};
+
+        // R17-B-HIGH-4: `DoEndElseTracker::top_exposed_forbids_top_level_else` must not bail
+        // on `owners.has_non_tentative()` when a tentative `Optional`/`Require` frame sits
+        // above an unsatisfied `if`.
+        let src = "if false do 0 else if if when-pipe cond do | _ -> 1 end do 42 else 7 end do 99 end + f do 100 end";
+        let lexed = Lexer::lex(Source::named(src, "<r17_b_h4>"))
+            .unwrap_or_else(|e| panic!("R17-B-HIGH-4 lex failed: {e}"));
+        let tree = Reader::read(lexed)
+            .unwrap_or_else(|e| panic!("R17-B-HIGH-4 read failed: {e}"));
+        let TokenTree::Block(lines) = &tree.item else {
+            panic!("expected root Block");
+        };
+        // Top-level tokens must be: `if`, `false`, `Block(0 else if ... do 99)`, `+`, `f`, `Block(100)`.
+        assert_eq!(
+            lines[0].item.len(),
+            6,
+            "R17-B-HIGH-4 must keep `+ f do 100 end` outside the outer `if ... end`: {:?}",
+            lines[0].item
+        );
+        assert!(matches!(&lines[0].item[2].item, TokenTree::Block(_)));
+        assert!(matches!(&lines[0].item[3].item, TokenTree::Op(op, _) if op == "+"));
+        assert!(matches!(&lines[0].item[4].item, TokenTree::Iden(s) if s == "f"));
+        assert!(matches!(&lines[0].item[5].item, TokenTree::Block(_)));
+
+        // Also check when a tentative `Require` sits above tentative `Optional` above unsat `if`.
+        let src2 = "if false do 0 else if if when-pipe cond do | _ -> 1 end + match cond do | _ -> 2 end do 42 else 7 end do 99 end + f do 100 end";
+        let lexed2 = Lexer::lex(Source::named(src2, "<r17_b_h4_2>"))
+            .unwrap_or_else(|e| panic!("R17-B-HIGH-4 nested lex failed: {e}"));
+        let tree2 = Reader::read(lexed2)
+            .unwrap_or_else(|e| panic!("R17-B-HIGH-4 nested read failed: {e}"));
+        let TokenTree::Block(lines2) = &tree2.item else {
+            panic!("expected root Block");
+        };
+        assert_eq!(
+            lines2[0].item.len(),
+            6,
+            "R17-B-HIGH-4 nested Require+Optional above unsat if must keep `+ f do 100 end` outside outer `if`: {:?}",
+            lines2[0].item
+        );
+    }
+
+    #[test]
+    fn wave13b15_audit_r18_tracker_remediation_tests() {
+        use crate::compiler::{lex::Lexer, read::Reader};
+
+        let check_src_and_tok_follow = |src: &str, expected: bool, label: &str| {
+            let g_do = src.find("grammar do 1 end").unwrap() + "grammar do".len();
+            let mut sc = SrcLookaheadCache::default();
+            assert_eq!(
+                src_do_has_following_do_cached(src, g_do, src.len(), &mut sc),
+                expected,
+                "{label}: SrcLookahead mismatch on {src:?}"
+            );
+            let toks = Lexer::lex(Source::named(src, "<r18_tok>")).expect("lex");
+            let first_g_do_after = (1..toks.item.len())
+                .find(|&i| {
+                    matches!(&toks.item[i - 1].item, Token::Iden(w) if w == "grammar")
+                        && matches!(
+                            &toks.item[i].item,
+                            Token::Open(Delim::DoEnd) | Token::Iden(_)
+                        )
+                })
+                .map(|i| i + 1)
+                .unwrap();
+            let mut tc = TokenLookaheadCache::default();
+            assert_eq!(
+                tokens_do_has_following_do_cached(&toks.item, first_g_do_after, 0, &mut tc),
+                expected,
+                "{label}: TokenLookahead mismatch on {src:?}"
+            );
+        };
+
+        // 1. R18-B-HIGH-1 / R18-A-MED-1: all 3 `FollowingDoQuery` `has_top_level_else` reproducers.
+        let r18_b1_cases = [
+            "if false do 0 else if grammar do 1 end + match when-pipe cond do | _ -> 1 end do 42 else 7 end do 99 end",
+            "if false do 0 else if grammar do 1 end + match if when-pipe cond do | _ -> 2 end do 3 else 4 end do x -> 5 end do 99 end",
+            "if false do 0 else if grammar do 1 end + match if when-pipe cond do | _ -> 2 end + grammar do 3 else 4 end do x -> 5 end do 99 end",
+        ];
+        for (idx, src) in r18_b1_cases.iter().enumerate() {
+            check_src_and_tok_follow(src, true, &format!("R18-B-HIGH-1 case {idx}"));
+            let lexed = Lexer::lex(Source::named(src, "<r18_b1>"))
+                .unwrap_or_else(|e| panic!("R18-B-HIGH-1 lex failed on {src:?}: {e}"));
+            let tree = Reader::read(lexed)
+                .unwrap_or_else(|e| panic!("R18-B-HIGH-1 read failed on {src:?}: {e}"));
+            let TokenTree::Block(lines) = &tree.item else {
+                panic!("expected root Block");
+            };
+            assert_eq!(
+                lines[0].item.len(),
+                3,
+                "R18-B-HIGH-1 case {idx} must absorb `else if ... do 99` into single outer `if` block: {:?}",
+                lines[0].item
+            );
+        }
+
+        // 2. R18-A-HIGH-6: O(N) perf for `DoEndElseTracker::top_exposed_forbids_top_level_else`
+        //    on the exact 19.7 KB reproducer across Lexer, Reader, and SrcLookahead.
+        {
+            let dos = format!(
+                "if false do 0 else if handle {}{}with|_->0 end",
+                "match cond do|end ".repeat(550),
+                "do end ".repeat(1400)
+            );
+            assert!(dos.len() < 20_000, "R18-A-HIGH-6 payload < 20 KB ({} bytes)", dos.len());
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let lexed = Lexer::lex(Source::named(&dos, "<r18_h6>")).expect("R18-A-HIGH-6 lex");
+            let _tree = Reader::read(lexed).expect("R18-A-HIGH-6 read");
+            let mut sc = SrcLookaheadCache::default();
+            let first_do = dos.find("do 0").unwrap() + 2;
+            let _ = src_do_block_info_cached(&dos, first_do, dos.len(), &mut sc);
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(250),
+                "R18-A-HIGH-6 lex+read+src took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 3. R18-A-LOW-1: spaced `.` in `actions A for B . C` must NOT be treated as an
+        //    `actions` header dot in `DoEndElseTracker` or `FollowingDoQuery`, whereas
+        //    tight `actions A for B.C` MUST remain a valid `actions` header.
+        {
+            let spaced = "if false do 0 else if actions A for B . C do 1 end do 2 end";
+            let lexed_s = Lexer::lex(Source::named(spaced, "<r18_l1_spaced>")).expect("lex spaced");
+            let tree_s = Reader::read(lexed_s).expect("read spaced");
+            let TokenTree::Block(lines_s) = &tree_s.item else {
+                panic!("expected root Block");
+            };
+            // `do 1 end` closes the outer `else if`, leaving `do 2 end` outside.
+            assert_eq!(
+                lines_s[0].item.len(),
+                4,
+                "R18-A-LOW-1 spaced dot must cancel ActionsHeader so `do 1 end` closes outer `if` and `do 2 end` trails: {:?}",
+                lines_s[0].item
+            );
+
+            let tight = "if false do 0 else if actions A for B.C do 1 end do 2 end";
+            let lexed_t = Lexer::lex(Source::named(tight, "<r18_l1_tight>")).expect("lex tight");
+            let tree_t = Reader::read(lexed_t).expect("read tight");
+            let TokenTree::Block(lines_t) = &tree_t.item else {
+                panic!("expected root Block");
+            };
+            assert_eq!(
+                lines_t[0].item.len(),
+                3,
+                "R18-A-LOW-1 tight dot must keep ActionsHeader so `do 1 end` belongs to `actions` and `do 2 end` closes outer `if`: {:?}",
+                lines_t[0].item
+            );
+
+            // Also verify `FollowingDoQuery` parity on spaced vs tight `.` in `actions`.
+            check_src_and_tok_follow(
+                "if false do 0 else if grammar do 1 end + actions A for B . C do 2 end",
+                true,
+                "R18-A-LOW-1 follow spaced dot cancels actions header",
+            );
+            check_src_and_tok_follow(
+                "if false do 0 else if grammar do 1 end + actions A for B.C do 2 end",
+                false,
+                "R18-A-LOW-1 follow tight dot owns do 2 end",
             );
         }
     }

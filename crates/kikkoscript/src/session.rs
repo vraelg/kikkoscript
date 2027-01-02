@@ -861,7 +861,10 @@ pub fn is_balanced_input(input: &str) -> bool {
                 }
                 mark_curly_entry_non_start(&mut delim_stack);
                 if let Some(BalanceFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_op(op);
+                    tracker.on_op_with_spacing(
+                        op,
+                        crate::construct::token::src_op_spacing(input, 0, start, i, input.len()),
+                    );
                 }
                 prev_op = Some(op);
                 prev_was_label = false;

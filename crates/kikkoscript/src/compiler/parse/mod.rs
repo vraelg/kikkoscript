@@ -3,9 +3,12 @@ mod control;
 mod decls;
 
 pub(crate) use control::{
-    block_can_be_match_arms, find_owner_block, has_newline_between_spans,
-    split_arm_ranges_with_cond_bind,
+    block_can_be_match_arms, find_owner_block, find_owner_block_view, has_newline_between_spans,
+    resolve_cond_and_grammar_exact, split_arm_ranges_with_cond_bind, OwnerBlockOpts,
+    OwnerBlockQuery, OwnerTokenView, ResolveCondOpts, TokenTreeView,
 };
+#[cfg(test)]
+pub(crate) use control::ControlBarKind;
 pub(crate) use decls::validate_grammar_flag_set;
 
 use crate::{
@@ -220,22 +223,52 @@ impl PlaceholderFnCtx {
 }
 
 type StandaloneSigRunKey = (usize, usize, SpanKey);
-pub(crate) type OwnerBlockCacheKey = (u64, usize, usize, bool);
+pub(crate) type OwnerBlockCacheKey = (u64, usize, usize, u8);
 
-/// Per-pass memoization for `find_owner_block`, pairing exact slice-length
-/// entries with prefix-invariant definitively closed owner entries
-/// (`(slice_id, start, outer_is_match) -> found` valid whenever `found < trees.len()`)
-/// and prefix-invariant `handle`/`restart` ... `with` end offsets.
+/// Prefix-invariant inert-token and comma jump tables computed once per
+/// `slice_id` in O(N) so `find_owner_block_view` and
+/// `resolve_cond_and_grammar_exact` skip arbitrary runs of inert tokens (and
+/// commas when no tentative non-bar frame is active) in O(1).
+#[derive(Debug, Default)]
+pub(crate) struct OwnerJumpTable {
+    pub(crate) len: usize,
+    pub(crate) next_interesting: Vec<usize>,
+    pub(crate) next_non_comma: Vec<usize>,
+    pub(crate) next_stmt_split: Vec<usize>,
+    pub(crate) last_with: Option<usize>,
+    pub(crate) last_eq: Option<usize>,
+    pub(crate) exposed_splits_built: bool,
+    pub(crate) prefix_split_count: Vec<usize>,
+    pub(crate) next_exposed_split: Vec<usize>,
+    pub(crate) match_with: Vec<usize>,
+    pub(crate) handle_depth_at: Vec<usize>,
+    pub(crate) handles_by_depth: Vec<Vec<(usize, usize)>>,
+}
+
+/// Per-pass memoization for `find_owner_block` / `find_owner_block_view`,
+/// pairing exact slice-length entries with prefix-invariant definitively closed
+/// owner entries (`(slice_id, start, kind_tag) -> found` valid whenever
+/// `found < end`), prefix-invariant `handle`/`restart` ... `with` and
+/// `if-let`/`when-match` ... `=` end offsets, and O(1) inert-token jump tables.
 ///
 /// Precondition: for a given `slice_id`, callers must pass non-growing prefix
-/// slices of the same underlying token slice (`trees.len()` monotonically
+/// slices of the same underlying token slice (`end` monotonically
 /// non-increasing); `handle_with_end` additionally guards against growing-slice
-/// `grammar with do ... end` reinterpretation if a caller violates that order.
+/// `grammar with do ... end` and `with =` / `with ::` reinterpretation if a
+/// caller violates that order.
 #[derive(Debug, Default)]
 pub(crate) struct OwnerBlockCache {
     pub(crate) full: HashMap<OwnerBlockCacheKey, Option<usize>>,
-    pub(crate) definite: HashMap<(u64, usize, bool), usize>,
+    pub(crate) definite: HashMap<(u64, usize, u8), usize>,
     pub(crate) handle_with_end: HashMap<(u64, usize), usize>,
+    pub(crate) handle_with_none_len: HashMap<(u64, usize), (usize, usize)>,
+    pub(crate) bind_eq_end: HashMap<(u64, usize), usize>,
+    pub(crate) bind_eq_none_len: HashMap<(u64, usize), usize>,
+    pub(crate) bind_unclosed_len: HashMap<(u64, usize), usize>,
+    pub(crate) handle_unclosed_len: HashMap<(u64, usize), (usize, usize)>,
+    pub(crate) where_guard_end: HashMap<(u64, usize), usize>,
+    pub(crate) where_guard_none_len: HashMap<(u64, usize), usize>,
+    pub(crate) jumps: HashMap<u64, OwnerJumpTable>,
 }
 
 #[derive(Debug, Clone)]

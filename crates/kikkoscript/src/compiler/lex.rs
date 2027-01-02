@@ -907,7 +907,7 @@ pub(crate) fn has_top_level_semi_in_tokens(tokens: &[Spanned<Token>]) -> bool {
                 };
                 after_sep = false;
             }
-            Token::Op(op, _) => {
+            Token::Op(op, spacing) => {
                 if let Some(SpliceFrame::Curly {
                     ref mut at_entry_start,
                     ref mut after_comma,
@@ -923,7 +923,7 @@ pub(crate) fn has_top_level_semi_in_tokens(tokens: &[Spanned<Token>]) -> bool {
                     }
                 }
                 if let Some(SpliceFrame::DoEnd(tracker)) = stack.last_mut() {
-                    tracker.on_op(op);
+                    tracker.on_op_with_spacing(op, *spacing);
                 }
                 prev = if op == "." {
                     PrevTok::Dot
@@ -2016,7 +2016,7 @@ impl Lexer {
                 };
                 if !consumed {
                     if let Some(LexDelim::DoEnd(tracker)) = self.current_delim_mut() {
-                        tracker.on_op(op);
+                        tracker.on_op_with_spacing(op, *spacing);
                     }
                 }
             }

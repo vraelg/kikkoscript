@@ -1054,9 +1054,9 @@ pub(super) fn build_semantic_tokens(
                 Lit::Unit => {}
                 }
             }
-            Token::Op(op, _) => {
+            Token::Op(op, spacing) => {
                 if let Some(DelimFrame::DoEnd(tracker)) = delim_stack.last_mut() {
-                    tracker.on_op(op);
+                    tracker.on_op_with_spacing(op, *spacing);
                 }
                 if op == "," {
                     continue;

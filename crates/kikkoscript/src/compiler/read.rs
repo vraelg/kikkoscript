@@ -577,12 +577,12 @@ impl<'a> SliceStmtChecker<'a> {
                     DiscardOutcome::Pending => return GroupOutcome::PendingEof,
                     DiscardOutcome::Malformed => return GroupOutcome::Malformed,
                 },
-                Token::Op(op, _spacing) => {
+                Token::Op(op, spacing) => {
                     // `Reader::block` splits a new line for prefix/spread operators
                     // (`@`, `$`, `..$`, `$$`, `..`, `->`, and attached prefix `-`/`+`/`.`),
                     // leaving the operator itself as the last token on the new line.
                     if in_do_end {
-                        else_tracker.on_op(op);
+                        else_tracker.on_op_with_spacing(op, *spacing);
                     }
                     prev = match op.as_str() {
                         "." => PrevKind::Dot,
@@ -1377,7 +1377,7 @@ impl Reader {
 
                 Token::Op(op, spacing) => {
                     if in_do_end {
-                        else_tracker.on_op(&op);
+                        else_tracker.on_op_with_spacing(&op, spacing);
                     }
                     // Prefix directive (`@pub`), quasiquote operators (`$`, `..$`, `$$`),
                     // leading field-accessor sections (`.field`), spread (`..`),
