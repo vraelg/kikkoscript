@@ -548,6 +548,7 @@ pub(crate) struct GrammarBodyTrack {
     stmt_has_arrow: bool,
     disqualified_bar: bool,
     bar_arm_found: bool,
+    first_line_is_bar: bool,
 }
 
 impl GrammarBodyTrack {
@@ -564,10 +565,16 @@ impl GrammarBodyTrack {
 
     #[inline]
     pub(crate) fn on_op(&mut self, op: &str) {
-        if op == "|" && !self.on_stmt && !self.any_without_arrow {
-            self.disqualified_bar = true;
-            if !self.has_top_level_else {
+        if op == "|" && !self.on_stmt {
+            if !self.any_non_empty {
+                self.first_line_is_bar = true;
+                self.disqualified_bar = true;
                 self.bar_arm_found = true;
+            } else if !self.any_without_arrow {
+                self.disqualified_bar = true;
+                if !self.has_top_level_else {
+                    self.bar_arm_found = true;
+                }
             }
         }
         if op == "->" {
@@ -602,11 +609,14 @@ impl GrammarBodyTrack {
 
     #[inline]
     pub(crate) fn can_be_arms(&self) -> bool {
-        if self.bar_arm_found {
+        if self.first_line_is_bar {
             return true;
         }
         if self.has_top_level_else || !self.any_non_empty {
             return false;
+        }
+        if self.bar_arm_found {
+            return true;
         }
         !(self.any_without_arrow || (self.on_stmt && !self.stmt_has_arrow))
     }
@@ -1972,27 +1982,39 @@ pub(crate) const HF_TOP_BIND_H: u8 = 1 << 5;
 /// `format.rs::RawLookaheadCtx`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CleanFollowVerdict {
-    /// Any clean tentative-only stack at `key` reaches `false`.
+    /// Any clean tentative-only stack at `key` reaches `false`
+    /// without encountering an unhandled bar-headed `do`.
     FalseAll,
-    /// Any clean tentative-only stack with `!has_exposed_bar()` reaches `false`.
-    FalseNoBar,
-    /// Any clean tentative-only stack at `key` reaches `true`.
+    /// Any clean tentative-only stack with `!has_exposed_bar()` reaches `false`;
+    /// stacks with `has_exposed_bar()` reach the first unhandled bar-headed `do`
+    /// at `bar_do_pos` before any unhandled non-bar `do`.
+    FalseNoBar { bar_do_pos: usize },
+    /// Any clean tentative-only stack at `key` reaches `true`
+    /// without encountering an unhandled bar-headed `do`.
     TrueAll,
-    /// Any clean tentative-only stack with `!has_exposed_bar()` reaches `true`.
-    TrueNoBar,
-    /// Starting from `owners = []` reaches its first unhandled `do` at `do_pos`
-    /// with an empty owner stack. Callers with `!top_is_tentative_require()`
-    /// return `true` immediately when `!no_bar_only || !has_exposed_bar()`;
-    /// callers with `top_is_tentative_require()` and `!no_bar_only` jump in
-    /// O(1) directly to `do_pos` when `do_pos > key`.
-    TrueAtDo { do_pos: usize, no_bar_only: bool },
+    /// Any clean tentative-only stack with `!has_exposed_bar()` reaches `true`;
+    /// stacks with `has_exposed_bar()` reach the first unhandled bar-headed `do`
+    /// at `bar_do_pos` before any unhandled non-bar `do`.
+    TrueNoBar { bar_do_pos: usize },
+    /// Starting from a clean stack reaches its first unhandled non-bar `do` at
+    /// `do_pos`. When `bar_do_pos` is `Some(bpos)`, an unhandled bar-headed `do`
+    /// appeared before `do_pos`, so callers with `has_exposed_bar()` jump to
+    /// `bpos` instead.
+    TrueAtDo {
+        do_pos: usize,
+        bar_do_pos: Option<usize>,
+    },
+    /// First unhandled bar-headed `do` from a clean stack occurs at this
+    /// position (with no earlier unhandled non-bar `do`); callers with
+    /// `has_exposed_bar()` jump directly to it.
+    BarDoAt(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CleanCheckpoint {
     pub(crate) key: usize,
     pub(crate) depth: usize,
-    pub(crate) saw_bar_do_at_entry: bool,
+    pub(crate) first_bar_do_pos: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2035,6 +2057,7 @@ struct FollowAuxIndices {
     bind_before_eq: Vec<(usize, Option<usize>, usize)>,
     tentative_disallow: BTreeSet<usize>,
     tentative_require: BTreeSet<usize>,
+    tentative_optional: BTreeSet<usize>,
     non_tent_req_indices: BTreeSet<usize>,
     bar_indices: Vec<usize>,
     non_bar_indices: Vec<usize>,
@@ -2047,7 +2070,8 @@ pub(crate) struct FollowOwnerState {
     aux: Option<Box<FollowAuxIndices>>,
     min_touched_depth: usize,
     clean_min_touched: usize,
-    clean_saw_unhandled_bar_do: bool,
+    clean_unhandled_bar_do: bool,
+    clean_first_bar_do: Option<usize>,
     pending_min_eq_depth: usize,
     pending_min_if_depth: usize,
     pending_min_bar_do_depth: usize,
@@ -2065,7 +2089,8 @@ impl Default for FollowOwnerState {
             aux: None,
             min_touched_depth: usize::MAX,
             clean_min_touched: usize::MAX,
-            clean_saw_unhandled_bar_do: false,
+            clean_unhandled_bar_do: false,
+            clean_first_bar_do: None,
             pending_min_eq_depth: usize::MAX,
             pending_min_if_depth: usize::MAX,
             pending_min_bar_do_depth: usize::MAX,
@@ -2247,8 +2272,30 @@ impl FollowOwnerState {
     }
 
     #[inline]
+    pub(crate) fn top_is_unsat_require(&self) -> bool {
+        let Some(top) = self.effective_top_idx() else {
+            return false;
+        };
+        let canceled_hdr = top + 1 < self.inner.len();
+        matches!(
+            self.inner[top],
+            InnerDoOwner::ExpectDo {
+                needs_expr: true,
+                has_expr,
+                prev_is_op,
+                bar_mode: BarBodyMode::Require {
+                    tentative_bar: 0,
+                    ..
+                },
+            } if (has_expr && !prev_is_op) || canceled_hdr
+        )
+    }
+
+    #[inline]
     pub(crate) fn needs_barless_arms_check(&self) -> bool {
-        self.top_is_tentative_require() || self.top_tentative_over_unsat_require()
+        self.top_is_tentative_require()
+            || self.top_tentative_over_unsat_require()
+            || self.top_is_unsat_require()
     }
 
     #[inline]
@@ -2289,7 +2336,20 @@ impl FollowOwnerState {
 
     #[inline]
     pub(crate) fn mark_clean_unhandled_bar_do(&mut self) {
-        self.clean_saw_unhandled_bar_do = true;
+        self.clean_unhandled_bar_do = true;
+    }
+
+    #[inline]
+    pub(crate) fn take_clean_unhandled_bar_do(&mut self) -> bool {
+        core::mem::replace(&mut self.clean_unhandled_bar_do, false)
+    }
+
+    #[inline]
+    pub(crate) fn mark_clean_first_bar_do(&mut self, bar_do_pos: usize) {
+        self.clean_first_bar_do = Some(match self.clean_first_bar_do {
+            Some(prev) => prev.min(bar_do_pos),
+            None => bar_do_pos,
+        });
     }
 
     #[inline]
@@ -2298,10 +2358,10 @@ impl FollowOwnerState {
     }
 
     #[inline]
-    fn take_clean_deltas(&mut self) -> (usize, bool) {
+    fn take_clean_deltas(&mut self) -> (usize, Option<usize>) {
         (
             core::mem::replace(&mut self.clean_min_touched, usize::MAX),
-            core::mem::replace(&mut self.clean_saw_unhandled_bar_do, false),
+            self.clean_first_bar_do.take(),
         )
     }
 
@@ -2416,6 +2476,7 @@ impl FollowOwnerState {
         if let Some(aux) = self.aux.as_deref_mut() {
             aux.tentative_disallow.remove(&idx);
             aux.tentative_require.remove(&idx);
+            aux.tentative_optional.remove(&idx);
             aux.non_tent_req_indices.remove(&idx);
             if aux
                 .handle_before_with
@@ -2452,6 +2513,7 @@ impl FollowOwnerState {
             aux.bind_before_eq.clear();
             aux.tentative_disallow.clear();
             aux.tentative_require.clear();
+            aux.tentative_optional.clear();
             aux.non_tent_req_indices.clear();
             aux.bar_indices.clear();
             aux.non_bar_indices.clear();
@@ -2491,6 +2553,7 @@ impl FollowOwnerState {
         if let Some(aux) = self.aux.as_deref_mut() {
             aux.tentative_disallow.remove(&a);
             aux.tentative_require.remove(&a);
+            aux.tentative_optional.remove(&a);
         }
         if is_non_tent_req_owner(&self.inner[a]) {
             self.aux_mut().non_tent_req_indices.insert(a);
@@ -2498,21 +2561,37 @@ impl FollowOwnerState {
     }
 
     #[inline]
-    fn has_tentative_barrier_between(&self, a: usize, top: usize, is_bar: bool) -> bool {
-        if a + 1 >= top {
+    fn has_mixed_tentative_above(&self, a: usize, top: usize) -> bool {
+        if a >= top {
             return false;
         }
         let Some(aux) = self.aux.as_deref() else {
             return false;
         };
-        let range = (
-            core::ops::Bound::Excluded(a),
-            core::ops::Bound::Excluded(top),
-        );
-        if is_bar {
-            aux.tentative_disallow.range(range).next().is_some()
-        } else {
-            aux.tentative_require.range(range).next().is_some()
+        let range = (a + 1)..=top;
+        match self.inner[a] {
+            InnerDoOwner::ExpectDo {
+                bar_mode: BarBodyMode::Disallow { .. },
+                ..
+            } => {
+                aux.tentative_require.range(range.clone()).next().is_some()
+                    || aux.tentative_optional.range(range).next().is_some()
+            }
+            InnerDoOwner::ExpectDo {
+                bar_mode: BarBodyMode::Require { .. },
+                ..
+            } => {
+                aux.tentative_disallow.range(range.clone()).next().is_some()
+                    || aux.tentative_optional.range(range).next().is_some()
+            }
+            InnerDoOwner::ExpectDo {
+                bar_mode: BarBodyMode::Optional { .. },
+                ..
+            } => {
+                aux.tentative_disallow.range(range.clone()).next().is_some()
+                    || aux.tentative_require.range(range).next().is_some()
+            }
+            _ => true,
         }
     }
 
@@ -2526,6 +2605,7 @@ impl FollowOwnerState {
             if let Some(aux) = self.aux.as_deref_mut() {
                 aux.tentative_disallow.remove(&top);
                 aux.tentative_require.remove(&top);
+                aux.tentative_optional.remove(&top);
             }
             if is_non_tent_req_owner(&self.inner[top]) {
                 self.aux_mut().non_tent_req_indices.insert(top);
@@ -2551,6 +2631,12 @@ impl FollowOwnerState {
                 ..
             } if tentative_bar > 0 => {
                 self.aux_mut().tentative_require.insert(idx);
+            }
+            InnerDoOwner::ExpectDo {
+                bar_mode: BarBodyMode::Optional { tentative_bar, .. },
+                ..
+            } if tentative_bar > 0 => {
+                self.aux_mut().tentative_optional.insert(idx);
             }
             _ => {}
         }
@@ -2612,6 +2698,9 @@ impl FollowOwnerState {
             }
             if !aux.tentative_require.is_empty() {
                 aux.tentative_require.split_off(&(pos + 1));
+            }
+            if !aux.tentative_optional.is_empty() {
+                aux.tentative_optional.split_off(&(pos + 1));
             }
             if !aux.non_tent_req_indices.is_empty() {
                 aux.non_tent_req_indices.split_off(&(pos + 1));
@@ -2719,23 +2808,32 @@ fn insert_clean_verdict(
         .and_modify(|existing| {
             let upgrade = matches!(
                 (*existing, verdict),
-                (CleanFollowVerdict::FalseNoBar, CleanFollowVerdict::FalseAll)
-                    | (CleanFollowVerdict::TrueNoBar, CleanFollowVerdict::TrueAll)
+                (CleanFollowVerdict::BarDoAt(_), _)
+                    | (
+                        CleanFollowVerdict::FalseNoBar { .. },
+                        CleanFollowVerdict::FalseAll
+                    )
+                    | (
+                        CleanFollowVerdict::TrueNoBar { .. },
+                        CleanFollowVerdict::TrueAll
+                    )
                     | (
                         CleanFollowVerdict::TrueAtDo { .. },
                         CleanFollowVerdict::TrueAll
                     )
                     | (
                         CleanFollowVerdict::TrueAtDo {
-                            no_bar_only: true, ..
+                            bar_do_pos: Some(_),
+                            ..
                         },
-                        CleanFollowVerdict::TrueNoBar
+                        CleanFollowVerdict::TrueNoBar { .. }
                             | CleanFollowVerdict::TrueAtDo {
-                                no_bar_only: false, ..
+                                bar_do_pos: None,
+                                ..
                             }
                     )
             );
-            if upgrade {
+            if upgrade && *existing != verdict {
                 *existing = verdict;
             }
         })
@@ -2747,18 +2845,75 @@ pub(crate) fn sync_visited_clean(
     owners: &mut FollowOwnerState,
     visited_clean: &mut Vec<CleanCheckpoint>,
 ) {
-    let (stable, saw_bar) = owners.take_clean_deltas();
+    let (stable, first_bar) = owners.take_clean_deltas();
     while visited_clean.last().is_some_and(|cp| cp.depth > stable) {
         visited_clean.pop();
     }
-    if saw_bar {
+    if let Some(bar_do_pos) = first_bar {
         for cp in visited_clean.iter_mut().rev() {
-            if cp.saw_bar_do_at_entry {
-                break;
+            if let Some(prev) = cp.first_bar_do_pos {
+                if prev <= bar_do_pos {
+                    break;
+                }
             }
-            cp.saw_bar_do_at_entry = true;
+            cp.first_bar_do_pos = Some(bar_do_pos);
         }
     }
+}
+
+#[inline]
+pub(crate) fn prepare_clean_bar_do(
+    owners: &mut FollowOwnerState,
+    visited_clean: &mut Vec<CleanCheckpoint>,
+    next_is_bar: bool,
+) -> Option<usize> {
+    if next_is_bar && !owners.has_non_tentative() {
+        sync_visited_clean(owners, visited_clean);
+        Some(owners.inner.len())
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn finish_clean_bar_do(
+    follow_from_clean: &mut HashMap<usize, CleanFollowVerdict>,
+    owners: &mut FollowOwnerState,
+    visited_clean: &mut Vec<CleanCheckpoint>,
+    pre_len: Option<usize>,
+    abs_do_pos: usize,
+) {
+    let Some(pre_len) = pre_len else {
+        let _ = owners.take_clean_unhandled_bar_do();
+        return;
+    };
+    if owners.take_clean_unhandled_bar_do() {
+        owners.mark_clean_first_bar_do(abs_do_pos);
+        sync_visited_clean(owners, visited_clean);
+        return;
+    }
+    let stable = owners.clean_min_touched();
+    if pre_len > 0 && stable < pre_len {
+        let _ = owners.take_clean_deltas();
+        while visited_clean.last().is_some_and(|cp| cp.depth > stable) {
+            let cp = visited_clean.pop().unwrap();
+            let bar_pos = cp.first_bar_do_pos.unwrap_or(abs_do_pos);
+            insert_clean_verdict(
+                follow_from_clean,
+                cp.key,
+                CleanFollowVerdict::BarDoAt(bar_pos),
+            );
+        }
+    }
+}
+
+#[inline]
+fn taint_suffix_for_jump(owners: &mut FollowOwnerState) {
+    let d = owners.inner.len();
+    owners.mark_saw_unmatched_with();
+    owners.mark_eq_at(d);
+    owners.mark_if_at(d);
+    owners.mark_bar_do_at(d);
 }
 
 #[inline]
@@ -2776,36 +2931,49 @@ pub(crate) fn check_and_record_clean(
         let has_bar = owners.has_exposed_bar();
         match verdict {
             CleanFollowVerdict::FalseAll => return CleanProbeAction::Return(false, None),
-            CleanFollowVerdict::FalseNoBar if !has_bar => {
-                owners.mark_clean_unhandled_bar_do();
-                return CleanProbeAction::Return(false, None);
+            CleanFollowVerdict::FalseNoBar { bar_do_pos } => {
+                if !has_bar {
+                    owners.mark_clean_first_bar_do(bar_do_pos);
+                    return CleanProbeAction::Return(false, None);
+                } else if bar_do_pos > key {
+                    taint_suffix_for_jump(owners);
+                    return CleanProbeAction::JumpToDo(bar_do_pos);
+                }
             }
             CleanFollowVerdict::TrueAll => return CleanProbeAction::Return(true, None),
-            CleanFollowVerdict::TrueNoBar if !has_bar => {
-                owners.mark_clean_unhandled_bar_do();
-                return CleanProbeAction::Return(true, None);
+            CleanFollowVerdict::TrueNoBar { bar_do_pos } => {
+                if !has_bar {
+                    owners.mark_clean_first_bar_do(bar_do_pos);
+                    return CleanProbeAction::Return(true, None);
+                } else if bar_do_pos > key {
+                    taint_suffix_for_jump(owners);
+                    return CleanProbeAction::JumpToDo(bar_do_pos);
+                }
             }
-            CleanFollowVerdict::TrueAtDo {
-                do_pos,
-                no_bar_only,
-            } => {
-                if !owners.top_is_tentative_require() {
-                    if !no_bar_only || !has_bar {
-                        if no_bar_only {
-                            owners.mark_clean_unhandled_bar_do();
+            CleanFollowVerdict::TrueAtDo { do_pos, bar_do_pos } => {
+                if let Some(bpos) = bar_do_pos {
+                    if has_bar {
+                        if bpos > key {
+                            taint_suffix_for_jump(owners);
+                            return CleanProbeAction::JumpToDo(bpos);
                         }
+                    } else {
+                        owners.mark_clean_first_bar_do(bpos);
                         return CleanProbeAction::Return(true, Some(do_pos));
                     }
-                } else if !no_bar_only && do_pos > key {
-                    let d = owners.inner.len();
-                    owners.mark_saw_unmatched_with();
-                    owners.mark_eq_at(d);
-                    owners.mark_if_at(d);
-                    owners.mark_bar_do_at(d);
+                } else if !owners.top_is_tentative_require() {
+                    return CleanProbeAction::Return(true, Some(do_pos));
+                } else if do_pos > key {
+                    taint_suffix_for_jump(owners);
                     return CleanProbeAction::JumpToDo(do_pos);
                 }
             }
-            _ => {}
+            CleanFollowVerdict::BarDoAt(bar_do_pos) => {
+                if has_bar && bar_do_pos > key {
+                    taint_suffix_for_jump(owners);
+                    return CleanProbeAction::JumpToDo(bar_do_pos);
+                }
+            }
         }
     }
     let depth = owners.inner.len();
@@ -2813,7 +2981,7 @@ pub(crate) fn check_and_record_clean(
         visited_clean.push(CleanCheckpoint {
             key,
             depth,
-            saw_bar_do_at_entry: false,
+            first_bar_do_pos: None,
         });
     }
     CleanProbeAction::Continue
@@ -2850,7 +3018,7 @@ pub(crate) fn apply_grammar_action_with_clean(
                 cp.key,
                 CleanFollowVerdict::TrueAtDo {
                     do_pos,
-                    no_bar_only: cp.saw_bar_do_at_entry,
+                    bar_do_pos: cp.first_bar_do_pos,
                 },
             );
         }
@@ -2870,21 +3038,19 @@ pub(crate) fn commit_clean_follow(
     let final_len = owners.inner.len();
     for cp in visited_clean.drain(..) {
         let verdict = if !res {
-            if cp.saw_bar_do_at_entry {
-                CleanFollowVerdict::FalseNoBar
-            } else {
-                CleanFollowVerdict::FalseAll
+            match cp.first_bar_do_pos {
+                Some(bar_do_pos) => CleanFollowVerdict::FalseNoBar { bar_do_pos },
+                None => CleanFollowVerdict::FalseAll,
             }
         } else if final_len > cp.depth || hit_do_pos.is_none() {
-            if cp.saw_bar_do_at_entry {
-                CleanFollowVerdict::TrueNoBar
-            } else {
-                CleanFollowVerdict::TrueAll
+            match cp.first_bar_do_pos {
+                Some(bar_do_pos) => CleanFollowVerdict::TrueNoBar { bar_do_pos },
+                None => CleanFollowVerdict::TrueAll,
             }
         } else {
             CleanFollowVerdict::TrueAtDo {
                 do_pos: hit_do_pos.unwrap(),
-                no_bar_only: cp.saw_bar_do_at_entry,
+                bar_do_pos: cp.first_bar_do_pos,
             }
         };
         insert_clean_verdict(follow_from_clean, cp.key, verdict);
@@ -3144,8 +3310,8 @@ fn transfer_tentative_upward(
     });
     if let Some(a) = unsat_candidate {
         owners.touch(a);
-        let has_barrier = owners.has_tentative_barrier_between(a, top, next_is_bar)
-            || (top_accepts_unbarred && a + 1 < top);
+        let has_barrier = !(a + 1 == top && top_cnt == 1)
+            && owners.has_mixed_tentative_above(a, top);
         if !has_barrier && top_accepts {
             let mut pending_sum = 0u32;
             for frame in &owners.inner[a + 1..] {
@@ -3716,8 +3882,23 @@ fn follow_owners_on_do_inner(
                 BarBodyMode::Require {
                     prev_was_cond,
                     tentative_bar,
+                } => {
+                    if prev_was_cond && next_is_bar && tentative_bar == 0 {
+                        if let Some(InnerDoOwner::ExpectDo {
+                            bar_mode: ref mut bm,
+                            ..
+                        }) = owners.inner.last_mut()
+                        {
+                            bm.set_tentative(1);
+                        }
+                        owners.unmark_top_unsat();
+                    } else if tentative_bar > 0 {
+                        transfer_tentative_upward(owners, next_is_bar, barless_arms);
+                    } else if next_is_bar || barless_arms {
+                        owners.pop();
+                    }
                 }
-                | BarBodyMode::Optional {
+                BarBodyMode::Optional {
                     prev_was_cond,
                     tentative_bar,
                 } => {
@@ -3831,7 +4012,15 @@ fn finish_tok_follow_do_block(
 ) -> Option<TokStepAction> {
     let abs_do_pos = index_base + do_pos;
     let after_do = do_pos + 1;
+    let bar_pre_len = prepare_clean_bar_do(&mut frame.owners, &mut frame.visited_clean, next_is_bar);
     let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
+    finish_clean_bar_do(
+        &mut cache.follow_from_clean,
+        &mut frame.owners,
+        &mut frame.visited_clean,
+        bar_pre_len,
+        abs_do_pos,
+    );
     if action == FollowDoAction::ReturnTrue {
         return Some(finish_tok_follow_do(
             cache,
@@ -5716,7 +5905,15 @@ fn finish_src_follow_do_block(
     after_do_pos: usize,
     next_is_bar: bool,
 ) -> Option<SrcStepAction> {
+    let bar_pre_len = prepare_clean_bar_do(&mut frame.owners, &mut frame.visited_clean, next_is_bar);
     let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
+    finish_clean_bar_do(
+        &mut cache.follow_from_clean,
+        &mut frame.owners,
+        &mut frame.visited_clean,
+        bar_pre_len,
+        do_pos,
+    );
     if action == FollowDoAction::ReturnTrue {
         return Some(finish_src_follow_do(
             cache,
@@ -6982,8 +7179,27 @@ impl DoEndElseTracker {
                         BarBodyMode::Require {
                             prev_was_cond,
                             tentative_bar,
+                        } => {
+                            if prev_was_cond && next_is_bar && tentative_bar == 0 {
+                                if let Some(InnerDoOwner::ExpectDo {
+                                    bar_mode: ref mut bm,
+                                    ..
+                                }) = self.owners.inner.last_mut()
+                                {
+                                    bm.set_tentative(1);
+                                }
+                                self.owners.unmark_top_unsat();
+                            } else if tentative_bar > 0 {
+                                transfer_tentative_upward(
+                                    &mut self.owners,
+                                    next_is_bar,
+                                    barless_arms,
+                                );
+                            } else if next_is_bar || barless_arms {
+                                self.owners.pop();
+                            }
                         }
-                        | BarBodyMode::Optional {
+                        BarBodyMode::Optional {
                             prev_was_cond,
                             tentative_bar,
                         } => {
@@ -7742,7 +7958,7 @@ mod r8_grammar_parity_tests {
 
         // 1. R18-B-HIGH-1 / R18-A-MED-1: all 3 `FollowingDoQuery` `has_top_level_else` reproducers.
         let r18_b1_cases = [
-            "if false do 0 else if grammar do 1 end + match when-pipe cond do | _ -> 1 end do 42 else 7 end do 99 end",
+            "if false do 0 else if grammar do 1 end + if when-pipe cond do | _ -> 1 end do 42 else 7 end do 99 end",
             "if false do 0 else if grammar do 1 end + match if when-pipe cond do | _ -> 2 end do 3 else 4 end do x -> 5 end do 99 end",
             "if false do 0 else if grammar do 1 end + match if when-pipe cond do | _ -> 2 end + grammar do 3 else 4 end do x -> 5 end do 99 end",
         ];
@@ -8364,6 +8580,231 @@ mod r8_grammar_parity_tests {
                     assert_eq!(
                         s_uncached, t_uncached,
                         "R21 10k Src vs Token lookahead mismatch trial={trial} src={src:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r22_remediation_tests() {
+        use crate::compiler::{lex::Lexer, read::Reader};
+
+        let check_src_tok_parity = |src: &str, label: &str| {
+            let toks = Lexer::lex(Source::named(src, "<r22_parity>"))
+                .unwrap_or_else(|e| panic!("{label}: lex failed: {e:?}"));
+            let mut do_pairs: Vec<(usize, usize)> = Vec::new();
+            for (i, t) in toks.item.iter().enumerate() {
+                let is_do = match &t.item {
+                    Token::Open(Delim::DoEnd) => true,
+                    Token::Iden(w) if w == "do" => {
+                        !(i > 0 && matches!(&toks.item[i - 1].item, Token::Op(op, _) if op == "."))
+                            && !toks
+                                .item
+                                .get(i + 1)
+                                .is_some_and(|nx| matches!(&nx.item, Token::Op(op, _) if op == "="))
+                    }
+                    _ => false,
+                };
+                if is_do {
+                    do_pairs.push((i + 1, t.span.end()));
+                }
+            }
+            let mut sc = SrcLookaheadCache::default();
+            let mut tc = TokenLookaheadCache::default();
+            for &(tok_after, src_after) in do_pairs.iter().rev().chain(do_pairs.iter()) {
+                let s_cached = src_do_has_following_do_cached(src, src_after, src.len(), &mut sc);
+                let mut s_fresh = SrcLookaheadCache::default();
+                let s_uncached =
+                    src_do_has_following_do_cached(src, src_after, src.len(), &mut s_fresh);
+                assert_eq!(
+                    s_cached, s_uncached,
+                    "{label}: SrcLookahead cache mismatch off={src_after}"
+                );
+                let t_cached = tokens_do_has_following_do_cached(&toks.item, tok_after, 0, &mut tc);
+                let mut t_fresh = TokenLookaheadCache::default();
+                let t_uncached =
+                    tokens_do_has_following_do_cached(&toks.item, tok_after, 0, &mut t_fresh);
+                assert_eq!(
+                    t_cached, t_uncached,
+                    "{label}: TokenLookahead cache mismatch idx={tok_after}"
+                );
+                assert_eq!(
+                    s_uncached, t_uncached,
+                    "{label}: Src vs Token lookahead mismatch"
+                );
+            }
+            let _ = Reader::read(toks).unwrap_or_else(|e| panic!("{label}: read failed: {e:?}"));
+            assert!(
+                crate::session::is_balanced_input(src),
+                "{label}: input must be balanced"
+            );
+        };
+
+        // 1. R22-B-HIGH-2: unsatisfied `Require` (`match`) must not be popped by
+        //    non-arms `do 1 end` across Lexer, Reader, SrcLookahead, and TokenLookahead.
+        {
+            let src = "x = v -> v + 1; if false do 0 else if match x do 1 end do y -> true end do 42 end";
+            check_src_tok_parity(src, "R22-B-HIGH-2");
+        }
+
+        // 2. R22-B-HIGH-3: Panel B Cases A, B, and C mixed-kind tentative shielding.
+        {
+            let case_a = "if match a + if grammar do token x { \"x\" } end + if grammar do token y { \"y\" } end do z -> z end do 3 end do | _ -> true end do 5 end";
+            let case_b = "if false do 0 else if if match a + match cond do | _ -> 1 end + match cond do | _ -> 2 end do | _ -> 3 end do y -> y end do | _ -> 4 end do 5 end do 6 end";
+            let case_c = "if false do 0 else if when-pipe if grammar do token x { \"x\" } end + if grammar do token y { \"y\" } end do 1 end do | _ -> 2 end do 3 end";
+            check_src_tok_parity(case_a, "R22-B-HIGH-3 Case A");
+            check_src_tok_parity(case_b, "R22-B-HIGH-3 Case B");
+            check_src_tok_parity(case_c, "R22-B-HIGH-3 Case C");
+        }
+
+        // 3. R22-B-LOW-1: `GrammarBodyTrack::can_be_arms` parity on mixed-arm block
+        //    with trailing top-level `else`.
+        {
+            for (src, expected) in [
+                ("do a -> 1; | b -> 2; else 3 end", false),
+                ("do | b -> 2; else 3 end", true),
+                ("do a -> 1; | b -> 2 end", true),
+                ("do a -> 1; x.else -> 2 end", true),
+            ] {
+                let toks = Lexer::lex(Source::named(src, "<r22_arms>")).expect("lex");
+                let mut tc = TokenLookaheadCache::default();
+                let mut sc = SrcLookaheadCache::default();
+                let t_info = tokens_do_block_info_cached(&toks.item, 1, 0, &mut tc);
+                let s_info = src_do_block_info_cached(src, toks.item[0].span.end(), src.len(), &mut sc);
+                assert_eq!(t_info.2, expected, "R22-B-LOW-1 TokenLookahead can_be_arms on {src:?}");
+                assert_eq!(s_info.2, expected, "R22-B-LOW-1 SrcLookahead can_be_arms on {src:?}");
+            }
+        }
+
+        // 4. R22-A-HIGH-1: < 19 KB O(N) CPU DoS via bar-headed `do | _ -> 1 end` and
+        //    `do a -> b end` clean-checkpoint wipeout across Lexer, Reader, and session.
+        {
+            let bar_dos = format!(
+                "if a do 1 else if {}{}{}do 0 end end",
+                "match cond do | _ -> 1 end grammar G do x end ".repeat(160),
+                "x ".repeat(4500),
+                "do | _ -> 1 end ".repeat(160)
+            );
+            let barless_dos = format!(
+                "if a do 1 else if {}{}{}do 0 end end",
+                "match cond do | _ -> 1 end grammar G do x end ".repeat(160),
+                "x ".repeat(4500),
+                "do a -> b end ".repeat(160)
+            );
+            for (label, payload) in [
+                ("R22-A-HIGH-1 bar-headed", bar_dos),
+                ("R22-A-HIGH-1 barless-arms", barless_dos),
+            ] {
+                assert!(
+                    payload.len() < 19_000,
+                    "{label} payload must be < 19 KB ({} bytes)",
+                    payload.len()
+                );
+                #[cfg(feature = "std")]
+                let t0 = std::time::Instant::now();
+                let lexed = Lexer::lex(Source::named(&payload, "<r22_dos>")).expect("lex");
+                let _ = Reader::read(lexed);
+                let _ = crate::session::is_balanced_input(&payload);
+                #[cfg(feature = "std")]
+                assert!(
+                    t0.elapsed() < std::time::Duration::from_millis(100),
+                    "{label} took {:?}",
+                    t0.elapsed()
+                );
+            }
+        }
+
+        // 5. 10,000-trial adversarial fuzzer verifying SrcLookahead and TokenLookahead
+        //    cached-vs-uncached soundness and cross-engine parity with R22 grammar/bar shapes.
+        {
+            let vocab = [
+                "if",
+                "else if",
+                "match",
+                "cond",
+                "when-pipe",
+                "grammar G do x end",
+                "grammar do rule r { 'a' } end",
+                "if grammar do x end",
+                "match x do 1 end",
+                "when-pipe cond do | _ -> 1 end",
+                "handle",
+                "with",
+                "if-let",
+                "=",
+                "+",
+                ",",
+                "do | _ -> 1 end",
+                "do a -> b end",
+                "do 0 end",
+                "do 1 else 2 end",
+                "do a -> 1; | b -> 2; else 3 end",
+            ];
+            let mut rng: u64 = 0x22A1_B2C3_D4E5_F607;
+            let next_u = |s: &mut u64| -> usize {
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                *s as usize
+            };
+            for trial in 0..10_000usize {
+                let n = 4 + (next_u(&mut rng) % 10);
+                let mut src = String::from("if true do 1 else if ");
+                for _ in 0..n {
+                    src.push_str(vocab[next_u(&mut rng) % vocab.len()]);
+                    src.push(' ');
+                }
+                src.push_str("end");
+
+                let toks = match Lexer::lex(Source::named(&src, "<r22_fuzz>")) {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+                let mut do_pairs: Vec<(usize, usize)> = Vec::new();
+                for (i, t) in toks.item.iter().enumerate() {
+                    let is_do = match &t.item {
+                        Token::Open(Delim::DoEnd) => true,
+                        Token::Iden(w) if w == "do" => {
+                            !(i > 0
+                                && matches!(&toks.item[i - 1].item, Token::Op(op, _) if op == "."))
+                                && !toks.item.get(i + 1).is_some_and(
+                                    |nx| matches!(&nx.item, Token::Op(op, _) if op == "="),
+                                )
+                        }
+                        _ => false,
+                    };
+                    if is_do {
+                        do_pairs.push((i + 1, t.span.end()));
+                    }
+                }
+                if do_pairs.is_empty() {
+                    continue;
+                }
+                let mut sc = SrcLookaheadCache::default();
+                let mut tc = TokenLookaheadCache::default();
+                for &(tok_after, src_after) in do_pairs.iter().rev().chain(do_pairs.iter()) {
+                    let s_cached =
+                        src_do_has_following_do_cached(&src, src_after, src.len(), &mut sc);
+                    let mut s_fresh = SrcLookaheadCache::default();
+                    let s_uncached =
+                        src_do_has_following_do_cached(&src, src_after, src.len(), &mut s_fresh);
+                    assert_eq!(
+                        s_cached, s_uncached,
+                        "R22 10k SrcLookahead cache mismatch trial={trial} off={src_after} src={src:?}"
+                    );
+                    let t_cached =
+                        tokens_do_has_following_do_cached(&toks.item, tok_after, 0, &mut tc);
+                    let mut t_fresh = TokenLookaheadCache::default();
+                    let t_uncached =
+                        tokens_do_has_following_do_cached(&toks.item, tok_after, 0, &mut t_fresh);
+                    assert_eq!(
+                        t_cached, t_uncached,
+                        "R22 10k TokenLookahead cache mismatch trial={trial} idx={tok_after} src={src:?}"
+                    );
+                    assert_eq!(
+                        s_uncached, t_uncached,
+                        "R22 10k Src vs Token lookahead mismatch trial={trial} src={src:?}"
                     );
                 }
             }

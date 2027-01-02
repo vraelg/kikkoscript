@@ -7333,7 +7333,7 @@ fn wave13b15_audit_r15_correctness_regressions() {
     assert_all_frontends_i64(
         &mut host,
         "R15-B-CRIT-1_repro1_4block_barless_arms",
-        "a = v -> v + 10\nx = 10\ncond = 1\nmatch a match cond do | _ -> 10 end + match cond do | true -> 11 | else -> 0 end + x do y -> y + 1 end do | z -> z end\n",
+        "a = v -> v + 10\nx = 10\ncond = 1\nmatch a match cond do | true -> 10 | else -> 0 end + match cond do | _ -> 11 end + x do y -> y + 1 end do | z -> z end\n",
         42,
     );
     assert_all_frontends_i64(
@@ -7670,6 +7670,501 @@ fn wave13b15_audit_r18_end_to_end_and_perf_regressions() {
             t0.elapsed() < std::time::Duration::from_millis(500),
             "R18-A-HIGH-6 session+format took {:?}",
             t0.elapsed()
+        );
+    }
+}
+
+#[test]
+fn wave13b15_audit_r22_end_to_end_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input};
+
+    let mut host = Host::new();
+
+    // 1. R22-B-HIGH-1: barless match arms (`do y -> y * 10 end`) advance the lowest
+    //    accepting tentative `Require` frame, matching barred `do | y -> y * 10 end` (-> 80).
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-HIGH-1_barless_arms_cond_else_80",
+        "cond = true\nx = 5\nmatch cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | _ -> 0 end + x do y -> y * 10 end\n",
+        80,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-HIGH-1_barred_arms_cond_else_80",
+        "cond = true\nx = 5\nmatch cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | _ -> 0 end + x do | y -> y * 10 end\n",
+        80,
+    );
+    // Without `| else -> 0`, the first `cond do | true -> 1 end` is still resolved as
+    // a `cond` form in BOTH barless and barred variants (identical type diagnostic span).
+    {
+        let barless_no_else =
+            "cond = true\nx = 5\nmatch cond do | true -> 1 end + match cond do | true -> 2 end + x do y -> y * 10 end\n";
+        let barred_no_else =
+            "cond = true\nx = 5\nmatch cond do | true -> 1 end + match cond do | true -> 2 end + x do | y -> y * 10 end\n";
+        let e1 = host
+            .eval_str_as::<i64>(barless_no_else)
+            .expect_err("cond without else reports Int vs ()");
+        let e2 = host
+            .eval_str_as::<i64>(barred_no_else)
+            .expect_err("barred cond without else reports Int vs ()");
+        assert!(
+            e1.to_string().contains("3:7") && e2.to_string().contains("3:7"),
+            "R22-B-HIGH-1: barless and barred must both resolve first `cond` at 3:7: e1={e1}, e2={e2}"
+        );
+    }
+
+    // 2. R22-B-HIGH-2: unsatisfied `Require` (`match`) is not popped by non-arms `do 1 end`
+    //    across Lexer, Reader, format_source, session, inspect, and VM evaluation.
+    {
+        let src_no_else =
+            "x = v -> v + 1\nif false do 0 else if match x do 1 end do y -> true end do 42 end\n";
+        assert!(is_balanced_input(src_no_else), "R22-B-HIGH-2 balanced");
+        check_lex(Source::named(src_no_else, "R22-B-HIGH-2")).expect("R22-B-HIGH-2 lex");
+        check_read(Source::named(src_no_else, "R22-B-HIGH-2")).expect("R22-B-HIGH-2 read");
+        let f1 = format_source(src_no_else).expect("R22-B-HIGH-2 fmt1");
+        let f2 = format_source(&f1).expect("R22-B-HIGH-2 fmt2");
+        assert_eq!(f1, f2, "R22-B-HIGH-2 fmt idempotent");
+        let _ = kikkoscript::inspect::analyze_document(Source::named(src_no_else, "R22-B-HIGH-2"))
+            .encode_semantic_tokens();
+        let src_eval = "x = v -> v + 1\nif false do 0 else if match x do 1 end do y -> true end do 42 else 0 end\n";
+        assert_all_frontends_i64(&mut host, "R22-B-HIGH-2_eval_42", src_eval, 42);
+    }
+
+    // 3. R22-B-HIGH-3: Panel B Cases A, B, and C mixed-kind tentative shielding across
+    //    Lexer, Reader, format_source, session, inspect, and runnable VM evaluation.
+    for (label, raw) in [
+        (
+            "R22-B-HIGH-3_raw_case_a",
+            "if match a + if grammar do token x { \"x\" } end + if grammar do token y { \"y\" } end do z -> z end do 3 end do | _ -> true end do 5 end\n",
+        ),
+        (
+            "R22-B-HIGH-3_raw_case_b",
+            "if false do 0 else if if match a + match cond do | _ -> 1 end + match cond do | _ -> 2 end do | _ -> 3 end do y -> y end do | _ -> 4 end do 5 end do 6 end\n",
+        ),
+    ] {
+        assert!(is_balanced_input(raw), "{label} balanced");
+        check_lex(Source::named(raw, label)).expect("lex");
+        check_read(Source::named(raw, label)).expect("read");
+        let f1 = format_source(raw).unwrap_or_else(|e| panic!("{label} fmt1: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label} fmt2: {e}"));
+        assert_eq!(f1, f2, "{label} fmt idempotent");
+        let _ = kikkoscript::inspect::analyze_document(Source::named(raw, label))
+            .encode_semantic_tokens();
+    }
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-HIGH-3_eval_case_a",
+        "grammar = true\na = 1\nif match a + if grammar do 1 else 0 end + if grammar do 2 else 0 end do | _ -> true end do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-HIGH-3_eval_case_b",
+        "cond = true\na = 1\nif false do 0 else if if match a + match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | else -> 0 end do | _ -> 3 end do y -> y end do | _ -> true end do true else false end do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-HIGH-3_eval_case_c",
+        "ok = _ -> true\nif when-pipe if 1 |> _ -> grammar do token x { 'x' } end |> ok and if 1 |> _ -> grammar do token y { 'y' } end |> ok do true else false end do true else false end do | true -> (_ -> true) | false -> (_ -> false) end do 42 else 0 end\n",
+        42,
+    );
+
+    // 4. R22-B-MED-2a: nested contextual `if-let` pattern inside list literal.
+    {
+        let fmt_repro = "[if-let Ok if-let as v = Some (Ok 1) do v end]\n";
+        let f1 = format_source(fmt_repro).expect("R22-B-MED-2a fmt1");
+        let f2 = format_source(&f1).expect("R22-B-MED-2a fmt2");
+        assert_eq!(f1, f2, "R22-B-MED-2a fmt idempotent");
+        assert_all_frontends_i64(
+            &mut host,
+            "R22-B-MED-2a_eval",
+            "type Boxed = | Boxed Int\nmatch [if-let Boxed if-let as v = Some (Boxed 42) do match v do | Boxed n -> n end else 0 end] do | [n] -> n | _ -> 0 end\n",
+            42,
+        );
+        assert_all_frontends_i64(
+            &mut host,
+            "R22-B-MED-2a_when_match_eval",
+            "match [when-match Ok if-let as v = Ok 42 do match v do | Ok n -> n | _ -> 0 end else 0 end] do | [n] -> n | _ -> 0 end\n",
+            42,
+        );
+    }
+
+    // 5. R22-B-LOW-2: multi-token, curried, and thunk pipe lambdas in `where` guards.
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-LOW-2_where_multi_param_pipe_lambda",
+        "match 40 do | x where (x |> a b -> a + b) 2 == 42 -> 42 | _ -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-LOW-2_where_curried_pipe_lambda",
+        "match 40 do | x where (x |> a -> b -> a + b) 2 == 42 -> 42 | _ -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-LOW-2_where_thunk_pipe_lambda",
+        "match () do | _ where (() |> -> 42) == 42 -> 42 | _ -> 0 end\n",
+        42,
+    );
+
+    // 6. R22-B-LOW-3: `when-match` (and `if-let`) with `:: A -> B` function type annotation.
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-LOW-3_when_match_fn_type_annot_refutable",
+        "when-match Some f :: Option[Int -> Int] = Some (x -> x + 1) do f 1 else 0 end\n",
+        2,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-LOW-3_when_match_fn_type_annot_if_guard",
+        "when-match f :: Int -> Int if f 0 == 1 = (x -> x + 1) do f 1 else 0 end\n",
+        2,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-LOW-3_when_match_fn_type_annot_where_guard",
+        "when-match f :: Int -> Int where f 0 == 1 = (x -> x + 1) do f 1 else 0 end\n",
+        2,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R22-B-LOW-3_if_let_fn_type_annot",
+        "if-let f :: Int -> Int = Some (x -> x + 1) do f 1 else 0 end\n",
+        2,
+    );
+    {
+        let err = host
+            .eval_str_as::<i64>("when-match f :: Int -> Int = (x -> x + 1) do f 1 else 0 end\n")
+            .expect_err("irrefutable unguarded when-match reports unreachable fallback arm");
+        assert!(
+            err.to_string().contains("Unreachable match arm"),
+            "R22-B-LOW-3: unguarded `f :: Int -> Int` must parse cleanly as pattern, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn wave13b15_audit_r23_end_to_end_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input};
+
+    let mut host = Host::new();
+
+    // 1. R23-B-HIGH-2: 3-engine semantic parity on tentative Disallow + tentative Require
+    //    followed by barless match arms (`do x -> y end`).
+    {
+        // Reproducer 1 (exact raw source: barless and barred resolve identically and fail
+        // at the same inner `if grammar do 1 end` type span 1:39 instead of 1:89).
+        let repro1_barless = "grammar = true; if false do 0 else if if grammar do 1 end + match cond do | true -> 1 | else -> 0 end + 1 do 2 -> true; _ -> false end do 42 else 0 end\n";
+        let repro1_barred = "grammar = true; if false do 0 else if if grammar do 1 end + match cond do | true -> 1 | else -> 0 end + 1 do | 2 -> true | _ -> false end do 42 else 0 end\n";
+        assert!(is_balanced_input(repro1_barless), "R23-B-HIGH-2 repro1 balanced");
+        let f1 = format_source(repro1_barless).expect("R23-B-HIGH-2 repro1 fmt1");
+        let f2 = format_source(&f1).expect("R23-B-HIGH-2 repro1 fmt2");
+        assert_eq!(f1, f2, "R23-B-HIGH-2 repro1 fmt idempotent");
+        let e_barless = host
+            .eval_str_as::<i64>(repro1_barless)
+            .expect_err("repro1 inner `if grammar do 1 end` without else reports Int vs ()");
+        let e_barred = host
+            .eval_str_as::<i64>(repro1_barred)
+            .expect_err("repro1 barred inner `if grammar do 1 end` reports Int vs ()");
+        assert!(
+            e_barless.to_string().contains("1:39") && e_barred.to_string().contains("1:39"),
+            "R23-B-HIGH-2 repro1 barless and barred must agree at 1:39: barless={e_barless}, barred={e_barred}"
+        );
+
+        // Runnable `else if` variant evaluating cleanly to 42 across all frontends.
+        assert_all_frontends_i64(
+            &mut host,
+            "R23-B-HIGH-2_repro1_else_if_eval_42",
+            "grammar = true; if false do 0 else if if grammar do () end == () and match cond do | true -> 1 | else -> 0 end + 1 do 2 -> true; _ -> false end do 42 else 0 end\n",
+            42,
+        );
+
+        // Reproducer 2: top-level `if` and `if-let` both evaluate to 42 across all frontends.
+        assert_all_frontends_i64(
+            &mut host,
+            "R23-B-HIGH-2_repro2_top_if_42",
+            "grammar = true; f = _ -> _ -> 42; f if grammar do () end match cond do | true -> 1 | else -> 0 end + 1 do 2 -> true; _ -> false end\n",
+            42,
+        );
+        assert_all_frontends_i64(
+            &mut host,
+            "R23-B-HIGH-2_repro2_top_if_let_42",
+            "grammar = Some 1; if-let _ = grammar do () end |> _ -> match cond do | true -> 1 | else -> 0 end + 1 do 2 -> 42; _ -> 0 end\n",
+            42,
+        );
+        assert_all_frontends_i64(
+            &mut host,
+            "R23-B-HIGH-2_repro2_if_if_let_reserved_42",
+            "grammar = Some 1; if if-let _ = grammar do () end |> _ -> match cond do | true -> 1 | else -> 0 end + 1 do 2 -> true; _ -> false end do 42 else 0 end\n",
+            42,
+        );
+
+        // Reproducer 3 (converse): `do 1 |> _ -> res := 42 end` agrees across top-level `if`
+        // and `else if` across Lexer, Reader, Parser, Expander, and Formatter.
+        let conv_top = "grammar = true; mut res = 0; f = _ -> _ -> 0; _ = f if grammar do () end match cond do | true -> 1 | else -> 0 end do 1 |> _ -> res := 42 end; res\n";
+        let conv_else = "grammar = true; mut res = 0; f = _ -> _ -> true; _ = if false do 0 else if f if grammar do () end match cond do | true -> 1 | else -> 0 end do 1 |> _ -> res := 42 end do 1 else 0 end; res\n";
+        for (label, src) in [
+            ("R23-B-HIGH-2_converse_top", conv_top),
+            ("R23-B-HIGH-2_converse_else", conv_else),
+        ] {
+            assert!(is_balanced_input(src), "{label} balanced");
+            check_lex(Source::named(src, label)).expect("lex");
+            check_read(Source::named(src, label)).expect("read");
+            let c1 = format_source(src).expect("fmt1");
+            let c2 = format_source(&c1).expect("fmt2");
+            assert_eq!(c1, c2, "{label} fmt idempotent");
+            let _ = kikkoscript::inspect::analyze_document(Source::named(src, label))
+                .encode_semantic_tokens();
+        }
+        let r_top = host.eval_str_as::<i64>(conv_top);
+        let r_else = host.eval_str_as::<i64>(conv_else);
+        assert_eq!(
+            r_top.is_ok(),
+            r_else.is_ok(),
+            "R23-B-HIGH-2 converse top-level if and else if must agree: top={r_top:?}, else={r_else:?}"
+        );
+    }
+
+    // 2. R23-B-HIGH-1 & R23-A-MED-1: `where` guards in match arms (ordinary pipe calls,
+    //    parenthesized pipe lambdas, inline arms) and `=`-terminated function clauses.
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-HIGH-1_match_where_ordinary_pipe_call",
+        "cond = true\nis-even = n -> n mod 2 == 0\nmatch 4 do | x where match cond do | true -> x | false -> 0 end |> is-even -> cond do | true -> 42 | else -> 0 end | _ -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-HIGH-1_match_where_paren_pipe_lambda",
+        "cond = true\nmatch 4 do | x where match cond do | true -> x | false -> 0 end |> (a -> a == 4) -> cond do | true -> 42 | else -> 0 end | _ -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-HIGH-1_match_where_inline_second_arm",
+        "is-even = n -> n mod 2 == 0\nmatch 4 do | x where x |> is-even -> cond do | true -> 42 | else -> 0 end | _ -> 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-HIGH-1_fn_clause_where_pipe_lambda_match",
+        "cond = true\nf x where x |> a -> match cond do | true -> a | false -> 0 end == 1 = cond do | true -> 42 | else -> 0 end\nf _ = 0\nf 1\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-HIGH-1_fn_clause_where_id_body_pipe_lambda",
+        "is-pos = n -> n > 0\nf x where x |> a -> is-pos a = cond do | true -> 42 | else -> 0 end\nf _ = 0\nf 1\n",
+        42,
+    );
+
+    // 3. R23-B-MED-1: `cond_bind_next_disqualifies` parity across `if`, `where`, and hard-comma lists.
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-MED-1_if_shadowed_if_let_if",
+        "if-let = x -> x\nif if-let if true do true else false end do 42 else 0 end\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-MED-1_where_shadowed_if_let_if",
+        "if-let = x -> x\nf x where if-let if true do true else false end == true = cond do | true -> 42 | else -> 0 end\nf _ = 0\nf 1\n",
+        42,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-MED-1_list_shadowed_if_let_if",
+        "if-let = x -> x\nmatch [if-let if true do 1 else 0 end, cond do | true -> 41 | else -> 0 end] do | [a, b] -> a + b | _ -> 0 end\n",
+        42,
+    );
+
+    // 4. R23-B-LOW-1: curly entry string literal followed by `if-let` in curly literal.
+    {
+        let raw = "{ if-let a, \"k\" if-let b = Some 1 do b end }\n";
+        assert!(is_balanced_input(raw), "R23-B-LOW-1 balanced");
+        check_lex(Source::named(raw, "R23-B-LOW-1")).expect("R23-B-LOW-1 lex");
+        check_read(Source::named(raw, "R23-B-LOW-1")).expect("R23-B-LOW-1 read");
+        let f1 = format_source(raw).expect("R23-B-LOW-1 fmt1");
+        let f2 = format_source(&f1).expect("R23-B-LOW-1 fmt2");
+        assert_eq!(f1, f2, "R23-B-LOW-1 fmt idempotent");
+        let _ = kikkoscript::inspect::analyze_document(Source::named(raw, "R23-B-LOW-1"))
+            .encode_semantic_tokens();
+    }
+    assert_all_frontends_i64(
+        &mut host,
+        "R23-B-LOW-1_curly_record_entry_if_let_eval",
+        "record Box2 = { a :: Int, k :: Int }\nr = Box2 { a = 1, k = if-let b = Some 42 do b else 0 end }\nr.k\n",
+        42,
+    );
+}
+
+#[test]
+fn wave13b15_audit_r24_end_to_end_regressions() {
+    use kikkoscript::{check_lex, check_read, is_balanced_input};
+
+    let mut host = Host::new();
+
+    // 1. R24-A-HIGH-1: valid contextual variable names in function clause `where` heads
+    //    plus format idempotence on `f handle where handle > 0 = 1`.
+    assert_all_frontends_i64(
+        &mut host,
+        "R24-A-HIGH-1_contextual_grammar_fn_clause",
+        "f grammar where grammar > 0 = 1\nf _ = 0\nf 5\n",
+        1,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R24-A-HIGH-1_contextual_cond_fn_clause",
+        "f cond where cond > 0 = 1\nf _ = 0\nf 5\n",
+        1,
+    );
+    {
+        let h_src = "f handle where handle > 0 = 1\n";
+        let hf1 = format_source(h_src).expect("R24-A-HIGH-1 fmt1");
+        let hf2 = format_source(&hf1).expect("R24-A-HIGH-1 fmt2");
+        assert_eq!(hf1, hf2, "R24-A-HIGH-1 handle where fmt idempotent");
+    }
+
+    // 2. R24-B-HIGH-1: Form A (`raise`), Form B (lowercase effect var `ask`), and shadowed `import`
+    //    function clause all compile, evaluate, and format idempotently.
+    for (label, raw) in [
+        (
+            "R24-B-HIGH-1_form_a_raw",
+            "cond = true; f = g -> g 1; handle raise 4 with do raise x where match cond do | true -> x > 0 | else -> false end -> f do a -> a end | raise _ -> y = 0 end\n",
+        ),
+        (
+            "R24-B-HIGH-1_form_b_raw",
+            "effect Ask; ask = Ask; cond = true; f = g -> g 1; handle ask 4 with do ask x where match cond do | true -> x > 0 | else -> false end -> f do a -> a end | ask _ -> y = 0 end\n",
+        ),
+    ] {
+        assert!(is_balanced_input(raw), "{label} balanced");
+        check_lex(Source::named(raw, label)).unwrap_or_else(|e| panic!("{label} lex: {e}"));
+        check_read(Source::named(raw, label)).unwrap_or_else(|e| panic!("{label} read: {e}"));
+        let f1 = format_source(raw).unwrap_or_else(|e| panic!("{label} fmt1: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label} fmt2: {e}"));
+        assert_eq!(f1, f2, "{label} fmt idempotent");
+        let err = host
+            .eval_str_as::<i64>(raw)
+            .expect_err("raw `match cond do | true -> ... | else -> ... end` rejects `else` as match pattern");
+        assert!(
+            err.to_string().contains("Unexpected `else`"),
+            "{label} must parse `match cond` as variable scrutinee, got: {err}"
+        );
+    }
+    assert_all_frontends_i64(
+        &mut host,
+        "R24-B-HIGH-1_form_a_raise_barless_arm",
+        "macro m = [.._] -> Lit 999\nmut res = 0; cond = true; f = g -> g 1; handle do raise 4; () end with do raise x where match cond do | true -> is-int x | m -> false end -> res := f do a -> a end | raise _ -> y = 0 end; res\n",
+        1,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R24-B-HIGH-1_form_b_effect_var_barless_arm",
+        "macro m = [.._] -> Lit 999\neffect Ask; ask = Ask; mut res = 0; cond = true; f = g -> g 1; handle do ask 4; () end with do ask x where match cond do | true -> is-int x | m -> false end -> res := f do a -> a end | ask _ -> y = 0 end; res\n",
+        1,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R24-B-HIGH-1_shadowed_import_fn_clause",
+        "import x where x |> a -> a > 0 = cond do | true -> 42 | else -> 0 end\nimport _ = 0\nimport 3\n",
+        42,
+    );
+
+    // 3. R24-B-HIGH-2: `type` and `record` trailing `where` expressions containing `->`
+    //    (plus `opaque` prefixes) compile, evaluate, and format idempotently.
+    for (label, raw) in [
+        (
+            "R24-B-HIGH-2_type_raw",
+            "cond = true; type Pos = Int where match x -> match cond do | true -> 1 | else -> 0 end do | _ -> (z -> z > 0) end\n",
+        ),
+        (
+            "R24-B-HIGH-2_record_raw",
+            "cond = true; record R = { v :: Int } where match x -> match cond do | true -> 1 | else -> 0 end do | _ -> (z -> z.v > 0) end\n",
+        ),
+    ] {
+        assert!(is_balanced_input(raw), "{label} balanced");
+        check_lex(Source::named(raw, label)).unwrap_or_else(|e| panic!("{label} lex: {e}"));
+        check_read(Source::named(raw, label)).unwrap_or_else(|e| panic!("{label} read: {e}"));
+        let f1 = format_source(raw).unwrap_or_else(|e| panic!("{label} fmt1: {e}"));
+        let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label} fmt2: {e}"));
+        assert_eq!(f1, f2, "{label} fmt idempotent");
+    }
+    assert_all_frontends_i64(
+        &mut host,
+        "R24-B-HIGH-2_type_trailing_where_arrow",
+        "macro m = [.._] -> Lit 999\ncond = true; type Pos = Int where match x -> match cond do | true -> 1 | m -> 0 end do | _ -> (z -> z > 0) end; v :: Pos = 7; v\n",
+        7,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R24-B-HIGH-2_record_trailing_where_arrow",
+        "macro m = [.._] -> Lit 999\ncond = true; record R = { v :: Int } where match x -> match cond do | true -> 1 | m -> 0 end do | _ -> (z -> z.v > 0) end; r = R { v = 9 }; r.v\n",
+        9,
+    );
+    assert_all_frontends_i64(
+        &mut host,
+        "R24-B-HIGH-2_opaque_record_where_arrow",
+        "macro m = [.._] -> Lit 999\nm = module do\n    @pub { get-r }\n    cond = true\n    opaque record R = { v :: Int } where match x -> match cond do | true -> 1 | m -> 0 end do | _ -> (z -> z.v > 0) end\n    get-r = (n :: Int) -> (R { v = n }).v\nend\nm.get-r 11\n",
+        11,
+    );
+
+    // 4. R24-B-HIGH-3: 4-engine parity across Lexer, Reader, Parser, Expander, Formatter,
+    //    Session, and `if-let z = ...` on Repro A and Repro B.
+    {
+        let repro_a = "cond = true; if false do 0 else if match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | else -> 0 end + 1 do 2 -> true; _ -> false end do x -> x end\n";
+        let repro_b = "if false do 0 else if match if grammar do () end + if grammar do () end + 1 do 2 -> true end do 3 -> false end do x -> x end\n";
+        for (label, src) in [("R24-B-HIGH-3_repro_a", repro_a), ("R24-B-HIGH-3_repro_b", repro_b)] {
+            assert!(is_balanced_input(src), "{label} must be balanced");
+            check_lex(Source::named(src, label)).unwrap_or_else(|e| panic!("{label} lex: {e}"));
+            check_read(Source::named(src, label)).unwrap_or_else(|e| panic!("{label} read: {e}"));
+            let f1 = format_source(src).unwrap_or_else(|e| panic!("{label} fmt1: {e}"));
+            let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label} fmt2: {e}"));
+            assert_eq!(f1, f2, "{label} fmt idempotent");
+            assert!(is_balanced_input(&f1), "{label} formatted must be balanced");
+            let _ = kikkoscript::inspect::analyze_document(Source::named(src, label))
+                .encode_semantic_tokens();
+        }
+        // Runnable Repro A variant proving `cond #1` is `cond` form (= 1) while `cond #2` is
+        // variable `cond` (= false -> 0), so `1 + 0 + 1 == 2` matches `2 -> true`.
+        assert_all_frontends_i64(
+            &mut host,
+            "R24-B-HIGH-3_repro_a_cond_false_eval_42",
+            "cond = false; if false do 0 else if match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | false -> 0 end + 1 do 2 -> true; _ -> false end do 42 else 0 end\n",
+            42,
+        );
+        // Runnable Repro A variant (well-typed branches returning 42) and `if-let z = ...` variant.
+        assert_all_frontends_i64(
+            &mut host,
+            "R24-B-HIGH-3_repro_a_eval_42",
+            "cond = true; if false do 0 else if match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | false -> 0 end + 1 do 4 -> true; _ -> false end do 42 else 0 end\n",
+            42,
+        );
+        assert_all_frontends_i64(
+            &mut host,
+            "R24-B-HIGH-3_repro_a_if_let_unparen_eval_42",
+            "cond = true; if-let z = match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | false -> 0 end + 1 do 4 -> Some 42; _ -> None end do z else 0 end\n",
+            42,
+        );
+        assert_all_frontends_i64(
+            &mut host,
+            "R24-B-HIGH-3_repro_a_else_if_let_unparen_eval_42",
+            "cond = true; if false do 0 else if-let z = match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | false -> 0 end + 1 do 4 -> Some 42; _ -> None end do z else 0 end\n",
+            42,
+        );
+        assert_all_frontends_i64(
+            &mut host,
+            "R24-B-HIGH-3_repro_a_if_if_let_reserved_eval_42",
+            "cond = true; if if-let z = match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | false -> 0 end + 1 do 4 -> Some true; _ -> None end do z else false end do 42 else 0 end\n",
+            42,
+        );
+        assert_all_frontends_i64(
+            &mut host,
+            "R24-B-HIGH-3_repro_a_else_if_lambda_eval_42",
+            "cond = true; f = if false do x -> 0 else if match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | false -> 0 end + 1 do 4 -> true; _ -> false end do x -> x else x -> 0 end; f 42\n",
+            42,
         );
     }
 }

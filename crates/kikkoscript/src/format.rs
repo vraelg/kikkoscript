@@ -11,12 +11,12 @@ use crate::{
     compiler::{lex::Lexer, read::Reader, syntax::Syntax},
     construct::token::{
         apply_grammar_action_with_clean, check_and_record_clean, check_and_record_hard_false,
-        commit_clean_follow, commit_hard_false, follow_owners_on_atom, follow_owners_on_bind_skip,
-        follow_owners_on_do, follow_owners_on_group_complete, follow_owners_on_handle_skip,
-        follow_owners_on_op, follow_owners_on_word, is_valid_sig_binding_name, CleanCheckpoint,
-        CleanFollowVerdict, CleanProbeAction, Delim, DoBlockInfo, DoEndElseTracker,
-        FollowDoAction, FollowOwnerState, GrammarBodyTrack, SuffixCheckpoint, Token,
-        WaitGrammarAction,
+        commit_clean_follow, commit_hard_false, finish_clean_bar_do, follow_owners_on_atom,
+        follow_owners_on_bind_skip, follow_owners_on_do, follow_owners_on_group_complete,
+        follow_owners_on_handle_skip, follow_owners_on_op, follow_owners_on_word,
+        is_valid_sig_binding_name, prepare_clean_bar_do, CleanCheckpoint, CleanFollowVerdict,
+        CleanProbeAction, Delim, DoBlockInfo, DoEndElseTracker, FollowDoAction, FollowOwnerState,
+        GrammarBodyTrack, SuffixCheckpoint, Token, WaitGrammarAction,
     },
 };
 
@@ -1829,6 +1829,7 @@ fn raw_find_bind_eq_idx(
     let mut p = kw_idx + 1;
     let mut last_surv: Option<usize> = Some(kw_idx);
     let mut last_surv_was_after_dot = false;
+    let mut last_surv_was_curly_entry_lit = false;
     let mut saw_nl = false;
     let mut finished_matches: Vec<(usize, BindEqMatch)> = Vec::new();
     let mut result = None;
@@ -1881,6 +1882,7 @@ fn raw_find_bind_eq_idx(
                 if let Some(&close_idx) = map.get(&p) {
                     last_surv = Some(close_idx);
                     last_surv_was_after_dot = false;
+                    last_surv_was_curly_entry_lit = false;
                     p = close_idx + 1;
                 } else {
                     break;
@@ -1894,6 +1896,7 @@ fn raw_find_bind_eq_idx(
                 if let Some(&close_idx) = map.get(&p) {
                     last_surv = Some(close_idx);
                     last_surv_was_after_dot = false;
+                    last_surv_was_curly_entry_lit = false;
                     p = close_idx + 1;
                 } else {
                     break;
@@ -1952,13 +1955,37 @@ fn raw_find_bind_eq_idx(
                 }
                 last_surv = Some(p);
                 last_surv_was_after_dot = prev_is_dot;
+                last_surv_was_curly_entry_lit = false;
                 p += 1;
             }
             Token::Iden(w) => {
                 if !prev_is_dot && !next_is_field_op {
                     match w.as_str() {
                         "if-let" | "when-match" => {
-                            if !raw_cond_bind_next_disqualifies(&mut lctx, p) {
+                            let prev_allows_cb = !in_hard_comma
+                                || last_surv.is_none_or(|pi| {
+                                    !last_surv_was_after_dot
+                                        && match &tokens[pi].token {
+                                            Token::Op(op, _) => matches!(
+                                                op.as_str(),
+                                                "=" | ":="
+                                                    | "->"
+                                                    | "=>"
+                                                    | "::"
+                                                    | ","
+                                                    | ".."
+                                                    | "|>"
+                                                    | "|?>"
+                                            ),
+                                            Token::Iden(kw) => matches!(
+                                                kw.as_str(),
+                                                "do" | "else" | "defer" | "if" | "match" | "where"
+                                            ),
+                                            Token::Lit(_) => last_surv_was_curly_entry_lit,
+                                            _ => false,
+                                        }
+                                });
+                            if prev_allows_cb && !raw_cond_bind_next_disqualifies(&mut lctx, p) {
                                 if let Some(top) = stack.last_mut() {
                                     top.in_type_ann = false;
                                 }
@@ -1988,9 +2015,14 @@ fn raw_find_bind_eq_idx(
                 }
                 last_surv = Some(p);
                 last_surv_was_after_dot = prev_is_dot;
+                last_surv_was_curly_entry_lit = false;
                 p += 1;
             }
             _ => {
+                last_surv_was_curly_entry_lit = enclosing_in_curly
+                    && matches!(tokens[p].token, Token::Lit(_))
+                    && last_surv
+                        .is_none_or(|pi| matches!(&tokens[pi].token, Token::Op(op, _) if op == ","));
                 last_surv = Some(p);
                 last_surv_was_after_dot = prev_is_dot;
                 p += 1;
@@ -3393,7 +3425,16 @@ fn finish_raw_follow_do_block(
     do_idx: usize,
     next_is_bar: bool,
 ) -> Option<RawStepAction> {
+    let bar_pre_len =
+        prepare_clean_bar_do(&mut frame.owners, &mut frame.visited_clean, next_is_bar);
     let action = follow_owners_on_do(&mut frame.owners, frame.prev_is_op, next_is_bar);
+    finish_clean_bar_do(
+        ctx.follow_from_clean,
+        &mut frame.owners,
+        &mut frame.visited_clean,
+        bar_pre_len,
+        do_idx,
+    );
     if action == FollowDoAction::ReturnTrue {
         return Some(finish_raw_follow_do(
             ctx,
@@ -4308,9 +4349,12 @@ enum FmtItem {
 
 struct FmtScope {
     items: Vec<FmtItem>,
+    open_do_idx: Option<usize>,
     in_curly: bool,
     hard_comma: bool,
     has_cg: bool,
+    has_arm_owner: bool,
+    has_descendant_cg: bool,
     last_surv_idx: Option<usize>,
     last_surv_was_do_open: bool,
     last_surv_was_after_dot: bool,
@@ -4320,12 +4364,15 @@ struct FmtScope {
 }
 
 impl FmtScope {
-    fn new(in_curly: bool, hard_comma: bool) -> Self {
+    fn new(open_do_idx: Option<usize>, in_curly: bool, hard_comma: bool) -> Self {
         Self {
             items: Vec::new(),
+            open_do_idx,
             in_curly,
             hard_comma,
             has_cg: false,
+            has_arm_owner: false,
+            has_descendant_cg: false,
             last_surv_idx: None,
             last_surv_was_do_open: false,
             last_surv_was_after_dot: false,
@@ -4544,14 +4591,16 @@ impl crate::compiler::parse::OwnerTokenView for FmtScopeView<'_, '_> {
 }
 
 /// Builds flat per-scope token lists in one O(N) pass over `lctx.tokens`,
-/// returning only the scopes that contain at least one `cond` or `grammar`.
+/// returning scopes in post-order (children before parents) that contain
+/// `cond` / `grammar` or arm-block owners enclosing a descendant with
+/// `cond` / `grammar`.
 fn build_fmt_cond_scopes(
     lctx: &mut RawLookaheadCtx<'_>,
     map: &HashMap<usize, usize>,
     absorbed_else_heads: &HashSet<usize>,
 ) -> Vec<FmtScope> {
     let (src, tokens) = (lctx.src, lctx.tokens);
-    let mut active: Vec<FmtScope> = vec![FmtScope::new(false, false)];
+    let mut active: Vec<FmtScope> = vec![FmtScope::new(None, false, false)];
     let mut finished: Vec<FmtScope> = Vec::new();
 
     let mut i = 0usize;
@@ -4613,14 +4662,18 @@ fn build_fmt_cond_scopes(
             }
             Token::Discard => {}
             Token::Open(d) => {
-                if matches!(d, Delim::DoEnd) && map.contains_key(&i) {
+                let open_do_idx = if matches!(d, Delim::DoEnd) && map.contains_key(&i) {
                     scope.items.push(FmtItem::Block {
                         do_idx: i,
                         preceded_by_sep,
                     });
                     scope.record_surv(tokens, i, true, false);
-                }
+                    Some(i)
+                } else {
+                    None
+                };
                 active.push(FmtScope::new(
+                    open_do_idx,
                     matches!(d, Delim::Curly),
                     matches!(d, Delim::Square | Delim::Set | Delim::Curly),
                 ));
@@ -4628,7 +4681,11 @@ fn build_fmt_cond_scopes(
             Token::Close(d) => {
                 if active.len() > 1 {
                     let done = active.pop().unwrap();
-                    if done.has_cg {
+                    let child_cg = done.has_cg || done.has_descendant_cg;
+                    if child_cg {
+                        active.last_mut().unwrap().has_descendant_cg = true;
+                    }
+                    if done.has_cg || (done.has_descendant_cg && done.has_arm_owner) {
                         finished.push(done);
                     }
                 }
@@ -4645,7 +4702,7 @@ fn build_fmt_cond_scopes(
                         preceded_by_sep,
                     });
                     scope.record_surv(tokens, i, true, false);
-                    active.push(FmtScope::new(false, false));
+                    active.push(FmtScope::new(Some(i), false, false));
                 } else {
                     scope.items.push(FmtItem::Semi);
                     scope.record_surv(tokens, i, true, false);
@@ -4654,7 +4711,11 @@ fn build_fmt_cond_scopes(
             _ if !prev_is_dot && is_end_close_with_curly(tokens, i, in_curly) => {
                 if active.len() > 1 {
                     let done = active.pop().unwrap();
-                    if done.has_cg {
+                    let child_cg = done.has_cg || done.has_descendant_cg;
+                    if child_cg {
+                        active.last_mut().unwrap().has_descendant_cg = true;
+                    }
+                    if done.has_cg || (done.has_descendant_cg && done.has_arm_owner) {
                         finished.push(done);
                     }
                 }
@@ -4675,8 +4736,22 @@ fn build_fmt_cond_scopes(
                 let is_else_cond_bind_head =
                     is_absorbed && matches!(w.as_str(), "if-let" | "when-match");
                 let allows_cond_bind = scope.prev_allows_cond_bind(tokens);
-                if !prev_is_dot && !next_is_field_op && (w == "cond" || w == "grammar") {
-                    scope.has_cg = true;
+                if !prev_is_dot && !next_is_field_op {
+                    if w == "cond" || w == "grammar" {
+                        scope.has_cg = true;
+                    } else if matches!(
+                        w.as_str(),
+                        "match"
+                            | "handle"
+                            | "restart"
+                            | "handler"
+                            | "on-effect"
+                            | "on-raise"
+                            | "on-warn"
+                            | "on-restart"
+                    ) {
+                        scope.has_arm_owner = true;
+                    }
                 }
                 scope.items.push(FmtItem::Iden {
                     tok_idx: i,
@@ -4694,8 +4769,14 @@ fn build_fmt_cond_scopes(
         i += 1;
     }
 
-    for scope in active {
-        if scope.has_cg {
+    while let Some(scope) = active.pop() {
+        let child_cg = scope.has_cg || scope.has_descendant_cg;
+        if child_cg {
+            if let Some(parent) = active.last_mut() {
+                parent.has_descendant_cg = true;
+            }
+        }
+        if scope.has_cg || (scope.has_descendant_cg && scope.has_arm_owner) {
             finished.push(scope);
         }
     }
@@ -4736,7 +4817,11 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
     let scopes = build_fmt_cond_scopes(&mut lctx, map, absorbed_else_heads);
     let mut owner_cache = crate::compiler::parse::OwnerBlockCache::default();
     let mut grammar_cache: HashMap<(u64, usize), bool> = HashMap::new();
-    for (scope_idx, scope) in scopes.iter().enumerate() {
+    let mut arm_do_indices: HashSet<usize> = HashSet::new();
+    for (scope_idx, scope) in scopes.iter().rev().enumerate() {
+        let in_arm_block = scope
+            .open_do_idx
+            .is_some_and(|do_idx| arm_do_indices.contains(&do_idx));
         let mut view = FmtScopeView {
             items: &scope.items,
             lctx: &mut lctx,
@@ -4747,10 +4832,16 @@ fn precompute_cond_is_form(ctx: &mut FmtScanCtx<'_>) -> Vec<bool> {
                 slice_id: scope_idx as u64,
                 hard_comma: scope.hard_comma,
                 check_cond_bind_prev: scope.hard_comma,
+                in_arm_block,
             },
             &mut owner_cache,
             &mut grammar_cache,
         );
+        for blk_idx in out.arm_blocks {
+            if let Some(&FmtItem::Block { do_idx, .. }) = scope.items.get(blk_idx) {
+                arm_do_indices.insert(do_idx);
+            }
+        }
         for (_, blk_idx) in out.cond_forms.into_iter().chain(out.grammar_forms) {
             if let Some(&FmtItem::Block { do_idx, .. }) = scope.items.get(blk_idx) {
                 flags[do_idx] = true;
@@ -8580,7 +8671,7 @@ end
     fn wave13b15_audit_r18_format_remediation_tests() {
         // 1. R18-B-HIGH-1 / R18-A-MED-1: `FollowingDoQuery` `has_top_level_else` in format.rs.
         for src in [
-            "if false do 0 else if grammar do 1 end + match when-pipe cond do | _ -> 1 end do 42 else 7 end do 99 end",
+            "if false do 0 else if grammar do 1 end + if when-pipe cond do | _ -> 1 end do 42 else 7 end do 99 end",
             "if false do 0 else if grammar do 1 end + match if when-pipe cond do | _ -> 2 end do 3 else 4 end do x -> 5 end do 99 end",
             "if false do 0 else if grammar do 1 end + match if when-pipe cond do | _ -> 2 end + grammar do 3 else 4 end do x -> 5 end do 99 end",
         ] {
@@ -9284,6 +9375,476 @@ end
                 src.push_str("end");
                 check_raw_parity(&src, &format!("R21 10k RawLookaheadCtx trial={trial}"));
             }
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r22_format_remediation_tests() {
+        fn lex_raw_tokens(s: &str) -> Result<Vec<RawToken<'_>>, Syntax> {
+            let lexed = Lexer::lex(Source::named(s, "<r22_raw>"))?;
+            Ok(lexed
+                .item
+                .into_iter()
+                .filter(|t| !matches!(t.item, Token::Sep))
+                .map(|t| {
+                    let end = t.span.end();
+                    let start = end.saturating_sub(t.span.len());
+                    RawToken {
+                        token: t.item,
+                        text: &s[start..end],
+                        start,
+                        end,
+                    }
+                })
+                .collect())
+        }
+
+        let check_raw_parity = |src: &str, label: &str| {
+            let Ok(raw) = lex_raw_tokens(src) else {
+                return;
+            };
+            let do_indices: Vec<usize> = (0..raw.len())
+                .filter(|&i| {
+                    let prev_is_dot = i > 0
+                        && matches!(&raw[i - 1].token, Token::Op(op, _) if op == ".");
+                    matches!(raw[i].token, Token::Open(Delim::DoEnd))
+                        || (!prev_is_dot && is_do_open_with_curly(&raw, i, false))
+                })
+                .collect();
+            if do_indices.is_empty() {
+                return;
+            }
+            let mut caches = ScanCaches::default();
+            for &d in do_indices.iter().rev().chain(do_indices.iter()) {
+                let cached = {
+                    let mut lctx = RawLookaheadCtx {
+                        src,
+                        tokens: &raw,
+                        open_to_close: None,
+                        discard_end: &mut caches.raw_discard_end,
+                        next_is_bar: &mut caches.raw_next_is_bar,
+                        do_block_end: &mut caches.raw_do_block_end,
+                        following_do: &mut caches.raw_following_do,
+                        follow_from_clean: &mut caches.raw_follow_from_clean,
+                        follow_hard_false: &mut caches.raw_follow_hard_false,
+                        delim_end: &mut caches.raw_delim_end,
+                        handle_with_end: &mut caches.raw_handle_with_end,
+                        bind_eq_end: &mut caches.raw_bind_eq_end,
+                    };
+                    raw_do_has_following_do_cached(&mut lctx, d)
+                };
+                let mut fresh = ScanCaches::default();
+                let uncached = {
+                    let mut lctx = RawLookaheadCtx {
+                        src,
+                        tokens: &raw,
+                        open_to_close: None,
+                        discard_end: &mut fresh.raw_discard_end,
+                        next_is_bar: &mut fresh.raw_next_is_bar,
+                        do_block_end: &mut fresh.raw_do_block_end,
+                        following_do: &mut fresh.raw_following_do,
+                        follow_from_clean: &mut fresh.raw_follow_from_clean,
+                        follow_hard_false: &mut fresh.raw_follow_hard_false,
+                        delim_end: &mut fresh.raw_delim_end,
+                        handle_with_end: &mut fresh.raw_handle_with_end,
+                        bind_eq_end: &mut fresh.raw_bind_eq_end,
+                    };
+                    raw_do_has_following_do_cached(&mut lctx, d)
+                };
+                assert_eq!(
+                    cached, uncached,
+                    "{label}: RawLookaheadCtx cache mismatch at do_idx={d} src={src:?}"
+                );
+            }
+        };
+
+        // 1. R22-B-HIGH-2, R22-B-HIGH-3 Cases A/B/C, and R22-B-MED-2a format idempotence.
+        for (label, src) in [
+            (
+                "R22-B-HIGH-2",
+                "x = v -> v + 1\nif false do 0 else if match x do 1 end do y -> true end do 42 end\n",
+            ),
+            (
+                "R22-B-HIGH-3 Case A",
+                "if match a + if grammar do token x { \"x\" } end + if grammar do token y { \"y\" } end do z -> z end do 3 end do | _ -> true end do 5 end\n",
+            ),
+            (
+                "R22-B-HIGH-3 Case B",
+                "if false do 0 else if if match a + match cond do | _ -> 1 end + match cond do | _ -> 2 end do | _ -> 3 end do y -> y end do | _ -> 4 end do 5 end do 6 end\n",
+            ),
+            (
+                "R22-B-HIGH-3 Case C",
+                "when-pipe if grammar do token x { \"x\" } end + if grammar do token y { \"y\" } end do 1 end do | _ -> 2 end\n",
+            ),
+            (
+                "R22-B-MED-2a",
+                "[if-let Ok if-let as v = Some (Ok 1) do v end]\n",
+            ),
+        ] {
+            let f1 = format_source(src).unwrap_or_else(|e| panic!("{label} fmt1 failed: {e}"));
+            let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label} fmt2 failed: {e}"));
+            assert_eq!(f1, f2, "{label}: format_source must be idempotent");
+            check_raw_parity(src, label);
+        }
+
+        // 2. R22-B-LOW-1: `raw_do_block_info_cached.2` (`can_be_arms`) parity.
+        {
+            for (src, expected) in [
+                ("do a -> 1; | b -> 2; else 3 end", false),
+                ("do | b -> 2; else 3 end", true),
+                ("do a -> 1; | b -> 2 end", true),
+                ("do a -> 1; x.else -> 2 end", true),
+            ] {
+                let raw = lex_raw_tokens(src).expect("lex");
+                let mut caches = ScanCaches::default();
+                let do_idx = raw
+                    .iter()
+                    .position(|t| matches!(&t.token, Token::Iden(w) if w == "do"))
+                    .unwrap();
+                let mut lctx = RawLookaheadCtx {
+                    src,
+                    tokens: &raw,
+                    open_to_close: None,
+                    discard_end: &mut caches.raw_discard_end,
+                    next_is_bar: &mut caches.raw_next_is_bar,
+                    do_block_end: &mut caches.raw_do_block_end,
+                    following_do: &mut caches.raw_following_do,
+                    follow_from_clean: &mut caches.raw_follow_from_clean,
+                    follow_hard_false: &mut caches.raw_follow_hard_false,
+                    delim_end: &mut caches.raw_delim_end,
+                    handle_with_end: &mut caches.raw_handle_with_end,
+                    bind_eq_end: &mut caches.raw_bind_eq_end,
+                };
+                assert_eq!(
+                    raw_do_block_info_cached(&mut lctx, do_idx).2,
+                    expected,
+                    "R22-B-LOW-1 raw_do_block_info_cached can_be_arms mismatch on {src:?}"
+                );
+            }
+        }
+
+        // 3. R22-A-HIGH-1 & R22-A-HIGH-4: < 19 KB / < 20 KB O(N) CPU DoS regressions.
+        {
+            let bar_dos = format!(
+                "if a do 1 else if {}{}{}do 0 end end",
+                "match cond do | _ -> 1 end grammar G do x end ".repeat(160),
+                "x ".repeat(4500),
+                "do | _ -> 1 end ".repeat(160)
+            );
+            let barless_dos = format!(
+                "if a do 1 else if {}{}{}do 0 end end",
+                "match cond do | _ -> 1 end grammar G do x end ".repeat(160),
+                "x ".repeat(4500),
+                "do a -> b end ".repeat(160)
+            );
+            let pure_req_dos = format!(
+                "{}{}",
+                "match match cond do | _ -> 1 end ".repeat(320),
+                "do a -> b end ".repeat(640)
+            );
+            let mixed_dos = format!(
+                "{}{}",
+                "if match cond do | _ -> 1 end ".repeat(320),
+                "do a -> b end ".repeat(640)
+            );
+            for (label, payload, limit) in [
+                ("R22-A-HIGH-1 bar-headed format", bar_dos, 19_000usize),
+                ("R22-A-HIGH-1 barless-arms format", barless_dos, 19_000),
+                ("R22-A-HIGH-4 pure Require format", pure_req_dos, 20_000),
+                ("R22-A-HIGH-4 mixed if/match format", mixed_dos, 20_000),
+            ] {
+                assert!(
+                    payload.len() < limit,
+                    "{label} payload must be < {limit} bytes ({})",
+                    payload.len()
+                );
+                #[cfg(feature = "std")]
+                let t0 = std::time::Instant::now();
+                let _ = format_source(&payload);
+                #[cfg(feature = "std")]
+                assert!(
+                    t0.elapsed() < std::time::Duration::from_millis(100),
+                    "{label} took {:?}",
+                    t0.elapsed()
+                );
+            }
+        }
+
+        // 4. 10,000-trial `RawLookaheadCtx` cached-vs-uncached parity fuzzer.
+        {
+            let vocab = [
+                "if",
+                "else if",
+                "match",
+                "cond",
+                "when-pipe",
+                "grammar G do x end",
+                "grammar do rule r { 'a' } end",
+                "if grammar do x end",
+                "match x do 1 end",
+                "when-pipe cond do | _ -> 1 end",
+                "handle",
+                "with",
+                "if-let",
+                "=",
+                "+",
+                ",",
+                "do | _ -> 1 end",
+                "do a -> b end",
+                "do 0 end",
+                "do 1 else 2 end",
+                "do a -> 1; | b -> 2; else 3 end",
+            ];
+            let mut rng: u64 = 0x22F0_0D12_3456_789A;
+            let next_u = |s: &mut u64| -> usize {
+                *s ^= *s << 13;
+                *s ^= *s >> 7;
+                *s ^= *s << 17;
+                *s as usize
+            };
+            for trial in 0..10_000usize {
+                let n = 4 + (next_u(&mut rng) % 10);
+                let mut src = String::from("if true do 1 else if ");
+                for _ in 0..n {
+                    src.push_str(vocab[next_u(&mut rng) % vocab.len()]);
+                    src.push(' ');
+                }
+                src.push_str("end");
+                check_raw_parity(&src, &format!("R22 10k RawLookaheadCtx trial={trial}"));
+            }
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r23_format_remediation_tests() {
+        fn lex_raw_tokens(src: &str) -> Vec<RawToken<'_>> {
+            let lexed = crate::compiler::lex::Lexer::lex(crate::common::Source::named(
+                src,
+                "<r23_fmt>",
+            ))
+            .expect("lex R23");
+            lexed
+                .item
+                .into_iter()
+                .filter(|t| !matches!(t.item, Token::Sep))
+                .map(|t| {
+                    let end = t.span.end();
+                    let start = end.saturating_sub(t.span.len());
+                    RawToken {
+                        token: t.item,
+                        text: &src[start..end],
+                        start,
+                        end,
+                    }
+                })
+                .collect()
+        }
+
+        // 1. R23-B-LOW-1: `raw_find_bind_eq_idx` must track `last_surv_was_curly_entry_lit`
+        //    so `{ if-let a, "k" if-let b = Some 1 do b end }` agrees with `FmtScopeState::prev_allows_cond_bind`.
+        {
+            let src = "{ if-let a, \"k\" if-let b = Some 1 do b end }";
+            let tokens = lex_raw_tokens(src);
+            let mut ctx = FmtScanCtx {
+                src,
+                tokens: &tokens,
+                caches: ScanCaches::default(),
+            };
+            let outer_kw = tokens
+                .iter()
+                .position(|t| matches!(&t.token, Token::Iden(w) if w == "if-let"))
+                .unwrap();
+            let inner_kw = tokens
+                .iter()
+                .enumerate()
+                .skip(outer_kw + 1)
+                .find_map(|(i, t)| matches!(&t.token, Token::Iden(w) if w == "if-let").then_some(i))
+                .unwrap();
+            let eq_idx = tokens
+                .iter()
+                .position(|t| matches!(&t.token, Token::Op(op, _) if op == "="))
+                .unwrap();
+            assert_eq!(
+                raw_find_bind_eq_idx(&mut ctx, outer_kw, true, true),
+                None,
+                "R23-B-LOW-1 outer `if-let` must not steal inner `=` after curly entry string key"
+            );
+            assert_eq!(
+                raw_find_bind_eq_idx(&mut ctx, inner_kw, true, true),
+                Some((eq_idx, None)),
+                "R23-B-LOW-1 inner `if-let` after curly entry string key must own `=`"
+            );
+            let f1 = format_source(src).expect("R23-B-LOW-1 fmt1");
+            let f2 = format_source(&f1).expect("R23-B-LOW-1 fmt2");
+            assert_eq!(f1, f2, "R23-B-LOW-1 formatting must be idempotent");
+        }
+
+        // 2. Formatting idempotency and cond-flag parity for R23-B-HIGH-1, R23-B-HIGH-2,
+        //    and R23-B-MED-1 programs.
+        for (label, src, expected_cond) in [
+            (
+                "R23-B-HIGH-1 ordinary pipe call in match arm where",
+                "match 4 do | x where match cond do | true -> x | false -> 0 end |> is-even -> cond do | true -> 42 | else -> 0 end | _ -> 0 end\n",
+                vec![false, true],
+            ),
+            (
+                "R23-B-HIGH-1 parenthesized pipe lambda in match arm where",
+                "match 4 do | x where match cond do | true -> x | false -> 0 end |> (a -> a == 4) -> cond do | true -> 42 | else -> 0 end | _ -> 0 end\n",
+                vec![false, true],
+            ),
+            (
+                "R23-B-HIGH-2 barless arms under tentative Disallow + Require",
+                "if false do 0 else if if grammar do () end == () and match cond do | true -> 1 | else -> 0 end + 1 do 2 -> true; _ -> false end do 42 else 0 end\n",
+                vec![true],
+            ),
+            (
+                "R23-B-MED-1 disqualified if-let if inside list",
+                "[if-let if true do 1 else 0 end, cond do | true -> 2 | else -> 0 end]\n",
+                vec![true],
+            ),
+        ] {
+            let f1 = format_source(src).unwrap_or_else(|e| panic!("{label} fmt1: {e}"));
+            let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label} fmt2: {e}"));
+            assert_eq!(f1, f2, "{label} fmt idempotent");
+            let (_, flags) = test_precompute_cond_and_grammar_flags(src);
+            let tokens = lex_raw_tokens(src);
+            let cond_flags: Vec<bool> = tokens
+                .iter()
+                .filter_map(|t| match &t.token {
+                    Token::Iden(w) if w == "cond" => Some(true),
+                    Token::Iden(w) if w == "grammar" => Some(false),
+                    _ => None,
+                })
+                .zip(flags.iter().copied())
+                .filter_map(|(is_c, fl)| is_c.then_some(fl))
+                .collect();
+            assert_eq!(cond_flags, expected_cond, "{label} cond flags mismatch");
+        }
+    }
+
+    #[test]
+    fn wave13b15_audit_r24_format_remediation_tests() {
+        fn lex_raw_tokens(src: &str) -> Vec<RawToken<'_>> {
+            let lexed = crate::compiler::lex::Lexer::lex(crate::common::Source::named(
+                src,
+                "<r24_fmt>",
+            ))
+            .expect("lex R24");
+            lexed
+                .item
+                .into_iter()
+                .filter(|t| !matches!(t.item, Token::Sep))
+                .map(|t| {
+                    let end = t.span.end();
+                    let start = end.saturating_sub(t.span.len());
+                    RawToken {
+                        token: t.item,
+                        text: &src[start..end],
+                        start,
+                        end,
+                    }
+                })
+                .collect()
+        }
+
+        fn cond_do_flags(src: &str) -> Vec<bool> {
+            let (do_pos, flags) = test_precompute_cond_and_grammar_flags(src);
+            let tokens = lex_raw_tokens(src);
+            do_pos
+                .iter()
+                .zip(flags.iter().copied())
+                .filter_map(|(&dp, fl)| {
+                    (dp > 0 && matches!(&tokens[dp - 1].token, Token::Iden(w) if w == "cond"))
+                        .then_some(fl)
+                })
+                .collect()
+        }
+
+        // 1. R24-A-HIGH-1: < 20 KB `f handle ... with where ...` formats in < 100 ms.
+        {
+            let dos_payload = format!(
+                "cond do | true -> 1 end; {}{}a {}",
+                "f handle ".repeat(500),
+                "a+".repeat(4500),
+                "with where ".repeat(500)
+            );
+            assert!(
+                dos_payload.len() < 20_000,
+                "R24-A-HIGH-1 payload must be < 20 KB ({} bytes)",
+                dos_payload.len()
+            );
+            #[cfg(feature = "std")]
+            let t0 = std::time::Instant::now();
+            let _ = format_source(&dos_payload);
+            #[cfg(feature = "std")]
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(100),
+                "R24-A-HIGH-1 format.rs took {:?}",
+                t0.elapsed()
+            );
+        }
+
+        // 2. R24-B-HIGH-1, R24-B-HIGH-2, and R24-B-HIGH-3: exact `cond` flags + idempotent format.
+        for (label, src, expected_cond_do) in [
+            (
+                "R24-B-HIGH-1 Form A raise barless arm",
+                "cond = true; f = g -> g 1; handle raise 4 with do raise x where match cond do | true -> x > 0 | else -> false end -> f do a -> a end | raise _ -> y = 0 end\n",
+                vec![false],
+            ),
+            (
+                "R24-B-HIGH-1 Form B effect var barless arm",
+                "effect Ask = Int -> Int; ask = Ask; cond = true; f = g -> g 1; handle ask 4 with do ask x where match cond do | true -> x > 0 | else -> false end -> f do a -> a end | ask _ -> y = 0 end\n",
+                vec![false],
+            ),
+            (
+                "R24-B-HIGH-1 nested parent without direct cond",
+                "run = cond -> do handle ask 4 with do ask x where match cond do | true -> x > 0 | else -> false end -> f do a -> a end | ask _ -> y = 0 end end\n",
+                vec![false],
+            ),
+            (
+                "R24-B-HIGH-1 shadowed import fn clause",
+                "import x where x |> a -> a > 0 = cond do | true -> 42 | else -> 0 end\n",
+                vec![true],
+            ),
+            (
+                "R24-B-HIGH-2 type trailing where",
+                "cond = true; type Pos = Int where match x -> match cond do | true -> 1 | else -> 0 end do | _ -> (z -> z > 0) end\n",
+                vec![false],
+            ),
+            (
+                "R24-B-HIGH-2 record trailing where",
+                "cond = true; record R = { v :: Int } where match x -> match cond do | true -> 1 | else -> 0 end do | _ -> (z -> z.v > 0) end\n",
+                vec![false],
+            ),
+            (
+                "R24-B-HIGH-2 opaque type trailing where",
+                "cond = true; opaque type Pos = Int where match x -> match cond do | true -> 1 | else -> 0 end do | _ -> (z -> z > 0) end\n",
+                vec![false],
+            ),
+            (
+                "R24-B-HIGH-2 opaque record trailing where",
+                "cond = true; opaque record R = { v :: Int } where match x -> match cond do | true -> 1 | else -> 0 end do | _ -> (z -> z.v > 0) end\n",
+                vec![false],
+            ),
+            (
+                "R24-B-HIGH-3 Repro A",
+                "cond = true; if false do 0 else if match cond do | true -> 1 | else -> 0 end + match cond do | true -> 2 | else -> 0 end + 1 do 2 -> true; _ -> false end do x -> x end\n",
+                vec![true, false],
+            ),
+            (
+                "R24-B-HIGH-3 Repro B",
+                "if false do 0 else if match if grammar do () end + if grammar do () end + 1 do 2 -> true end do 3 -> false end do x -> x end\n",
+                vec![],
+            ),
+        ] {
+            let f1 = format_source(src).unwrap_or_else(|e| panic!("{label} fmt1: {e}"));
+            let f2 = format_source(&f1).unwrap_or_else(|e| panic!("{label} fmt2: {e}"));
+            assert_eq!(f1, f2, "{label} fmt idempotent");
+            assert_eq!(
+                cond_do_flags(src),
+                expected_cond_do,
+                "{label} cond-do flags mismatch"
+            );
         }
     }
 }

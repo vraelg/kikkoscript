@@ -302,6 +302,25 @@ macro when-match = [..args] -> do
             end
         end
     end
+    has-op = target toks -> match toks do
+        | [] -> false
+        | [t, ..more] -> if is-op target t do
+            true
+        else
+            has-op target more
+        end
+    end
+    is-field-op = toks -> match toks do
+        | [t, .._] -> is-op "=" t or is-op "::" t
+        | [] -> false
+    end
+    split-guard = toks prev-dot acc -> match toks do
+        | [] -> (acc, [])
+        | [t, ..more] -> match t.item do
+            | Iden "if" | Iden "where" if prev-dot == false and acc != [] and is-field-op more == false -> (acc, toks)
+            | _ -> split-guard more (is-op "." t) [..acc, t]
+        end
+    end
     match split-eq args [] do
         | Err msg -> Err msg
         | Ok (pat-toks, rest) -> match split-last rest do
@@ -311,14 +330,22 @@ macro when-match = [..args] -> do
                 else
                     match split-else-lines lines false [] [] do
                         | Err msg -> Err msg
-                        | Ok (then-body, else-body) -> Ok (Form [
-                            Iden "match",
-                            Form expr-toks,
-                            Block [
-                                [Op "|", ..pat-toks, Op "->", then-body],
-                                [Op "|", Iden "_", Op "->", else-body],
-                            ],
-                        ])
+                        | Ok (then-body, else-body) -> do
+                            (pat-part, guard-part) = split-guard pat-toks false []
+                            arm-pat = if has-op "::" pat-part and has-op "->" pat-part do
+                                [Form pat-part, ..guard-part]
+                            else
+                                pat-toks
+                            end
+                            Ok (Form [
+                                Iden "match",
+                                Form expr-toks,
+                                Block [
+                                    [Op "|", ..arm-pat, Op "->", then-body],
+                                    [Op "|", Iden "_", Op "->", else-body],
+                                ],
+                            ])
+                        end
                     end
                 end
                 | _ -> Err "`when-match` expects `<pat> [if <guard>] = <expr> do <body> [else <alt>] end`"
